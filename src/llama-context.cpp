@@ -557,6 +557,13 @@ llama_context::llama_context(
 
         LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
 
+        // CASCADE_PP=1: allow pipeline parallelism with tensor overrides (e.g. a CPU engram table)
+        const char * cascade_pp_env = getenv("CASCADE_PP");
+        const bool cascade_pp_force = cascade_pp_env && atoi(cascade_pp_env) != 0;
+        if (cascade_pp_force) {
+            LLAMA_LOG_INFO("%s: CASCADE_PP: pipeline parallelism allowed with tensor overrides\n", __func__);
+        }
+
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
         bool pipeline_parallel =
@@ -564,7 +571,7 @@ llama_context::llama_context(
             model.n_gpu_layers() > model.hparams.n_layer_all &&
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
-            !model.has_tensor_overrides() &&
+            (!model.has_tensor_overrides() || cascade_pp_force) &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
 
         // pipeline parallelism requires support for async compute and events in all devices
