@@ -1952,8 +1952,97 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+// cascade fusions (exact: the same float operations in the same order as the separate kernels)
+
+// a + b*sigmoid(g), g one value per row: the gated shared expert added to the routed experts (qwen4exp)
+static __global__ void k_sigmoid_mul_add(const float * a, const float * b, const float * g, float * dst, const int64_t ne0, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const float s = 1.0f / (1.0f + expf(-g[i / ne0]));
+    dst[i] = __fadd_rn(a[i], __fmul_rn(b[i], s));
+}
+
+// silu(scale*x + bias)
+static __global__ void k_scale_silu(const float * x, float * dst, const float scale, const float bias, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    dst[i] = ggml_cuda_op_silu_single(scale * x[i] + bias);
+}
+
+static int ggml_cuda_try_fuse_cascade(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_CASCADE_FUSION") == nullptr; // opt-in until measured
+    if (disabled || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * node = cgraph->nodes[i];
+    const auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
+
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID && i + 2 < cgraph->n_nodes) {
+        ggml_tensor * n1 = cgraph->nodes[i + 1];
+        ggml_tensor * n2 = cgraph->nodes[i + 2];
+
+        // SIGMOID -> SCALE -> DSV4_HC_POST (src[2])
+        if (n1->op == GGML_OP_SCALE && n2->op == GGML_OP_DSV4_HC_POST && n1->src[0] == node && n2->src[2] == n1 &&
+            ggml_get_op_params_f32(n1, 1) == 0.0f && node->src[0]->type == GGML_TYPE_F32 && n1->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(node->src[0], n1)) {
+            const ggml_op ops[] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+            int out[] = { i + 2 };
+            if (ggml_can_fuse_subgraph(cgraph, i, 3, ops, out, 1) && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out, 1)) {
+                ggml_cuda_op_dsv4_hc_post(*cuda_ctx, n2, node, n1);
+                return 2;
+            }
+        }
+
+        // SIGMOID(g) -> MUL(b, .) -> ADD(a, .)
+        if (n1->op == GGML_OP_MUL && n2->op == GGML_OP_ADD && (n1->src[0] == node || n1->src[1] == node) &&
+            (n2->src[0] == n1 || n2->src[1] == n1)) {
+            const ggml_tensor * g = node->src[0];
+            const ggml_tensor * b = n1->src[0] == node ? n1->src[1] : n1->src[0];
+            const ggml_tensor * a = n2->src[0] == n1 ? n2->src[1] : n2->src[0];
+            if (f32c(g) && f32c(b) && f32c(a) && f32c(n2) && f32c(node) && f32c(n1) &&
+                ggml_are_same_shape(a, n2) && ggml_are_same_shape(b, n2) &&
+                g->ne[0] == 1 && g->ne[1] == n2->ne[1] && g->ne[2] == 1 && g->ne[3] == 1 && n2->ne[2] == 1 && n2->ne[3] == 1 &&
+                ggml_are_same_shape(n1, n2)) {
+                const ggml_op ops[] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+                int out[] = { i + 2 };
+                if (ggml_can_fuse_subgraph(cgraph, i, 3, ops, out, 1) && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out, 1)) {
+                    const int64_t n = ggml_nelements(n2);
+                    k_sigmoid_mul_add<<<(n + 255)/256, 256, 0, cuda_ctx->stream()>>>(
+                        (const float *) a->data, (const float *) b->data, (const float *) g->data, (float *) n2->data, n2->ne[0], n);
+                    return 2;
+                }
+            }
+        }
+        return 0;
+    }
+
+    // SCALE -> SILU
+    if (node->op == GGML_OP_SCALE) {
+        ggml_tensor * n1 = cgraph->nodes[i + 1];
+        if (n1->op == GGML_OP_UNARY && ggml_get_unary_op(n1) == GGML_UNARY_OP_SILU && n1->src[0] == node &&
+            f32c(node->src[0]) && f32c(node) && f32c(n1) && ggml_are_same_shape(node->src[0], n1)) {
+            const ggml_op ops[] = { GGML_OP_SCALE, GGML_OP_UNARY };
+            int out[] = { i + 1 };
+            if (ggml_can_fuse_subgraph(cgraph, i, 2, ops, out, 1) && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out, 1)) {
+                const int64_t n = ggml_nelements(n1);
+                k_scale_silu<<<(n + 255)/256, 256, 0, cuda_ctx->stream()>>>((const float *) node->src[0]->data, (float *) n1->data,
+                    ggml_get_op_params_f32(node, 0), ggml_get_op_params_f32(node, 1), n);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_try_fuse_cascade(cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }

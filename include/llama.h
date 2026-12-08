@@ -603,6 +603,13 @@ extern "C" {
     // output stream of the last llama_decode of a stage with cascade_il_end < n_layer: [n_tokens][n_hc], or NULL
     LLAMA_API const float * llama_cascade_get_hc(struct llama_context * ctx, int32_t * n_tokens);
 
+    // run-ahead support: the recurrent memory can only roll back inside the last ubatch, so a stage that runs a guessed
+    // token in its own ubatch saves its recurrent state first (needs n_seq_max >= 2 and kv_unified).
+    // save: seq_dst shares seq_src's recurrent state (copied on the next write); the attention caches are not touched.
+    // restore: seq drops its attention/indexer entries from p0 on and takes the recurrent state saved in seq_saved.
+    LLAMA_API bool llama_cascade_rs_save   (struct llama_context * ctx, llama_seq_id seq_src, llama_seq_id seq_dst);
+    LLAMA_API bool llama_cascade_rs_restore(struct llama_context * ctx, llama_seq_id seq, llama_seq_id seq_saved, llama_pos p0);
+
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
