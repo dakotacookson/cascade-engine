@@ -184,6 +184,27 @@ Found so far (aibox1, all checked against stock, greedy):
 11. Port ik_llama.cpp MoE kernel ideas: fused up+gate expert matmul, faster quant kernels (port ideas, not the build)
 12. Prompt caching across requests: confirm the cache is kept between turns for agents that resend a long prefix
 
+### Results so far (aibox1, all output-identical to stock)
+- Pipelined prompt at 262K, layout 15/13/12: 3229 t/s (stock ~1395, 2.3x). Card 1 is the bottleneck (94% busy).
+- Engram gathered on the host (`ple_host=1`): card 0 4.13 -> 3.56 ms/token after a 30K prompt; stage engine now at or
+  above stock speed for plain decode (74.2 vs 73.9 t/s).
+- CUDA graphs are active (942 reuses). The cards still run 2-5x below their memory limit: kernel cost, not launches.
+- 16 layers on card 0 at 262K leaves too little memory: decode drops to 76 ms/token. 15 is the limit.
+
+### Ideas, ranked by expected decode gain (2026-12-08)
+1. Fuse the small ops. Profile first (`cascade/engine/profile.sh`, `prof_summary.py`). Likely candidates: the 4-way
+   hyper-connection mix and combine (small matmuls and norms, twice per layer), the DeltaNet gates, MoE routing (top-k,
+   softmax, gather). One kernel per group, as Strata does. Helps every token, with or without MTP.
+2. Generation cascade: cards 0 and 1 run ahead on the next step's likely tokens while card 2 checks the current step.
+   Built on the MTP generation path of the stage engine.
+3. Tree verification where MTP is weakest (the second guess): one branch state per candidate in the DeltaNet layers.
+   Size from the MTP rank numbers.
+4. Faster MTP drafting: MTP head on the 3080 Ti, or keep its scratch work on the card (~1.8 ms per draft on a 3060).
+5. Layout tune for prefill: 15/12/13 to unblock card 1 (expect 3400+ t/s).
+6. Suffix drafter for repetitive text (edits, refactors).
+7. Long-context check at 100K-250K; indexer work if it is the cost there.
+8. Engine as a real server: OpenAI-style endpoint on the stage engine so the farm can use it.
+
 ### Later: across boxes and the full track
 13. Two-box track (aibox1 + aibox3): find where the RPC server went in this llama.cpp version, run stages on aibox3,
     trace both boxes with the network hop (0.55 ms per 16 KB measured)
