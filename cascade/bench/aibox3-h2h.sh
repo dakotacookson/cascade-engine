@@ -15,15 +15,31 @@ SPEC=(--spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-ngl 99 --presence-
 nvidia-smi --query-gpu=timestamp,index,name,temperature.gpu,clocks.sm,power.draw,utilization.gpu,memory.used,clocks_throttle_reasons.active \
   --format=csv,noheader -l 1 > $L/thermal-aibox3-$TAG.csv &
 MON=$!
-trap 'kill $MON 2>/dev/null' EXIT
 
 p100_temp() { nvidia-smi --query-gpu=name,temperature.gpu --format=csv,noheader,nounits | awk -F', ' '/P100/{print $2}'; }
+# hard stop: the P100 at 80 C or more kills the running server and bench and ends the queue
+ABORT=$L/aibox3-h2h-$TAG.abort
+( while true; do
+    t=$(p100_temp)
+    if [ "${t:-0}" -ge 80 ]; then
+      echo "!!! P100 at ${t} C: stopping the queue ($(date +%T))" | tee $ABORT
+      pkill -f "cascade/bench/bench-server.py"; pkill -f "cascade/engine/serve-test.py"
+      pkill -TERM -f -- "--port 4741[01]"; sleep 10   # only this queue's servers, never the farm's
+      pkill -KILL -f -- "--port 4741[01]"
+      exit 0
+    fi
+    sleep 2
+  done ) &
+DOG=$!
+trap 'kill $MON $DOG 2>/dev/null' EXIT
+aborted() { [ -f $ABORT ] && { echo "queue stopped: P100 reached 80 C"; exit 3; }; }
 cool() {
   local t; t=$(p100_temp)
   while [ "${t:-0}" -ge 70 ]; do echo "P100 at ${t} C, cooling"; sleep 20; t=$(p100_temp); done
   echo "P100 at ${t} C"
 }
 serve() { # label binary port [extra args]
+  aborted
   local label=$1 bin=$2 port=$3; shift 3
   local log=$L/server-aibox3-$label-$TAG.log
   cool
@@ -35,11 +51,11 @@ serve() { # label binary port [extra args]
 }
 stop() { kill -TERM $PID 2>/dev/null; sleep 15; kill -KILL $PID 2>/dev/null; sleep 5; }
 
-serve stock "$STOCK" 47411; stop
-serve cascade build/bin/llama-cascade-server 47410
-cool
+serve stock "$STOCK" 47411; stop; aborted
+serve cascade build/bin/llama-cascade-server 47410; aborted
+cool; aborted
 timeout 3000 python3 cascade/engine/serve-test.py 47410 || echo "SERVER CHECKS FAILED"
-stop
+stop; aborted
 echo "max temperature per GPU, and seconds with any throttle reason other than idle:"
 awk -F', ' '{n=$3; t=$4+0; if (t>mx[n]) mx[n]=t; if ($9 != "0x0000000000000000" && $9 != "0x0000000000000001") th[n]++} END{for (k in mx) printf "  %-28s max %d C, throttled %d s\n", k, mx[k], th[k]}' $L/thermal-aibox3-$TAG.csv
 echo AIBOX3-H2H-DONE
