@@ -1062,6 +1062,7 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_cascade_hc  = nullptr; // [n_hc, n_tokens] stream at the end of a cascade stage that is not the last
 
     std::vector<ggml_tensor *> t_layer_inp;
 

@@ -6,7 +6,7 @@
 BIN=build/bin/llama-server
 SHARED=(-ngl 99 --split-mode layer --parallel 1 --threads 8 --batch-size 1024 --ubatch-size 1024
         -v --log-timestamps --log-prefix --backend-sampling --override-tensor per_layer_token_embd=CPU
-        --reasoning-effort low --temp 1 --top-p 0.95 --top-k 20 --min-p 0 --ctx-size 131072
+        --reasoning-effort low --temp 1 --top-p 0.95 --top-k 20 --min-p 0 --ctx-size 262144
         --flash-attn on --jinja --cache-type-k q8_0 --cache-type-v q8_0 --lazy-mode off)
 case "$(hostname)" in
   aibox3)

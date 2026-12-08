@@ -72,6 +72,13 @@ struct llama_cparams {
 
     llama_context * ctx_other;
 
+    // cascade stage layer range [il_begin, il_end), see llama_context_params
+    int32_t cascade_il_begin = 0;
+    int32_t cascade_il_end   = -1;
+    // host rows [n_tokens][n_hc] for the stage input, set by llama_cascade_set_hc()
+    const float * cascade_hc_in   = nullptr;
+    int32_t       cascade_hc_in_n = 0;
+
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
 };

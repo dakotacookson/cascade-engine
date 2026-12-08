@@ -3465,6 +3465,22 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             }
                         }
+
+                        // a cascade stage keeps the cache of its own layers only
+                        if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
+                            (cparams.cascade_il_begin > 0 || cparams.cascade_il_end < (int32_t) hparams.n_layer())) {
+                            const uint32_t b = cparams.cascade_il_begin;
+                            const uint32_t e = cparams.cascade_il_end;
+                            auto in_stage = [b, e](llama_memory_hybrid::layer_filter_cb f) -> llama_memory_hybrid::layer_filter_cb {
+                                if (!f) {
+                                    return f;
+                                }
+                                return [f, b, e](uint32_t il) { return il >= b && il < e && f(il); };
+                            };
+                            filter_attn = in_stage(filter_attn);
+                            filter_recr = in_stage(filter_recr);
+                            filter_idx  = in_stage(filter_idx);
+                        }
                     }
 
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {

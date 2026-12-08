@@ -365,6 +365,14 @@ private:
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
+
+public:
+    // cascade stage stream: input rows kept until the next decode, output rows of the last decode
+    std::vector<float> cascade_hc_in;
+    std::vector<float> cascade_hc_out;
+    int32_t            cascade_hc_out_n = 0;
+    void cascade_set_hc(const float * data, int32_t n_tokens);
+private:
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 
     struct sampling_info {
