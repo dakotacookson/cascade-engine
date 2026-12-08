@@ -586,7 +586,10 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             (!model.has_tensor_overrides() || cascade_pp_force) &&
-            cparams.moe_cache_size == 0; // not supported by the MoE cache
+            cparams.moe_cache_size == 0 && // not supported by the MoE cache
+            // a cascade stage runs on one device and pipelines through the stages itself; the copies of the
+            // compute buffers would double the memory at 262K
+            cparams.cascade_il_begin == 0 && cparams.cascade_il_end >= (int32_t) hparams.n_layer() && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP;
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
