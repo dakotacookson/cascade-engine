@@ -66,14 +66,17 @@ wait_ready()
 rows = []
 last_msgs: Any = None
 last_reply: Any = None
+SKIP = set(os.environ.get("BENCH_SKIP", "").split(","))  # e.g. BENCH_SKIP=240K when the context is smaller
 for name, path, n in TESTS:
+    if name in SKIP:
+        continue
     msgs = [{"role": "user", "content": open(path).read()}]
     row, reply = run(name, msgs, n)
     rows.append(row)
     last_msgs, last_reply = msgs, reply
 turn2 = last_msgs + [{"role": "assistant", "content": last_reply.get("content") or "", "reasoning_content": last_reply.get("reasoning_content") or ""},
                      {"role": "user", "content": "Summarize that in three sentences."}]
-row, _ = run("240K-turn2", turn2, 256)
+row, _ = run(f"{rows[-1]['test']}-turn2", turn2, 256)
 rows.append(row)
 os.makedirs(os.path.expanduser("~/cascade-logs"), exist_ok=True)
 with open(os.path.expanduser(f"~/cascade-logs/bench-{LABEL}.json"), "w") as f:
