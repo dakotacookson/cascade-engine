@@ -23,6 +23,7 @@ struct test_cfg {
     int         mtp   = 0;     // > 0: speculative generation with this many MTP drafts per step
     bool        cascade = false; // generation cascade: front stages run ahead on the MTP guess while the last stage checks
     int         nseq    = 0;     // > 0: every stage gets this many sequences in a unified cache (overhead check)
+    int         pbranch = 1;     // pgen with a tree of guesses: the top B MTP candidates at each level (B > 1)
     bool        pgen    = false; // pipelined generation: each stage works on a different token, the front stages on MTP guesses
     bool        rank    = false; // log where the true token ranks among the MTP's top 4 (costs a vocab sort per draft)
     int         suffix  = 0;     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
@@ -124,7 +125,11 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             c.n_seq_max  = cfg.nseq;
             c.kv_unified = true;
         }
-        if (cfg.pgen && s.il_end >= 0 && s.il_end < n_layer) {
+        if (cfg.pgen && cfg.pbranch > 1 && s.il_end >= 0 && s.il_end < n_layer) {
+            // branching: the decided prefix, the B nodes of one level and the B*B of the next, a sequence each
+            c.n_seq_max  = cfg.pbranch*cfg.pbranch + cfg.pbranch + 2;
+            c.kv_unified = true;
+        } else if (cfg.pgen && s.il_end >= 0 && s.il_end < n_layer) {
             // front stages: seq 1..4 hold the recurrent state saved before each token, by position % 4
             c.n_seq_max  = 5;
             c.kv_unified = true;
@@ -208,6 +213,11 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 unsetenv("CASCADE_DRAFT_VOCAB");
             }
             c.n_rs_seq = 0;
+            if (cfg.pgen && cfg.pbranch > 1) {
+                // the children guesses of B nodes in one batch, a sequence each
+                c.n_seq_max  = cfg.pbranch + 1;
+                c.kv_unified = true;
+            }
             // at 262K the MTP layer's prompt compute buffer at ubatch 1024 (1.5 GiB) does not fit next to the last stage
             c.n_ubatch = std::min<uint32_t>(c.n_ubatch, 256);
             m.ctx = llama_init_from_model(model, c);
@@ -256,6 +266,434 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             }
         }
         const double ms_prompt = ms_since(t0);
+
+        if (cfg.pgen && cfg.pbranch > 1) {
+            // branching pipelined generation: as pgen, but the front stages run a tree of guesses, the top B MTP
+            // candidates at each level. Each node has its own sequence in each front stage, copied from its parent's,
+            // so a wrong branch is dropped with a seq_rm and nothing is restored. The last stage runs only decided
+            // tokens, in order, on seq 0, and samples every token itself: the output is plain one-token decode.
+            const int n_st = (int) st.size();
+            const int B    = cfg.pbranch;
+            const int n_front = n_st - 1;
+            struct node {
+                llama_pos pos;
+                llama_token tok;
+                int  parent;            // node index, -1 once its parent is decided and gone
+                int  next = 0;          // next stage to run it
+                bool decided = false;
+                bool alive = true;
+                std::vector<int> seq;   // its sequence in each front stage, -1 = not run there yet
+                std::vector<float> hc;  // stream row for the stage it runs next
+            };
+            std::vector<node> nodes;
+            std::vector<std::vector<int>> free_seq(n_front);
+            std::vector<int> base(n_front, 0); // per front stage: the sequence holding the decided prefix
+            for (int s = 0; s < n_front; ++s) {
+                for (int k = llama_n_seq_max(st[s].ctx) - 1; k >= 1; --k) {
+                    free_seq[s].push_back(k);
+                }
+            }
+            auto mem_of = [&](int s) { return llama_get_memory(st[s].ctx); };
+            auto drop_seq = [&](int s, int k) {
+                llama_memory_seq_rm(mem_of(s), k, -1, -1);
+                free_seq[s].push_back(k);
+            };
+            // a node and everything below it, unless decided (a decided node's sequences belong to base)
+            std::function<void(int)> discard = [&](int i) {
+                for (size_t j = 0; j < nodes.size(); ++j) {
+                    if (nodes[j].alive && nodes[j].parent == i) {
+                        discard((int) j);
+                    }
+                }
+                auto & n = nodes[i];
+                if (!n.decided) {
+                    for (int s = 0; s < n_front; ++s) {
+                        if (n.seq[s] >= 0) {
+                            drop_seq(s, n.seq[s]);
+                        }
+                    }
+                }
+                n.alive = false;
+                std::vector<float>().swap(n.hc);
+            };
+            auto add_node = [&](llama_pos pos, llama_token tok, int parent, bool decided) {
+                node n;
+                n.pos = pos; n.tok = tok; n.parent = parent; n.decided = decided;
+                n.seq.assign(n_front, -1);
+                nodes.push_back(std::move(n));
+                return (int) nodes.size() - 1;
+            };
+            auto top_b = [&](const float * lg) {
+                std::vector<int> idx(n_vd);
+                for (int i = 0; i < n_vd; ++i) idx[i] = i;
+                std::nth_element(idx.begin(), idx.begin() + B, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+                std::sort(idx.begin(), idx.begin() + B, [&](int a, int b) { return lg[a] > lg[b]; });
+                return std::vector<llama_token>(idx.begin(), idx.begin() + B);
+            };
+
+            // MTP: true entries up to mtp_pos, its top B for mtp_pos + 1, its own hidden row
+            llama_pos mtp_pos = -1;
+            std::vector<llama_token> mtp_top;
+            std::vector<float> mtp_row;
+            auto mtp_true = [&](llama_token tok, llama_pos pos, const float * h) {
+                llama_memory_seq_rm(llama_get_memory(m.ctx), 0, pos, -1);
+                if (!mtp_feed(m, {tok}, pos, {h}, true)) {
+                    return false;
+                }
+                mtp_pos = pos;
+                mtp_top = top_b(llama_get_logits_ith(m.ctx, -1));
+                const float * r = llama_get_embeddings_nextn_ith(m.ctx, -1);
+                mtp_row.assign(r, r + n_hc);
+                return true;
+            };
+            // children candidates of the given nodes, all at mtp_pos or all at mtp_pos + 1 (one batch, a sequence each)
+            auto mtp_children = [&](const std::vector<int> & ns, std::vector<std::vector<llama_token>> & res) {
+                res.assign(ns.size(), {});
+                std::vector<int> deep;
+                for (size_t i = 0; i < ns.size(); ++i) {
+                    const auto & n = nodes[ns[i]];
+                    if (n.pos == mtp_pos) {
+                        res[i] = mtp_top;
+                    } else if (n.pos == mtp_pos + 1) {
+                        deep.push_back((int) i);
+                    }
+                }
+                if (deep.empty()) {
+                    return true;
+                }
+                auto * mm = llama_get_memory(m.ctx);
+                common_batch b(m.ctx);
+                for (size_t j = 0; j < deep.size(); ++j) {
+                    const int k = 1 + (int) j;
+                    llama_memory_seq_cp(mm, 0, k, -1, -1);
+                    const auto & n = nodes[ns[deep[j]]];
+                    const int32_t idx = b.add(n.tok, n.pos, k, true);
+                    b.set_embd_state(idx, { mtp_row.data(), 1, (size_t) m.n_embd });
+                }
+                if (llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+                    LOG_ERR("cascade: pbranch MTP decode failed\n");
+                    return false;
+                }
+                for (size_t j = 0; j < deep.size(); ++j) {
+                    res[deep[j]] = top_b(llama_get_logits_ith(m.ctx, (int32_t) j));
+                }
+                for (size_t j = 0; j < deep.size(); ++j) {
+                    llama_memory_seq_rm(mm, 1 + (int) j, -1, -1);
+                }
+                return true;
+            };
+
+            // one persistent worker per stage
+            struct worker {
+                std::thread th;
+                std::mutex mx;
+                std::condition_variable cv;
+                std::function<bool()> job;
+                bool has = false, done = false, ok = true, quit = false;
+            };
+            std::vector<std::unique_ptr<worker>> wk;
+            for (int i = 0; i < n_st; ++i) {
+                wk.emplace_back(new worker());
+                worker * w = wk.back().get();
+                w->th = std::thread([w]() {
+                    while (true) {
+                        std::unique_lock<std::mutex> lk(w->mx);
+                        w->cv.wait(lk, [w] { return w->has || w->quit; });
+                        if (w->quit) {
+                            return;
+                        }
+                        auto job = std::move(w->job);
+                        w->has = false;
+                        lk.unlock();
+                        const bool ok = job();
+                        lk.lock();
+                        w->ok = ok;
+                        w->done = true;
+                        w->cv.notify_all();
+                    }
+                });
+            }
+            struct pool_guard_t {
+                std::vector<std::unique_ptr<worker>> & wk;
+                ~pool_guard_t() {
+                    for (auto & w : wk) {
+                        {
+                            std::lock_guard<std::mutex> lk(w->mx);
+                            w->quit = true;
+                        }
+                        w->cv.notify_all();
+                        w->th.join();
+                    }
+                }
+            } pool_guard{wk};
+
+            std::vector<double> busy(n_st, 0.0);
+            std::vector<int64_t> n_tok_stage(n_st, 0);
+            // stage s runs its nodes in one batch, a sequence each (in sequence order, which the ubatch keeps)
+            auto run_stage = [&](int s, std::vector<int> & ns) {
+                const auto t = clk::now();
+                const bool last_stage = s + 1 == n_st;
+                common_batch b(st[s].ctx);
+                std::vector<float> hc_in;
+                for (int i : ns) {
+                    const auto & n = nodes[i];
+                    b.add(n.tok, n.pos, last_stage ? 0 : n.seq[s], last_stage);
+                    if (s > 0) {
+                        hc_in.insert(hc_in.end(), n.hc.begin(), n.hc.end());
+                    }
+                }
+                if (s > 0) {
+                    llama_cascade_set_hc(st[s].ctx, hc_in.data(), (int32_t) ns.size());
+                }
+                if (llama_process(st[s].ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+                    LOG_ERR("cascade: pbranch stage %d decode failed (%zu tokens)\n", s, ns.size());
+                    return false;
+                }
+                if (!last_stage) {
+                    int32_t n_out = 0;
+                    const float * o = llama_cascade_get_hc(st[s].ctx, &n_out);
+                    if (!o || n_out != (int32_t) ns.size()) {
+                        LOG_ERR("cascade: pbranch stage %d returned %d rows, expected %zu\n", s, n_out, ns.size());
+                        return false;
+                    }
+                    for (size_t j = 0; j < ns.size(); ++j) {
+                        nodes[ns[j]].hc.assign(o + j*n_hc, o + (j + 1)*n_hc);
+                    }
+                } else {
+                    llama_synchronize(st[s].ctx);
+                }
+                busy[s] += ms_since(t);
+                n_tok_stage[s] += (int64_t) ns.size();
+                return true;
+            };
+
+            std::vector<llama_token> out;
+            llama_token x = pick_last(last, -1);
+            out.push_back(x);
+            const llama_pos L = (llama_pos) prompt.size();
+            if (!mtp_true(x, L, h_prev.data())) {
+                return 1;
+            }
+            add_node(L, x, -1, true);
+            int n_hit = 0, n_miss = 0, n_ticks = 0, n_stall = 0, n_hit_rank[8] = {0};
+            int64_t max_front = 0;
+            double ms_par = 0, ms_book = 0;
+            const auto tg = clk::now();
+            while ((int) out.size() < n_gen && !llama_vocab_is_eog(vocab, out.back())) {
+                auto t1 = clk::now();
+                // who runs where this tick; front stages give each node its own copy of its parent's sequence
+                std::vector<std::vector<int>> at(n_st);
+                for (size_t i = 0; i < nodes.size(); ++i) {
+                    if (nodes[i].alive && nodes[i].next < n_st) {
+                        at[nodes[i].next].push_back((int) i);
+                    }
+                }
+                for (int s = 0; s < n_front; ++s) {
+                    for (int i : at[s]) {
+                        auto & n = nodes[i];
+                        const int src = n.parent >= 0 && nodes[n.parent].alive && nodes[n.parent].seq[s] >= 0 ?
+                            nodes[n.parent].seq[s] : base[s];
+                        if (free_seq[s].empty()) {
+                            LOG_ERR("cascade: pbranch stage %d is out of sequences\n", s);
+                            return 1;
+                        }
+                        const int k = free_seq[s].back();
+                        free_seq[s].pop_back();
+                        llama_memory_seq_cp(mem_of(s), src, k, -1, -1);
+                        n.seq[s] = k;
+                        if (n.decided) {
+                            // a decided node's sequence is the new decided prefix of this stage
+                            if (base[s] != k) {
+                                drop_seq(s, base[s]);
+                            }
+                            base[s] = k;
+                        }
+                    }
+                    std::sort(at[s].begin(), at[s].end(), [&](int a, int b) { return nodes[a].seq[s] < nodes[b].seq[s]; });
+                    max_front = std::max<int64_t>(max_front, (int64_t) at[s].size());
+                }
+                ms_book += ms_since(t1);
+
+                t1 = clk::now();
+                std::vector<int> used;
+                for (int s = 0; s < n_st; ++s) {
+                    if (at[s].empty()) {
+                        continue;
+                    }
+                    worker * w = wk[s].get();
+                    std::vector<int> * ns = &at[s];
+                    {
+                        std::lock_guard<std::mutex> lk(w->mx);
+                        w->job = [&, s, ns]() { return run_stage(s, *ns); };
+                        w->has = true;
+                        w->done = false;
+                    }
+                    w->cv.notify_all();
+                    used.push_back(s);
+                }
+                bool ok = true;
+                for (int s : used) {
+                    worker * w = wk[s].get();
+                    std::unique_lock<std::mutex> lk(w->mx);
+                    w->cv.wait(lk, [w] { return w->done; });
+                    ok = ok && w->ok;
+                }
+                if (!ok) {
+                    return 1;
+                }
+                for (int s = 0; s < n_st; ++s) {
+                    for (int i : at[s]) {
+                        nodes[i].next++;
+                    }
+                }
+                ms_par += ms_since(t1);
+                n_ticks++;
+
+                t1 = clk::now();
+                // the last stage decided the token after its node
+                if (!at[n_st - 1].empty()) {
+                    const int d = at[n_st - 1][0];
+                    const llama_token y = pick_last(last, -1);
+                    const float * h = llama_get_embeddings_nextn_ith(last, 0);
+                    out.push_back(y);
+                    if (!mtp_true(y, nodes[d].pos + 1, h)) {
+                        return 1;
+                    }
+                    int hit = -1, rank = 0;
+                    for (size_t j = 0; j < nodes.size(); ++j) {
+                        if (nodes[j].alive && nodes[j].parent == d) {
+                            if (nodes[j].tok == y) {
+                                hit = (int) j;
+                            }
+                        }
+                    }
+                    // the rank of the hit among its siblings, in creation order (= MTP rank)
+                    if (hit >= 0) {
+                        for (size_t j = 0; j < (size_t) hit; ++j) {
+                            rank += nodes[j].alive && nodes[j].parent == d;
+                        }
+                    }
+                    // detach d's children from d, then drop the wrong ones
+                    for (size_t j = 0; j < nodes.size(); ++j) {
+                        if (nodes[j].alive && nodes[j].parent == d) {
+                            nodes[j].parent = -1;
+                            if ((int) j != hit) {
+                                discard((int) j);
+                            }
+                        }
+                    }
+                    nodes[d].alive = false;
+                    std::vector<float>().swap(nodes[d].hc);
+                    if (hit >= 0) {
+                        n_hit++;
+                        n_hit_rank[std::min(rank, 7)]++;
+                        auto & c = nodes[hit];
+                        c.decided = true;
+                        for (int s = 0; s < n_front; ++s) {
+                            if (c.seq[s] >= 0 && base[s] != c.seq[s]) {
+                                drop_seq(s, base[s]);
+                                base[s] = c.seq[s];
+                            }
+                        }
+                    } else {
+                        n_miss++;
+                        add_node(nodes[d].pos + 1, y, -1, true);
+                    }
+                }
+                // children for the nodes that just left stage 0
+                std::vector<int> ns;
+                for (size_t i = 0; i < nodes.size(); ++i) {
+                    if (nodes[i].alive && nodes[i].next == 1) {
+                        bool has_child = false;
+                        for (size_t j = i + 1; j < nodes.size() && !has_child; ++j) {
+                            has_child = nodes[j].alive && nodes[j].parent == (int) i;
+                        }
+                        if (!has_child) {
+                            ns.push_back((int) i);
+                        }
+                    }
+                }
+                if (!ns.empty()) {
+                    std::vector<std::vector<llama_token>> cand;
+                    if (!mtp_children(ns, cand)) {
+                        return 1;
+                    }
+                    for (size_t i = 0; i < ns.size(); ++i) {
+                        if (cand[i].empty()) {
+                            n_stall++;
+                            continue;
+                        }
+                        const llama_pos pos = nodes[ns[i]].pos + 1;
+                        for (llama_token t : cand[i]) {
+                            add_node(pos, t, ns[i], false);
+                        }
+                    }
+                }
+                // compact once the dead nodes pile up: indices are only kept by parent links of live nodes
+                if (nodes.size() > 4096) {
+                    std::vector<int> remap(nodes.size(), -1);
+                    std::vector<node> keep;
+                    for (size_t i = 0; i < nodes.size(); ++i) {
+                        if (nodes[i].alive) {
+                            remap[i] = (int) keep.size();
+                            keep.push_back(std::move(nodes[i]));
+                        }
+                    }
+                    for (auto & n : keep) {
+                        n.parent = n.parent >= 0 ? remap[n.parent] : -1;
+                    }
+                    nodes.swap(keep);
+                }
+                ms_book += ms_since(t1);
+            }
+            const double ms_gen = ms_since(tg);
+            const int n_new = (int) out.size() - 1;
+            std::string text;
+            for (auto t : out) {
+                text += common_token_to_piece(vocab, t);
+            }
+            LOG("\n--- output (%zu tokens) ---\n%s\n---\n", out.size(), text.c_str());
+            LOG("cascade: prompt %zu tokens %s: %.1f ms (%.1f t/s)\n", prompt.size(), cfg.pipe ? "pipelined" : "one stage after the other", ms_prompt, 1000.0*prompt.size()/ms_prompt);
+            LOG("cascade: BRANCHING GENERATION (B=%d): %d tokens, %.1f t/s, %.2f ms/token | %d ticks (%.2f ms: stages %.2f, MTP+bookkeeping %.2f) | branch hit %d, miss %d (%.1f%%), stalls %d, widest front batch %lld\n",
+                B, n_new, 1000.0*n_new/ms_gen, ms_gen/n_new, n_ticks, ms_gen/n_ticks, ms_par/n_ticks, ms_book/n_ticks,
+                n_hit, n_miss, 100.0*n_hit/std::max(1, n_hit + n_miss), n_stall, (long long) max_front);
+            std::string rk;
+            for (int r = 0; r < B && r < 8; ++r) {
+                rk += " " + std::to_string(r + 1) + ":" + std::to_string(n_hit_rank[r]);
+            }
+            LOG("cascade: hits by candidate rank:%s\n", rk.c_str());
+            for (int s = 0; s < n_st; ++s) {
+                LOG("cascade: stage %d layers [%d, %d): busy %.2f ms/tick (%.0f%% of the time), %.2f tokens/tick\n", s, st[s].il_begin,
+                    st[s].il_end < 0 ? n_layer : st[s].il_end, busy[s]/n_ticks, 100.0*busy[s]/ms_gen, (double) n_tok_stage[s]/n_ticks);
+            }
+            if (ref) {
+                if (!ref_decode(ref, prompt, 0, n_ubatch)) {
+                    return 1;
+                }
+                std::vector<llama_token> rout;
+                llama_pos rp = (llama_pos) prompt.size();
+                const auto t2 = clk::now();
+                while (rout.size() < out.size()) {
+                    const llama_token t = pick_ref(llama_get_logits_ith(ref, -1), n_vocab);
+                    rout.push_back(t);
+                    if (llama_vocab_is_eog(vocab, t) || rout.size() == out.size()) {
+                        break;
+                    }
+                    if (!ref_decode(ref, {t}, rp++, n_ubatch)) {
+                        return 1;
+                    }
+                }
+                LOG("cascade: reference (stock, one token per step): %.1f t/s\n", 1000.0*rout.size()/ms_since(t2));
+                for (size_t i = 0; i < std::min(out.size(), rout.size()); ++i) {
+                    if (out[i] != rout[i]) {
+                        LOG("cascade: CHECK DIFF at token %zu of %zu\n", i, out.size());
+                        return 2;
+                    }
+                }
+                LOG("cascade: CHECK PASS: all %zu tokens identical to the stock model\n", out.size());
+            }
+            return 0;
+        }
 
         if (cfg.pgen) {
             // pipelined generation: every tick each stage runs one token, stage s on position p + (n_st - 1 - s).
@@ -1185,6 +1623,7 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
         else if (k == "mtp")    cfg.mtp   = std::stoi(v);
         else if (k == "cascade") cfg.cascade = v != "0";
         else if (k == "pgen")    cfg.pgen    = v != "0";
+        else if (k == "pbranch") cfg.pbranch = std::max(1, std::min(8, std::stoi(v)));
         else if (k == "nseq")    cfg.nseq    = std::stoi(v);
         else if (k == "suffix") cfg.suffix = std::stoi(v);
         else if (k == "rank")   cfg.rank   = v != "0";

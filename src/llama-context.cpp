@@ -390,6 +390,7 @@ llama_context::llama_context(
     {
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
+        hprof.on = getenv("CASCADE_HOST_PROF") && atoi(getenv("CASCADE_HOST_PROF")) != 0;
 
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
@@ -1844,12 +1845,14 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    const int64_t hp_t0 = hprof.on ? ggml_time_us() : 0;
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
 
+    const int64_t hp_t1 = hprof.on ? ggml_time_us() : 0;
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -1887,7 +1890,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        hprof.n_built++;
     }
+    const int64_t hp_t2 = hprof.on ? ggml_time_us() : 0;
 
     // set the input data for the input tensors
     {
@@ -1899,11 +1904,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t hp_t3 = hprof.on ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+    if (hprof.on) {
+        const int64_t t4 = ggml_time_us();
+        hprof.ms_apply  += (hp_t1 - hp_t0)/1000.0;
+        hprof.ms_graph  += (hp_t2 - hp_t1)/1000.0;
+        hprof.ms_inputs += (hp_t3 - hp_t2)/1000.0;
+        hprof.ms_launch += (t4 - hp_t3)/1000.0;
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -2174,6 +2187,26 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    struct hp_scope {
+        const llama_context & c;
+        int64_t t0;
+        ~hp_scope() {
+            if (!c.hprof.on) {
+                return;
+            }
+            auto & h = c.hprof;
+            h.ms_decode += (ggml_time_us() - t0)/1000.0;
+            if (++h.n % 256 == 0) {
+                LLAMA_LOG_INFO("host prof [%d, %d): per decode %.3f ms = apply %.3f + graph %.3f (%lld built of %lld) + inputs %.3f + launch %.3f + other %.3f\n",
+                    c.cparams.cascade_il_begin, c.cparams.cascade_il_end, h.ms_decode/h.n, h.ms_apply/h.n, h.ms_graph/h.n,
+                    (long long) h.n_built, (long long) h.n, h.ms_inputs/h.n, h.ms_launch/h.n,
+                    (h.ms_decode - h.ms_apply - h.ms_graph - h.ms_inputs - h.ms_launch)/h.n);
+                h = {};
+                h.on = true;
+            }
+        }
+    } hp_guard{*this, hprof.on ? ggml_time_us() : 0};
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);

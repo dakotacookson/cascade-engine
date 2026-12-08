@@ -136,10 +136,58 @@ loading anything larger.
 costs the same as the harness (32.7 vs 31.3 ms at 120K, 26.6 vs 26.0 at 30K) and the same as stock (32.8 ms). The gap
 was draft acceptance on different prompts, not speed.
 
-**Built, testing now (queue 20/21):** interval prompt checkpoints in the server (every 16K tokens, at most 16, saved by
-each stage right after its chunk so the pipeline never waits), warm-up at load, per-phase host timers
-(`CASCADE_HOST_PROF=1`), guess hit-rate measurements (MTP top-1..4 at 1-3 ahead, early exit after each card), and a
-guess dump plus replay script for a memory-adapted (kNN) guesser (`cascade/tools/knn_draft_sim.py`).
+**Server, same flags as section 1 (MTP 2, temp 1), after the indexer and get_rows fixes:**
+
+| prompt | stock | morning | now | prefill now (stock) |
+|---|---|---|---|---|
+| code | 85.6 | 100.0 | **105.4** | |
+| prose | 68.2 | 81.8 | **85.4** | |
+| 30K | 72.5 | 80.1 | **85.5** | 2559 (1299) |
+| 120K | 66.6 | 63.1 | **71.6** | 2223 (1170) |
+| 240K | 49.2 | 55.6 | **58.9** | |
+
+Faster than stock at every length. Stock numbers are from the morning session.
+
+**Interval prompt checkpoints** (every 16K tokens, at most 16, saved by each stage right after its chunk): a 240K
+prompt sharing ~120K tokens with the previous one restored the checkpoint at 114688 and took 87 s instead of ~141 s.
+A follow-up turn on a 249K conversation starts in 0.3 s. Not yet checked token for token at temp 0 on the restore path.
+**Warm-up at load:** 6.5 s, before the server reports ready.
+
+**Host time per decode at 240K** (`CASCADE_HOST_PROF=1`, plain): cards spend 4.3 / 7.5 / 1.4 ms in the decode call.
+Graph reuse works (254 of 256). The k-pool input fill costs 0.41 ms per card (0.004-0.02 at 16K), and kernel launch
+on cards 1 and 2 rises from 0.16 / 0.14 ms at 16K to 1.68 / 0.91 ms at 240K. At 30K CUDA graphs are reused cleanly;
+a 240K debug run is next.
+
+**Guess hit rates at temp 1** (true token in MTP top N, earlier guesses right):
+
+| prompt | 1 ahead top 1 / top 3 | 2 ahead top 1 / top 3 / top 4 | 3 ahead top 3 |
+|---|---|---|---|
+| code | 70% / 91% | 54% / 75% / 81% | 47% |
+| 30K | 78% / 90% | 59% / 74% / 80% | 52% |
+| 120K | 80% / 89% | 71% / 84% / 86% | 79% |
+
+Early exit (output head on the stream after card 0 or 1) measured 0.0%: almost certainly a broken measurement, parked.
+
+**Memory-adapted guesser, replayed on 2K-token dumps** (kNN over MTP hidden states, 30% mixed in): 2 ahead top 1
+57 -> 61% (code) and 51 -> 57% (30K); top 3 79 -> 79% and 70 -> 74%. Helps top 1 a little, does not close the gap.
+
+**Conversation (suffix) cache + MTP 2:** used on 72% of steps at 30K (draft 1.8 ms instead of ~5), 8% on short code.
+
+**Branching cascade** (`pgen=1 pbranch=B`): each front-stage node gets its own sequence, the last stage stays exact.
+B=2 is exact (128 tokens vs stock); B=3 diverges (bug, open). It loses on one box:
+
+| mode (temp 1) | code | 30K |
+|---|---|---|
+| plain | 75.0 | 68.5 |
+| **MTP 2** | **83.5** | **95.9** |
+| pipelined (pgen) | 77.3 | 62.3 |
+| branching B=2 | 54.4 | 9.1 |
+| branching B=3 | 45.9 | 5.8 |
+
+Branch hits were 68-78%, as measured. The cost per tick is the problem: on this MoE model each extra token reads other
+experts (card 0: 5.2 ms for 1 token, 7.4 for 3, 8.8 for 6), and sequence copy/remove scan the whole cache (62-97 ms
+per tick at 30K). To revisit across boxes, where hop latency is idle time worth filling, after the B>=3 bug and the
+bookkeeping are fixed.
 
 **Plan agreed:** a branching cascade (pipelined decode with 2-3 guessed branches in flight, exact multi-draft
 speculative sampling), fed by an MTP head that adapts to the conversation, with spare boxes supplying guesses instead
