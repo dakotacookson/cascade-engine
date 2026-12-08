@@ -462,21 +462,40 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
 // stage input of a cascade stage that does not start at layer 0: the hyper-connection stream of the previous stage
 class llm_graph_input_cascade_hc : public llm_graph_input_i {
 public:
-    llm_graph_input_cascade_hc(const llama_cparams & cparams) : cparams(cparams) {}
+    // the values are copied: a reused graph keeps this object, and the params it was built with are gone by then
+    llm_graph_input_cascade_hc(const llama_cparams & cparams) { take(cparams); }
 
     void set_input(const llama_ubatch * ubatch) override {
-        GGML_ASSERT(cparams.cascade_hc_in && "cascade stage: llama_cascade_set_hc() was not called before llama_decode()");
-        GGML_ASSERT(cparams.cascade_hc_in_n == (int32_t) ubatch->n_tokens && "cascade stage: input rows must match the batch (one ubatch per decode)");
-        ggml_backend_tensor_set(hc, cparams.cascade_hc_in, 0, ggml_nbytes(hc));
+        GGML_ASSERT(hc_in && "cascade stage: llama_cascade_set_hc() was not called before llama_decode()");
+        if (hc_in_n != (int32_t) ubatch->n_tokens) {
+            GGML_ABORT("cascade stage [%d, %d): %d input rows but the ubatch has %u tokens",
+                il_begin, il_end, hc_in_n, ubatch->n_tokens);
+        }
+        ggml_backend_tensor_set(hc, hc_in, 0, ggml_nbytes(hc));
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        return hc->ne[1] == (int64_t) params.ubatch.n_tokens;
+        if (hc->ne[1] != (int64_t) params.ubatch.n_tokens) {
+            return false;
+        }
+        take(params.cparams);
+        return true;
     }
 
     ggml_tensor * hc = nullptr; // F32 [n_hc, n_tokens]
 
-    const llama_cparams & cparams;
+private:
+    void take(const llama_cparams & cp) {
+        hc_in    = cp.cascade_hc_in;
+        hc_in_n  = cp.cascade_hc_in_n;
+        il_begin = cp.cascade_il_begin;
+        il_end   = cp.cascade_il_end;
+    }
+
+    const float * hc_in    = nullptr;
+    int32_t       hc_in_n  = 0;
+    int32_t       il_begin = 0;
+    int32_t       il_end   = 0;
 };
 
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :

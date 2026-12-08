@@ -141,9 +141,9 @@ struct engine {
             c.cascade_il_begin = s.il_begin;
             c.cascade_il_end   = s.il_end;
             c.cascade_out_topk = i + 2 == bounds.size() ? out_k : 0;
-            if (n_draft > 0) {
-                c.n_rs_seq = n_draft;
-            }
+            // n_rs_seq 0 crashed on the first request (the batch reached a stage in a different split); every
+            // tested configuration has at least 2
+            c.n_rs_seq = std::max(n_draft, 2);
             s.ctx = llama_init_from_model(model, c);
             if (!s.ctx) {
                 LOG_ERR("cascade-serve: failed to create stage [%d, %d)\n", s.il_begin, s.il_end);
