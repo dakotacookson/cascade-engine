@@ -13,7 +13,7 @@
 // Endpoints: /health, /v1/models, /models, /props, /v1/chat/completions, /chat/completions.
 // Settings by environment: CASCADE_SPLIT=15,28 (stage bounds, default: by device), CASCADE_TS=15,13,14 (tensor split
 // when -ts is not given, default for 3 GPUs), CASCADE_PLE_HOST (default 1), CASCADE_SPEC_MIN_P, CASCADE_SPEC_COST,
-// CASCADE_DRAFT_VOCAB, CASCADE_GPU_TOPK.
+// CASCADE_DRAFT_VOCAB (default 65536, 0 = full), CASCADE_SPEC_SAMPLE, CASCADE_GPU_TOPK, CASCADE_MTP.
 
 #include "cascade-core.h"
 
@@ -67,6 +67,7 @@ struct engine {
     int   n_draft    = 0;
     float spec_min_p = 0.0f;
     bool  spec_cost  = false;
+    bool  spec_sample = false; // speculative sampling instead of draft == sampled target token
     int   n_vd       = 0;
     int   out_k      = 0;
     llama_token tok_im_start = LLAMA_TOKEN_NULL;
@@ -101,6 +102,7 @@ struct engine {
         n_draft = draft;
         spec_min_p = env_float("CASCADE_SPEC_MIN_P", 0.0f);
         spec_cost  = env_int("CASCADE_SPEC_COST", 0) != 0;
+        spec_sample = env_int("CASCADE_SPEC_SAMPLE", 0) != 0;
         out_k      = env_int("CASCADE_GPU_TOPK", 0);
 
         std::vector<int> bounds = {0};
@@ -162,7 +164,8 @@ struct engine {
             c.kv_unified = false;
             c.n_rs_seq   = 0;
             c.n_ubatch   = std::min<uint32_t>(c.n_ubatch, 256); // the MTP prompt compute buffer must fit next to the last stage
-            const int dv = env_int("CASCADE_DRAFT_VOCAB", 0);
+            const int dv = env_int("CASCADE_DRAFT_VOCAB", 65536); // ids < 64K hold about 97.5% of real text, the draft head is half the cost
+            setenv("CASCADE_DRAFT_VOCAB", std::to_string(dv).c_str(), 1);
             m.ctx = llama_init_from_model(model, c);
             if (!m.ctx) {
                 LOG_ERR("cascade-serve: failed to create the MTP context\n");
@@ -178,8 +181,8 @@ struct engine {
         if (im.size() == 1) {
             tok_im_start = im[0];
         }
-        LOG_INF("cascade-serve: n_ctx %u, n_ubatch %d, MTP drafts %d (min_p %.2f, cost-aware %d, draft vocab %d), gpu top-k %d\n",
-                n_ctx, n_ubatch, n_draft, spec_min_p, spec_cost, n_vd, out_k);
+        LOG_INF("cascade-serve: n_ctx %u, n_ubatch %d, MTP drafts %d (min_p %.2f, cost-aware %d, draft vocab %d, speculative sampling %d), gpu top-k %d\n",
+                n_ctx, n_ubatch, n_draft, spec_min_p, spec_cost, n_vd, spec_sample, out_k);
         return true;
     }
 
@@ -411,6 +414,8 @@ struct engine {
         while (go && p + n_draft + 1 < (llama_pos) n_ctx) {
             auto t1 = clk::now();
             std::vector<llama_token> d;
+            std::vector<std::vector<std::pair<int, double>>> qd; // draft distributions (speculative sampling)
+            const bool ssamp = spec_sample && pick.temp > 0.0f;
             const int k_step = choose_k(gs.n_steps);
             if (k_step > 0) {
                 std::vector<const float *> hp;
@@ -425,12 +430,26 @@ struct engine {
                 pend_h.clear();
                 for (int k = 0; k < k_step; ++k) {
                     const float * lg = llama_get_logits_ith(m.ctx, -1);
-                    const llama_token t = argmax(lg, n_vd);
+                    llama_token t;
+                    if (ssamp) {
+                        qd.push_back(pick.probs(pick.top_of(lg, n_vd)));
+                        t = pick.sample(qd.back());
+                    } else {
+                        t = argmax(lg, n_vd);
+                    }
                     d.push_back(t);
                     if (k + 1 == k_step) {
                         break;
                     }
-                    if (spec_min_p > 0.0f) {
+                    if (ssamp && spec_min_p > 0.0f) {
+                        double q = 0;
+                        for (const auto & e : qd.back()) {
+                            q = e.first == t ? e.second : q;
+                        }
+                        if (q < spec_min_p) {
+                            break;
+                        }
+                    } else if (spec_min_p > 0.0f) {
                         double sum = 0;
                         for (int j = 0; j < n_vd; ++j) {
                             sum += std::exp((double) (lg[j] - lg[t]));
@@ -463,6 +482,21 @@ struct engine {
             llama_token bonus = -1;
             const int n_d = (int) d.size();
             for (int i = 0; i <= n_d; ++i) {
+                if (ssamp) {
+                    const float * row = llama_get_logits_ith(last, i);
+                    const auto P = pick.probs(out_k > 0 ? pick.top_of_topk(row, out_k) : pick.top_of(row, n_vocab));
+                    if (i == n_d) {
+                        bonus = pick.sample(P);
+                        break;
+                    }
+                    int r = -1;
+                    if (spec_accept(pick, P, qd[i], d[i], r)) {
+                        n_acc++;
+                        continue;
+                    }
+                    bonus = r;
+                    break;
+                }
                 const llama_token t = pick_row(i);
                 if (i < n_d && t == d[i]) {
                     n_acc++;

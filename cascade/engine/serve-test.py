@@ -5,12 +5,13 @@ import json
 import sys
 import time
 import urllib.request
+from typing import Any
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 47400
 URL = f"http://127.0.0.1:{PORT}"
 
 
-def post(body, stream=False):
+def post(body, stream=False) -> Any:
     req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=3600) as r:
         if not stream:

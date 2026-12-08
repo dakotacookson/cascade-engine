@@ -97,6 +97,95 @@ struct picker {
         return draw(top);
     }
 
+    // speculative sampling helpers: the top-k list of a full row or a cascade_out_topk row, and its final distribution
+    std::vector<std::pair<float, int>> top_of(const float * v, int n) const {
+        const int k = std::max(1, std::min(top_k, n));
+        std::vector<std::pair<float, int>> top;
+        top.reserve(k + 1);
+        for (int i = 0; i < n; ++i) {
+            if ((int) top.size() == k && v[i] <= top.back().first) {
+                continue;
+            }
+            auto it = std::upper_bound(top.begin(), top.end(), std::make_pair(v[i], i),
+                    [](const std::pair<float, int> & a, const std::pair<float, int> & b) { return a.first > b.first; });
+            top.insert(it, {v[i], i});
+            if ((int) top.size() > k) {
+                top.pop_back();
+            }
+        }
+        return top;
+    }
+
+    std::vector<std::pair<float, int>> top_of_topk(const float * row, int k) const {
+        std::vector<std::pair<float, int>> top(k);
+        for (int i = 0; i < k; ++i) {
+            top[i] = {row[i], (int) row[k + i]};
+        }
+        std::sort(top.begin(), top.end(), [](const std::pair<float, int> & a, const std::pair<float, int> & b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        if ((int) top.size() > top_k) {
+            top.resize(top_k);
+        }
+        return top;
+    }
+
+    // (id, probability) after temperature, top-p and min-p, the same cuts as draw()
+    std::vector<std::pair<int, double>> probs(const std::vector<std::pair<float, int>> & top) const {
+        std::vector<double> p(top.size());
+        double sum = 0;
+        for (size_t i = 0; i < top.size(); ++i) {
+            p[i] = std::exp((double) (top[i].first - top[0].first)/temp);
+            sum += p[i];
+        }
+        size_t keep = top.size();
+        double cum = 0;
+        for (size_t i = 0; i < top.size(); ++i) {
+            cum += p[i]/sum;
+            if (cum >= top_p) {
+                keep = i + 1;
+                break;
+            }
+        }
+        if (min_p > 0.0f) {
+            const float cut = top[0].first + std::log(min_p);
+            size_t n = 1;
+            while (n < keep && top[n].first >= cut) {
+                n++;
+            }
+            keep = n;
+        }
+        double tot = 0;
+        for (size_t i = 0; i < keep; ++i) {
+            tot += p[i];
+        }
+        std::vector<std::pair<int, double>> out(keep);
+        for (size_t i = 0; i < keep; ++i) {
+            out[i] = {top[i].second, p[i]/tot};
+        }
+        return out;
+    }
+
+    double uniform() {
+        return std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+    }
+
+    int sample(const std::vector<std::pair<int, double>> & d) {
+        double tot = 0;
+        for (const auto & e : d) {
+            tot += e.second;
+        }
+        const double u = uniform()*tot;
+        double acc = 0;
+        for (const auto & e : d) {
+            acc += e.second;
+            if (u < acc) {
+                return e.first;
+            }
+        }
+        return d.back().first;
+    }
+
     int draw(const std::vector<std::pair<float, int>> & top) {
         std::vector<double> p(top.size());
         double sum = 0;
@@ -136,6 +225,42 @@ struct picker {
         return top[keep - 1].second;
     }
 };
+
+// speculative sampling (Leviathan et al.): keep draft d drawn from Q with probability min(1, P(d)/Q(d)), otherwise
+// draw from max(0, P - Q). The kept tokens follow P exactly. Returns true if d is kept, else the replacement in out.
+static bool spec_accept(picker & pk, const std::vector<std::pair<int, double>> & P, const std::vector<std::pair<int, double>> & Q, int d, int & out) {
+    double pd = 0, qd = 0;
+    for (const auto & e : P) {
+        if (e.first == d) {
+            pd = e.second;
+        }
+    }
+    for (const auto & e : Q) {
+        if (e.first == d) {
+            qd = e.second;
+        }
+    }
+    if (qd > 0 && pk.uniform() < std::min(1.0, pd/qd)) {
+        return true;
+    }
+    std::vector<std::pair<int, double>> r;
+    double sum = 0;
+    for (const auto & e : P) {
+        double q = 0;
+        for (const auto & f : Q) {
+            if (f.first == e.first) {
+                q = f.second;
+            }
+        }
+        const double v = std::max(0.0, e.second - q);
+        if (v > 0) {
+            r.push_back({e.first, v});
+            sum += v;
+        }
+    }
+    out = sum > 0 ? pk.sample(r) : pk.sample(P);
+    return false;
+}
 
 static int argmax(const float * v, int n) {
     int best = 0;

@@ -21,16 +21,17 @@ struct test_cfg {
     int         mtp   = 0;     // > 0: speculative generation with this many MTP drafts per step
     bool        cascade = false; // generation cascade: front stages run ahead on the MTP guess while the last stage checks
     bool        rank    = false; // log where the true token ranks among the MTP's top 4 (costs a vocab sort per draft)
-    int         suffix  = 0;
-    std::string dump;
+    int         suffix  = 0;     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
+    std::string dump;            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)
     int         draft_vocab = 0; // > 0: the MTP head scores only the first N token ids
     float       temp  = 1.0f;  // target sampling, default the farm settings: temp 1, top-k 20, top-p 0.95 (temp=0: greedy)
     int         top_k = 20;
     float       top_p = 0.95f;
     uint32_t    seed  = 1234;
-    bool        gpu_topk = false;
+    bool        gpu_topk = false; // the last stage picks the top k on the GPU, only k scores and ids come back
     bool        spec_cost  = false; // pick the draft count per step from measured cost and acceptance, 0 drafts allowed (Strata's STRATA_SPEC_COST)
-    float       spec_min_p = 0.0f; // > 0: draft a further token only while the MTP head was this sure of the last one (Strata's --spec-min-p) // the last stage picks the top k on the GPU, only k scores and ids come back            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
+    float       spec_min_p = 0.0f; // > 0: draft a further token only while the MTP head was this sure of the last one (Strata's --spec-min-p)
+    bool        spec_sample = false; // speculative sampling: drafts drawn from the MTP head, kept with probability min(1, p/q)
     int         n_gen = 64;
     std::string prompt;
     std::string name;
@@ -57,7 +58,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     const int n_vocab = llama_vocab_n_tokens(vocab);
     const int32_t n_hc = llama_cascade_n_hc(model);
     const int n_layer = llama_model_n_layer(model);
-    LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, cascade %d, suffix %d, dvocab %d, temp %.2f top-k %d top-p %.2f seed %u, gpu_topk %d, min_p %.2f, cost %d, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.cascade, cfg.suffix, cfg.draft_vocab, cfg.temp, cfg.top_k, cfg.top_p, cfg.seed, cfg.gpu_topk, cfg.spec_min_p, cfg.spec_cost, cfg.n_gen);
+    LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, cascade %d, suffix %d, dvocab %d, temp %.2f top-k %d top-p %.2f seed %u, gpu_topk %d, min_p %.2f, cost %d, ssamp %d, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.cascade, cfg.suffix, cfg.draft_vocab, cfg.temp, cfg.top_k, cfg.top_p, cfg.seed, cfg.gpu_topk, cfg.spec_min_p, cfg.spec_cost, cfg.spec_sample, cfg.n_gen);
     setenv("CASCADE_PLE_HOST", cfg.ple_host ? "1" : "0", 1);
 
     std::vector<int> bounds = {0};
@@ -455,6 +456,8 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             // draft
             auto t1 = clk::now();
             std::vector<llama_token> d;
+            std::vector<std::vector<std::pair<int, double>>> qd; // draft distributions (speculative sampling)
+            const bool ssamp = cfg.spec_sample && cfg.temp > 0.0f;
             bool used_mtp = false;
             if (cfg.suffix > 0) {
                 d = suffix_draft(hist, cfg.suffix);
@@ -481,12 +484,27 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                         std::partial_sort(idx.begin(), idx.begin() + 4, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
                         cands[k].assign(idx.begin(), idx.begin() + 4);
                     }
-                    const llama_token t = argmax(lg, n_vd);
+                    llama_token t;
+                    if (ssamp) {
+                        qd.push_back(pick.probs(pick.top_of(lg, n_vd)));
+                        t = pick.sample(qd.back());
+                    } else {
+                        t = argmax(lg, n_vd);
+                    }
                     d.push_back(t);
                     if (k + 1 == k_step) {
                         break;
                     }
-                    if (cfg.spec_min_p > 0.0f) {
+                    if (ssamp && cfg.spec_min_p > 0.0f) {
+                        double q = 0;
+                        for (const auto & e : qd.back()) {
+                            q = e.first == t ? e.second : q;
+                        }
+                        if (q < cfg.spec_min_p) {
+                            n_short++;
+                            break;
+                        }
+                    } else if (cfg.spec_min_p > 0.0f) {
                         // the MTP head's probability of its own guess: stop drafting when it is unsure
                         double sum = 0;
                         for (int j = 0; j < n_vd; ++j) {
@@ -529,6 +547,21 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             llama_token bonus = -1;
             const int n_d = (int) d.size();
             for (int i = 0; i <= n_d; ++i) {
+                if (ssamp && used_mtp) {
+                    const float * row = llama_get_logits_ith(last, i);
+                    const auto P = pick.probs(out_k > 0 ? pick.top_of_topk(row, out_k) : pick.top_of(row, n_vocab));
+                    if (i == n_d) {
+                        bonus = pick.sample(P);
+                        break;
+                    }
+                    int r = -1;
+                    if (spec_accept(pick, P, qd[i], d[i], r)) {
+                        n_acc++;
+                        continue;
+                    }
+                    bonus = r;
+                    break;
+                }
                 const llama_token t = pick_last(last, i);
                 if (i < n_d && t == d[i]) {
                     n_acc++;
@@ -693,8 +726,24 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     if (pipe) {
         const float * l = llama_get_logits_ith(st.back().ctx, -1);
         double d = 0;
-        for (int i = 0; i < n_vocab; ++i) {
-            d = std::max(d, (double) std::fabs(l[i] - logits_seq[i]));
+        if (out_k > 0) {
+            // k scores and k ids in no set order: compare the sorted (score, id) lists
+            auto sorted = [&](const float * row) {
+                std::vector<std::pair<float, float>> v(out_k);
+                for (int i = 0; i < out_k; ++i) {
+                    v[i] = {row[i], row[out_k + i]};
+                }
+                std::sort(v.begin(), v.end());
+                return v;
+            };
+            const auto a = sorted(l), b = sorted(logits_seq.data());
+            for (int i = 0; i < out_k; ++i) {
+                d = std::max({d, (double) std::fabs(a[i].first - b[i].first), (double) std::fabs(a[i].second - b[i].second)});
+            }
+        } else {
+            for (int i = 0; i < n_vocab; ++i) {
+                d = std::max(d, (double) std::fabs(l[i] - logits_seq[i]));
+            }
         }
         LOG("cascade: prompt %zu tokens: one stage after the other %.1f ms (%.1f t/s), pipelined %.1f ms (%.1f t/s), %.2fx\n",
             prompt.size(), ms_prompt_seq, 1000.0*prompt.size()/ms_prompt_seq, ms_prompt_chain, 1000.0*prompt.size()/ms_prompt_chain, ms_prompt_seq/ms_prompt_chain);
@@ -855,6 +904,7 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
         else if (k == "gpu_topk") cfg.gpu_topk = v != "0";
         else if (k == "min_p")  cfg.spec_min_p = std::stof(v);
         else if (k == "cost")   cfg.spec_cost  = v != "0";
+        else if (k == "ssamp")  cfg.spec_sample = v != "0";
         else if (k == "n")      cfg.n_gen = std::stoi(v);
         else if (k == "name")   cfg.name  = v;
         else if (k == "prompt") {
