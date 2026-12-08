@@ -1679,7 +1679,7 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
     return true;
 }
 
-int main(int argc, char ** argv) {
+int cascade_run_main(int argc, char ** argv) {
     common_params params;
     common_init();
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
@@ -1748,3 +1748,9 @@ int main(int argc, char ** argv) {
     llama_backend_free();
     return rc;
 }
+
+#ifndef CASCADE_NO_MAIN
+int main(int argc, char ** argv) {
+    return cascade_run_main(argc, argv);
+}
+#endif

@@ -281,7 +281,7 @@ struct stage_host {
     }
 };
 
-int main(int argc, char ** argv) {
+int cascade_stage_main(int argc, char ** argv) {
     common_params params;
     common_init();
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
@@ -360,3 +360,9 @@ int main(int argc, char ** argv) {
         LOG_INF("cascade-stage: engine disconnected\n");
     }
 }
+
+#ifndef CASCADE_NO_MAIN
+int main(int argc, char ** argv) {
+    return cascade_stage_main(argc, argv);
+}
+#endif
