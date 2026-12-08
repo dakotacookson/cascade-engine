@@ -179,6 +179,20 @@ Found so far (aibox1, all checked against stock, greedy):
 7. Hide CPU work between steps (per-stage threads)
 8. Fetch engram rows early for guessed tokens (follows from 3c)
 9. Speed at 100K-250K context, then the sparse-attention indexer if it is the cost there
+10. Suffix drafter (Strata) in place of ngram-mod: adaptive draft length from repeated text, keeps the edit-task gain
+    (up to 149 t/s) without the losses on prose. Replaces the earlier "cap prompt-lookup length" quick fix.
+11. Port ik_llama.cpp MoE kernel ideas: fused up+gate expert matmul, faster quant kernels (port ideas, not the build)
+12. Prompt caching across requests: confirm the cache is kept between turns for agents that resend a long prefix
+
+### Later: across boxes and the full track
+13. Two-box track (aibox1 + aibox3): find where the RPC server went in this llama.cpp version, run stages on aibox3,
+    trace both boxes with the network hop (0.55 ms per 16 KB measured)
+14. Planner: stage boundaries from measured stage times (the P100 shows bandwidth alone gets it wrong)
+15. Cancel messages that overtake work behind a wrong guess; rollback by replay of accepted tokens
+16. Track log and viewer (`CASCADE_LOG=track`, `track_view.py`): queue depth, busy % per stage, wasted work, cancel
+    delay, where jams form (section 2c, 2d)
+17. Automatic re-planning of stage boundaries; guess depth chosen per request
+18. Bring in the main rig (RTX 4080) and aibox2
 
 ## 2. The track (target layout)
 
