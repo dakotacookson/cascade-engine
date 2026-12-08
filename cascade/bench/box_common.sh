@@ -1,12 +1,13 @@
 #!/bin/bash
 # Per-box llama-server flags for Mix-33G, shared by every cascade bench script. Source it; it sets BIN and COMMON.
 # aibox1: farm config (local disk, 3080 Ti + 2x 3060) but --load-mode none: with mmap the engram rows page-fault from disk (PLAN.md 1d).  aibox3: NAS model, engram in RAM, 2060S + P100 + 2060.
+# --lazy-mode off keeps the 10.7 GiB engram table in RAM; the default reads its rows from disk (or the NAS) per token (PLAN.md 1e).
 # Both at 131072 context: at 262144 the MTP draft layer runs card 2 of aibox1 out of memory (see PLAN.md 1c).
 BIN=build/bin/llama-server
 SHARED=(-ngl 99 --split-mode layer --parallel 1 --threads 8 --batch-size 1024 --ubatch-size 1024
         -v --log-timestamps --log-prefix --backend-sampling --override-tensor per_layer_token_embd=CPU
         --reasoning-effort low --temp 1 --top-p 0.95 --top-k 20 --min-p 0 --ctx-size 131072
-        --flash-attn on --jinja --cache-type-k q8_0 --cache-type-v q8_0)
+        --flash-attn on --jinja --cache-type-k q8_0 --cache-type-v q8_0 --lazy-mode off)
 case "$(hostname)" in
   aibox3)
     COMMON=(-m /mnt/cassiel_cifs/llm-models/Qwen4-35B-A3B-abliterated/Qwen4-35B-A3B-abliterated-Mix-33G.gguf
