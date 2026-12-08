@@ -96,6 +96,34 @@ What this says:
 - aibox1 at 262144 context with MTP runs card 2 out of memory (cuBLAS workspace). The farm config is at that edge
   too. The benches use 131072.
 
+## 1e. First real win: keep the engram table in RAM (`--lazy-mode off`)
+
+llama.cpp's lazy mode (default `auto`: on for tensors over 4 GiB; the farm config sets `on`) reads
+`per_layer_token_embd` rows from the file on demand, through mmap, at every step. `--load-mode none` does not change
+that. The trace (`CASCADE_TRACE`) showed what it costs:
+
+| CPU engram step | aibox1 (local SSD) | aibox3 (NAS) |
+|---|---|---|
+| per 3-token check, median | 6.1 ms (rows in RAM: 0.03 ms) | 14.0 ms, 32% of the step |
+| per 1024-token prompt chunk | 214 ms | 1,540 ms, 49% of the chunk |
+
+aibox1, MTP 2, same flags plus `--lazy-mode off` (warm runs):
+
+| | Farm today | Lazy off |
+|---|---|---|
+| Code | 77 | **95-99** (+25%) |
+| Prose | 66 | **82-85** (+27%) |
+| Edit | 105 | **114** (+9%) |
+| After 30K prompt | 52 | **84** (+62%) |
+| Reading 30K prompt | 642 | **1,366** (2.1x) |
+
+It needs ~11 GiB of free RAM per box (both have 23 GB). All benches use it from now on. Earlier drafting results
+(1d, round 1 and 2) were measured with the stall, so they are re-run.
+
+Also from the aibox3 trace: **the P100 is aibox3's slowest card** (13.8 ms of a 47 ms check step) even though it has
+the most bandwidth there. Pascal has no fast int8 dot product for the quantized kernels, so the planner must use
+measured stage times, not bandwidth.
+
 ## 2. The track (target layout)
 
 ```
