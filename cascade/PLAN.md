@@ -75,6 +75,27 @@ Tools: `cascade/probe/bw_probe.cu`, `cascade/probe/net_probe.py` in `~/cascade-e
   llama.cpp PR 33682 (sparse decode for this model), so cascade-engine branches from it.
 - Not reachable yet: aibox2 (SSH host key not trusted from aibox1), main rig (no SSH on the LAN).
 
+## 1d. Baseline speed, stock llama.cpp (phase 0, 2026-12-08)
+
+Generation tok/s, 400 tokens, `cascade/bench/baseline.py`. Each prompt runs twice; the second (warm) run is
+shown, because the first run of each prompt is often slower. "long" is generation after a 30K-token prompt.
+
+| Config | aibox1 code | prose | edit | long | aibox3 code | prose | edit | long |
+|---|---|---|---|---|---|---|---|---|
+| MTP off | 67 | 63 | 75 | 59 | 34 | 35 | 48 | 32 |
+| MTP, 2 drafts (farm) | **77** | 66 | **105** | 52 | 40 | 36 | **74** | 38 |
+| MTP, 3 drafts | 75 | 52 | 108 | 52 | 43 | 25 | 60 | 30 |
+
+Acceptance per draft position (MTP 2, aibox3): 1st guess 64-97%, 2nd 25-72%. Edit text is the most predictable,
+prose the least.
+
+What this says:
+- A fixed draft count is a compromise. 3 drafts helps edits on aibox1 but hurts prose badly on both boxes.
+- On aibox1, MTP makes generation after a long prompt **slower** (52 vs 59). To be explained with the trace.
+- Long prompts barely slow generation without MTP (59 vs 63 on aibox1): the sparse attention works.
+- aibox1 at 262144 context with MTP runs card 2 out of memory (cuBLAS workspace). The farm config is at that edge
+  too. The benches use 131072.
+
 ## 2. The track (target layout)
 
 ```
@@ -140,6 +161,16 @@ Every cascade change writes structured logs, so errors and bugs can be seen and 
    baseline.
 
 **Exit:** 1M context on one box, needle test passes, no speed loss.
+
+### Phase 1b: single-box speed-ups (each box faster on its own; the cascade needs them all)
+1. **Smarter drafting with stock flags** (`cascade/bench/phase1b_spec.sh`): confidence-based depth
+   (`--spec-draft-p-min`, up to 4 drafts) and prompt lookup ahead of MTP (`--spec-type ngram-mod,draft-mtp`).
+2. **Per-device trace** (`CASCADE_TRACE=<file>`, summarized by `cascade/tools/trace_summary.py`): time per card per
+   step, so the slowest stage and the cost of the CPU engram lookup are measured, not guessed.
+3. **Code where flags are not enough:** depth chosen per request from the running acceptance rate; engram rows
+   for drafted tokens fetched while the GPU works; fix whatever the trace shows (e.g. MTP after long prompts).
+
+**Exit:** each box faster than its MTP-2 baseline on code, prose and edit, with identical output at temperature 0.
 
 ### Phase 2: cascade with real cars (no guessing yet)
 1. Pipeline stages across boxes over RPC, placed by the planner. Persistent connections, `TCP_NODELAY`, pinned
