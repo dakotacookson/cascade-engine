@@ -12,6 +12,7 @@
 #include "cascade-core.h"
 
 #include <memory>
+#include <dlfcn.h>
 
 struct test_cfg {
     std::string split = "14,28";
@@ -42,6 +43,29 @@ struct test_cfg {
     std::string prompt;
     std::string name;
 };
+
+// CASCADE_PROF=A:B calls cudaProfilerStart at decode step A and cudaProfilerStop at step B, for
+// nsys --capture-range=cudaProfilerApi; the runtime is looked up at run time, no CUDA headers needed
+static void prof_tick(int step) {
+    static int a = -1, b = -1;
+    static bool init = false;
+    if (!init) {
+        init = true;
+        const char * e = getenv("CASCADE_PROF");
+        if (e && sscanf(e, "%d:%d", &a, &b) != 2) {
+            a = b = -1;
+        }
+    }
+    if (step != a && step != b) {
+        return;
+    }
+    using fn_t = int (*)();
+    auto fn = (fn_t) dlsym(RTLD_DEFAULT, step == a ? "cudaProfilerStart" : "cudaProfilerStop");
+    LOG("cascade: profiler %s at step %d%s\n", step == a ? "start" : "stop", step, fn ? "" : " (no CUDA runtime found)");
+    if (fn) {
+        fn();
+    }
+}
 
 static bool read_file(const std::string & path, std::string & out) {
     FILE * f = fopen(path.c_str(), "rb");
@@ -1325,6 +1349,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             acc_hist[n_acc]++;
             n_acc_total += n_acc;
             n_steps++;
+            prof_tick(n_steps);
 
             // keep the target rows of the kept tokens before the stages roll back
             if (pend_tok.empty()) {
@@ -1541,6 +1566,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             return 1;
         }
         ms_chain += ms_since(t1);
+        prof_tick(i + 1);
         if (early) {
             if (!early_guess()) {
                 return 1;
