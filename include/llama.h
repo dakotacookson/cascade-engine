@@ -601,6 +601,8 @@ extern "C" {
     // cascade stages [EXPERIMENTAL]
     // floats per token of the hyper-connection stream passed between stages (0 if the model has none)
     LLAMA_API int32_t llama_cascade_n_hc(const struct llama_model * model);
+    // device of layer il's weights, as a dense index over the model's devices in load order, -1 if out of range
+    LLAMA_API int32_t llama_cascade_layer_dev(const struct llama_model * model, int32_t il);
     // input stream for the next llama_decode of a stage with cascade_il_begin > 0: [n_tokens][n_hc], copied
     LLAMA_API void    llama_cascade_set_hc(struct llama_context * ctx, const float * data, int32_t n_tokens);
     // output stream of the last llama_decode of a stage with cascade_il_end < n_layer: [n_tokens][n_hc], or NULL
