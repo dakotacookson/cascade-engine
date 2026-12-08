@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <random>
 #include <cstring>
 #include <atomic>
 #include <functional>
@@ -40,6 +42,73 @@ struct stage {
     int il_begin = 0;
     int il_end   = -1;
     double ms    = 0; // time spent in this stage
+};
+
+// target token choice: greedy (temp <= 0) or top-k -> temperature -> top-p sampling with its own seeded generator.
+// One draw per output token, in order, so a speculative run and a one-token-per-step run with the same seed must
+// produce the same tokens (the same rule llama-server uses: sample the target, keep the draft only if they match).
+struct picker {
+    float temp  = 0.0f;
+    int   top_k = 20;
+    float top_p = 0.95f;
+    std::mt19937 rng;
+
+    picker(float temp, int top_k, float top_p, uint32_t seed) : temp(temp), top_k(top_k), top_p(top_p), rng(seed) {}
+
+    int operator()(const float * v, int n) {
+        if (temp <= 0.0f) {
+            int best = 0;
+            for (int i = 1; i < n; ++i) {
+                if (v[i] > v[best]) {
+                    best = i;
+                }
+            }
+            return best;
+        }
+        // top-k in one pass: a small array sorted high to low
+        const int k = std::max(1, std::min(top_k, n));
+        std::vector<std::pair<float, int>> top;
+        top.reserve(k + 1);
+        for (int i = 0; i < n; ++i) {
+            if ((int) top.size() == k && v[i] <= top.back().first) {
+                continue;
+            }
+            auto it = std::upper_bound(top.begin(), top.end(), std::make_pair(v[i], i),
+                    [](const std::pair<float, int> & a, const std::pair<float, int> & b) { return a.first > b.first; });
+            top.insert(it, {v[i], i});
+            if ((int) top.size() > k) {
+                top.pop_back();
+            }
+        }
+        std::vector<double> p(top.size());
+        double sum = 0;
+        for (size_t i = 0; i < top.size(); ++i) {
+            p[i] = std::exp((double) (top[i].first - top[0].first)/temp);
+            sum += p[i];
+        }
+        size_t keep = top.size();
+        double cum = 0;
+        for (size_t i = 0; i < top.size(); ++i) {
+            cum += p[i]/sum;
+            if (cum >= top_p) {
+                keep = i + 1;
+                break;
+            }
+        }
+        double tot = 0;
+        for (size_t i = 0; i < keep; ++i) {
+            tot += p[i];
+        }
+        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng)*tot;
+        double acc = 0;
+        for (size_t i = 0; i < keep; ++i) {
+            acc += p[i];
+            if (u < acc) {
+                return top[i].second;
+            }
+        }
+        return top[keep - 1].second;
+    }
 };
 
 static int argmax(const float * v, int n) {
@@ -242,7 +311,11 @@ struct test_cfg {
     bool        rank    = false; // log where the true token ranks among the MTP's top 4 (costs a vocab sort per draft)
     int         suffix  = 0;
     std::string dump;
-    int         draft_vocab = 0; // > 0: the MTP head scores only the first N token ids            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
+    int         draft_vocab = 0; // > 0: the MTP head scores only the first N token ids
+    float       temp  = 1.0f;  // target sampling, default the farm settings: temp 1, top-k 20, top-p 0.95 (temp=0: greedy)
+    int         top_k = 20;
+    float       top_p = 0.95f;
+    uint32_t    seed  = 1234;            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
     int         n_gen = 64;
     std::string prompt;
     std::string name;
@@ -269,7 +342,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     const int n_vocab = llama_vocab_n_tokens(vocab);
     const int32_t n_hc = llama_cascade_n_hc(model);
     const int n_layer = llama_model_n_layer(model);
-    LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, cascade %d, suffix %d, dvocab %d, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.cascade, cfg.suffix, cfg.draft_vocab, cfg.n_gen);
+    LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, cascade %d, suffix %d, dvocab %d, temp %.2f top-k %d top-p %.2f seed %u, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.cascade, cfg.suffix, cfg.draft_vocab, cfg.temp, cfg.top_k, cfg.top_p, cfg.seed, cfg.n_gen);
     setenv("CASCADE_PLE_HOST", cfg.ple_host ? "1" : "0", 1);
 
     std::vector<int> bounds = {0};
@@ -363,6 +436,8 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     }
 
     std::vector<llama_token> prompt = common_tokenize(vocab, cfg.prompt, true, true);
+    picker pick    (cfg.temp, cfg.top_k, cfg.top_p, cfg.seed);
+    picker pick_ref(cfg.temp, cfg.top_k, cfg.top_p, cfg.seed);
     if (cfg.n_ctx > 0 && prompt.size() + cfg.n_gen + 16 > cfg.n_ctx) {
         // keep the end of the prompt (the question is there), drop the start
         const size_t keep = cfg.n_ctx - cfg.n_gen - 16;
@@ -480,7 +555,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             };
 
             std::vector<llama_token> out;
-            llama_token x = argmax(llama_get_logits_ith(last, -1), n_vocab);
+            llama_token x = pick(llama_get_logits_ith(last, -1), n_vocab);
             out.push_back(x);
             llama_pos p = (llama_pos) prompt.size();
             std::vector<float> hc_x;
@@ -501,7 +576,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                     const auto t1 = clk::now();
                     ok_a = run_stage(n_st - 1, x, p, &hc_x, nullptr);
                     if (ok_a) {
-                        t_true = argmax(llama_get_logits_ith(last, -1), n_vocab);
+                        t_true = pick(llama_get_logits_ith(last, -1), n_vocab);
                         const float * h = llama_get_embeddings_nextn_ith(last, 0); // unmasked rows: index by batch position
                         h_p.assign(h, h + n_hc);
                     }
@@ -568,7 +643,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 llama_pos rp = (llama_pos) prompt.size();
                 const auto t2 = clk::now();
                 while (rout.size() < out.size()) {
-                    const llama_token t = argmax(llama_get_logits_ith(ref, -1), n_vocab);
+                    const llama_token t = pick_ref(llama_get_logits_ith(ref, -1), n_vocab);
                     rout.push_back(t);
                     if (llama_vocab_is_eog(vocab, t) || rout.size() == out.size()) {
                         break;
@@ -591,7 +666,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
 
         // generation
         std::vector<llama_token> out;
-        llama_token x = argmax(llama_get_logits_ith(last, -1), n_vocab);
+        llama_token x = pick(llama_get_logits_ith(last, -1), n_vocab);
         out.push_back(x);
         llama_pos p = (llama_pos) prompt.size();
         // MTP entries that are known to be right, fed at the start of the next draft
@@ -669,7 +744,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             llama_token bonus = -1;
             const int n_d = (int) d.size();
             for (int i = 0; i <= n_d; ++i) {
-                const llama_token t = argmax(llama_get_logits_ith(last, i), n_vocab);
+                const llama_token t = pick(llama_get_logits_ith(last, i), n_vocab);
                 if (i < n_d && t == d[i]) {
                     n_acc++;
                     continue;
@@ -763,7 +838,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             llama_pos rp = (llama_pos) prompt.size();
             auto t2 = clk::now();
             while (rout.size() < out.size()) {
-                const llama_token t = argmax(llama_get_logits_ith(ref, -1), n_vocab);
+                const llama_token t = pick_ref(llama_get_logits_ith(ref, -1), n_vocab);
                 rout.push_back(t);
                 if (llama_vocab_is_eog(vocab, t) || rout.size() == out.size()) {
                     break;
@@ -871,7 +946,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     struct fdump_guard_t { FILE * f; ~fdump_guard_t() { if (f) fclose(f); } } fdump_guard{fdump};
     for (int i = 0; i < n_gen; ++i) {
         const float * lg = llama_get_logits_ith(st.back().ctx, -1);
-        const llama_token tok = argmax(lg, n_vocab);
+        const llama_token tok = pick(lg, n_vocab);
         out.push_back(tok);
         if (fdump) {
             uint64_t h = 1469598103934665603ull; // FNV-1a over the raw logit bytes
@@ -974,6 +1049,10 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
         else if (k == "rank")   cfg.rank   = v != "0";
         else if (k == "dump")   cfg.dump   = v;
         else if (k == "dvocab") cfg.draft_vocab = std::stoi(v);
+        else if (k == "temp")   cfg.temp  = std::stof(v);
+        else if (k == "topk")   cfg.top_k = std::stoi(v);
+        else if (k == "topp")   cfg.top_p = std::stof(v);
+        else if (k == "seed")   cfg.seed  = (uint32_t) std::stoul(v);
         else if (k == "n")      cfg.n_gen = std::stoi(v);
         else if (k == "name")   cfg.name  = v;
         else if (k == "prompt") {

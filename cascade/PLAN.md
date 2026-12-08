@@ -194,6 +194,8 @@ Found so far (aibox1, all checked against stock, greedy):
 ### Hard constraints (user, 2026-12-08)
 - End goal: 256K (262144) context is practical. KV cache stays q8_0, model quantization is never changed.
 - Prompt prefill stays fast. Decode gains are measured against our own engine first.
+- Speed tests run at temperature 1, top-p 0.95, top-k 20 (the farm settings). Greedy (temp 0) only for the
+  check that the output does not deviate from stock.
 
 ### Ideas, ranked by expected decode gain (2026-12-08)
 1. Fuse the small ops. Profile first (`cascade/engine/profile.sh`, `prof_summary.py`). Likely candidates: the 4-way
