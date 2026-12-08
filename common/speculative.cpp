@@ -1967,6 +1967,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // CASCADE_MTP_RANK=1: where the true token ranks among the draft candidates, per draft position
+    bool rank_on = false;
+    std::vector<std::vector<std::vector<llama_token>>> rank_cand; // [n_seq][pos] top-4 candidates of the last draft
+    std::vector<std::vector<llama_token>>              rank_draft; // [n_seq] the last draft
+    std::vector<int>                                   rank_acc;  // [n_seq] accepted drafts of the last verify, -1 if none
+    int64_t rank_hist[4][6] = {}; // [pos][rank 0..3, 4 = not in top 4, 5 = samples]
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -1981,6 +1988,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
 
         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
+        rank_on = getenv("CASCADE_MTP_RANK") && atoi(getenv("CASCADE_MTP_RANK")) != 0;
+        rank_cand.assign(n_seq, {});
+        rank_draft.assign(n_seq, {});
+        rank_acc.assign(n_seq, -1);
         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
         SPC_TRC("- gpu_layers=%d, cache_k=%s, cache_v=%s, ctx_tgt=%s, ctx_dft=%s, devices=[%s]\n",
                 this->params.n_gpu_layers,
@@ -2258,6 +2269,37 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
+            if (rank_on && rank_acc[seq_id] >= 0) {
+                // the true tokens of the last draft: the accepted drafts, then id_last at the first rejected position
+                const auto & cand = rank_cand[seq_id];
+                const int n_acc = rank_acc[seq_id];
+                for (int pos = 0; pos < (int) cand.size() && pos < 4 && pos <= n_acc; ++pos) {
+                    const llama_token truth = pos < n_acc ? rank_draft[seq_id][pos] : dp.id_last;
+                    int r = 4;
+                    for (int k = 0; k < (int) cand[pos].size() && k < 4; ++k) {
+                        if (cand[pos][k] == truth) {
+                            r = k;
+                            break;
+                        }
+                    }
+                    rank_hist[pos][r]++;
+                    rank_hist[pos][5]++;
+                }
+                if (rank_hist[0][5] % 200 == 0) {
+                    for (int pos = 0; pos < 4 && rank_hist[pos][5] > 0; ++pos) {
+                        const double n = (double) rank_hist[pos][5];
+                        LOG_INF("CASCADE_MTP_RANK pos %d (given earlier ones right): top1 %.1f%% top2 %.1f%% top3 %.1f%% top4 %.1f%% (%lld samples)\n", pos + 1,
+                            100*rank_hist[pos][0]/n, 100*(rank_hist[pos][0] + rank_hist[pos][1])/n,
+                            100*(rank_hist[pos][0] + rank_hist[pos][1] + rank_hist[pos][2])/n,
+                            100*(rank_hist[pos][0] + rank_hist[pos][1] + rank_hist[pos][2] + rank_hist[pos][3])/n, (long long) rank_hist[pos][5]);
+                    }
+                }
+                rank_acc[seq_id] = -1;
+            }
+            if (rank_on) {
+                rank_cand[seq_id].clear();
+            }
+
             n_drafting++;
             drafting[seq_id] = true;
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
@@ -2333,6 +2375,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
                 }
 
+                if (rank_on) {
+                    std::vector<llama_token> top;
+                    for (int k = 0; k < std::min(4, (int) cur_p->size); ++k) {
+                        top.push_back(cur_p->data[k].id);
+                    }
+                    rank_cand[seq_id].push_back(std::move(top));
+                }
+
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
@@ -2405,12 +2455,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+            if (rank_on) {
+                rank_draft[seq_id] = *dp.result;
+            }
         }
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (rank_on) {
+            rank_acc[seq_id] = n_accepted;
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
