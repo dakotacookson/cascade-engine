@@ -3,7 +3,7 @@
 # Logs every GPU's temperature, SM clock and throttle reasons each second; waits for the P100 to cool between runs.
 # usage: [TS=3,8,4] cascade/bench/aibox3-h2h.sh [ctx]   (default 262144; 131072 skips the 240K prompt;
 #        TS overrides the box tensor split for both servers; COOL is the P100 start temperature, default 70;
-#        BENCH_SKIP=120K,240K skips prompts)
+#        BENCH_SKIP=120K,240K skips prompts; SERVERS="stock cascade" and SFX=label suffix)
 set -u
 cd ~/cascade-engine
 source cascade/bench/box_common.sh
@@ -61,8 +61,12 @@ checks() { # label port
   aborted
   timeout 3000 python3 cascade/engine/serve-test.py $2 || echo "SERVER CHECKS FAILED: $1"
 }
-serve stock "$STOCK" 47411; aborted; checks stock 47411; stop; aborted
-serve cascade build/bin/llama-cascade-server 47410; aborted; checks cascade 47410; stop; aborted
+# SERVERS picks which to run (default both); SFX is added to the cascade label, e.g. for an env A/B
+for s in ${SERVERS:-stock cascade}; do
+  if [ $s = stock ]; then serve stock "$STOCK" 47411; aborted; checks stock 47411
+  else serve cascade${SFX:-} build/bin/llama-cascade-server 47410; aborted; checks cascade${SFX:-} 47410; fi
+  stop; aborted
+done
 echo "max temperature per GPU, and seconds with any throttle reason other than idle:"
 awk -F', ' '{n=$3; t=$4+0; if (t>mx[n]) mx[n]=t; if ($9 != "0x0000000000000000" && $9 != "0x0000000000000001") th[n]++} END{for (k in mx) printf "  %-28s max %d C, throttled %d s\n", k, mx[k], th[k]}' $L/thermal-aibox3-$TAG.csv
 echo AIBOX3-H2H-DONE
