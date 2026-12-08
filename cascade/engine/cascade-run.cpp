@@ -80,6 +80,29 @@ struct picker {
                 top.pop_back();
             }
         }
+        return draw(top);
+    }
+
+    // a row from a cascade_out_topk stage: k scores then k ids as floats, unordered
+    int from_topk(const float * row, int k) {
+        std::vector<std::pair<float, int>> top(k);
+        for (int i = 0; i < k; ++i) {
+            top[i] = {row[i], (int) row[k + i]};
+        }
+        // the order the one-pass CPU search gives: score high to low, ties by lower id first
+        std::sort(top.begin(), top.end(), [](const std::pair<float, int> & a, const std::pair<float, int> & b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        if (temp <= 0.0f) {
+            return top[0].second;
+        }
+        if ((int) top.size() > top_k) {
+            top.resize(top_k);
+        }
+        return draw(top);
+    }
+
+    int draw(const std::vector<std::pair<float, int>> & top) {
         std::vector<double> p(top.size());
         double sum = 0;
         for (size_t i = 0; i < top.size(); ++i) {
@@ -315,7 +338,9 @@ struct test_cfg {
     float       temp  = 1.0f;  // target sampling, default the farm settings: temp 1, top-k 20, top-p 0.95 (temp=0: greedy)
     int         top_k = 20;
     float       top_p = 0.95f;
-    uint32_t    seed  = 1234;            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
+    uint32_t    seed  = 1234;
+    bool        gpu_topk = false;
+    float       spec_min_p = 0.0f; // > 0: draft a further token only while the MTP head was this sure of the last one (Strata's --spec-min-p) // the last stage picks the top k on the GPU, only k scores and ids come back            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
     int         n_gen = 64;
     std::string prompt;
     std::string name;
@@ -342,7 +367,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     const int n_vocab = llama_vocab_n_tokens(vocab);
     const int32_t n_hc = llama_cascade_n_hc(model);
     const int n_layer = llama_model_n_layer(model);
-    LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, cascade %d, suffix %d, dvocab %d, temp %.2f top-k %d top-p %.2f seed %u, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.cascade, cfg.suffix, cfg.draft_vocab, cfg.temp, cfg.top_k, cfg.top_p, cfg.seed, cfg.n_gen);
+    LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, cascade %d, suffix %d, dvocab %d, temp %.2f top-k %d top-p %.2f seed %u, gpu_topk %d, min_p %.2f, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.cascade, cfg.suffix, cfg.draft_vocab, cfg.temp, cfg.top_k, cfg.top_p, cfg.seed, cfg.gpu_topk, cfg.spec_min_p, cfg.n_gen);
     setenv("CASCADE_PLE_HOST", cfg.ple_host ? "1" : "0", 1);
 
     std::vector<int> bounds = {0};
@@ -381,6 +406,13 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         }
     } guard{st, ref};
 
+    // GPU top-k on the last stage: not with the plain path's logit-by-logit reference compare or the early exit stats
+    const bool spec_path = cfg.mtp > 0 || cfg.suffix > 0 || cfg.cascade;
+    const int  out_k     = cfg.gpu_topk && (spec_path || !cfg.ref) && !cfg.early ? (cfg.temp > 0 ? cfg.top_k : 1) : 0;
+    if (cfg.gpu_topk && out_k == 0) {
+        LOG("cascade: gpu_topk ignored (the plain path's reference compare and early exit need full logits)\n");
+    }
+
     for (size_t i = 0; i + 1 < bounds.size(); ++i) {
         stage s;
         s.il_begin = bounds[i];
@@ -388,6 +420,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         llama_context_params c = cp;
         c.cascade_il_begin = s.il_begin;
         c.cascade_il_end   = s.il_end;
+        c.cascade_out_topk = i + 2 == bounds.size() ? out_k : 0;
         if (cfg.mtp > 0 || cfg.suffix > 0) {
             c.n_rs_seq = std::max(cfg.mtp, cfg.suffix); // roll back up to the longest draft
         }
@@ -438,6 +471,11 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     std::vector<llama_token> prompt = common_tokenize(vocab, cfg.prompt, true, true);
     picker pick    (cfg.temp, cfg.top_k, cfg.top_p, cfg.seed);
     picker pick_ref(cfg.temp, cfg.top_k, cfg.top_p, cfg.seed);
+    // target token from output row i of the last stage (full logits, or k scores + k ids with gpu_topk)
+    auto pick_last = [&](llama_context * lc, int i) {
+        const float * row = llama_get_logits_ith(lc, i);
+        return out_k > 0 ? pick.from_topk(row, out_k) : pick(row, n_vocab);
+    };
     if (cfg.n_ctx > 0 && prompt.size() + cfg.n_gen + 16 > cfg.n_ctx) {
         // keep the end of the prompt (the question is there), drop the start
         const size_t keep = cfg.n_ctx - cfg.n_gen - 16;
@@ -555,7 +593,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             };
 
             std::vector<llama_token> out;
-            llama_token x = pick(llama_get_logits_ith(last, -1), n_vocab);
+            llama_token x = pick_last(last, -1);
             out.push_back(x);
             llama_pos p = (llama_pos) prompt.size();
             std::vector<float> hc_x;
@@ -576,7 +614,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                     const auto t1 = clk::now();
                     ok_a = run_stage(n_st - 1, x, p, &hc_x, nullptr);
                     if (ok_a) {
-                        t_true = pick(llama_get_logits_ith(last, -1), n_vocab);
+                        t_true = pick_last(last, -1);
                         const float * h = llama_get_embeddings_nextn_ith(last, 0); // unmasked rows: index by batch position
                         h_p.assign(h, h + n_hc);
                     }
@@ -666,7 +704,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
 
         // generation
         std::vector<llama_token> out;
-        llama_token x = pick(llama_get_logits_ith(last, -1), n_vocab);
+        llama_token x = pick_last(last, -1);
         out.push_back(x);
         llama_pos p = (llama_pos) prompt.size();
         // MTP entries that are known to be right, fed at the start of the next draft
@@ -682,6 +720,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         std::vector<llama_token> hist = prompt; // prompt and generated text, for the suffix drafter
         hist.push_back(x);
         int n_suffix_steps = 0, n_suffix_acc = 0;
+        int n_short = 0; // steps where min_p stopped drafting early
         double ms_draft = 0, ms_verify = 0, ms_fix = 0;
         for (auto & s : st) {
             s.ms = 0;
@@ -720,6 +759,17 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                     if (k + 1 == n_draft) {
                         break;
                     }
+                    if (cfg.spec_min_p > 0.0f) {
+                        // the MTP head's probability of its own guess: stop drafting when it is unsure
+                        double sum = 0;
+                        for (int j = 0; j < n_vd; ++j) {
+                            sum += std::exp((double) (lg[j] - lg[t]));
+                        }
+                        if (1.0/sum < cfg.spec_min_p) {
+                            n_short++;
+                            break;
+                        }
+                    }
                     std::vector<float> hr(llama_get_embeddings_nextn_ith(m.ctx, -1), llama_get_embeddings_nextn_ith(m.ctx, -1) + n_hc);
                     if (!mtp_feed(m, {t}, p + 1 + k, {hr.data()}, true)) {
                         return 1;
@@ -744,7 +794,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             llama_token bonus = -1;
             const int n_d = (int) d.size();
             for (int i = 0; i <= n_d; ++i) {
-                const llama_token t = pick(llama_get_logits_ith(last, i), n_vocab);
+                const llama_token t = pick_last(last, i);
                 if (i < n_d && t == d[i]) {
                     n_acc++;
                     continue;
@@ -819,6 +869,9 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             LOG("cascade: suffix drafter used on %d of %d steps, %.2f drafts accepted per use\n", n_suffix_steps, n_steps, (double) n_suffix_acc/std::max(1, n_suffix_steps));
         }
         LOG("cascade: accepted drafts per step:%s\n", hist_s.c_str());
+        if (cfg.spec_min_p > 0.0f) {
+            LOG("cascade: min_p %.2f stopped drafting early on %d of %d steps\n", cfg.spec_min_p, n_short, n_steps);
+        }
         for (int i = 0; cfg.rank && i < n_draft; ++i) {
             const double n = (double) std::max<int64_t>(1, rank[i][5]);
             LOG("cascade: MTP draft pos %d (earlier ones right): true token is top1 %.1f%%, in top2 %.1f%%, top3 %.1f%%, top4 %.1f%% (%lld samples)\n",
@@ -946,12 +999,12 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     struct fdump_guard_t { FILE * f; ~fdump_guard_t() { if (f) fclose(f); } } fdump_guard{fdump};
     for (int i = 0; i < n_gen; ++i) {
         const float * lg = llama_get_logits_ith(st.back().ctx, -1);
-        const llama_token tok = pick(lg, n_vocab);
+        const llama_token tok = pick_last(st.back().ctx, -1);
         out.push_back(tok);
         if (fdump) {
             uint64_t h = 1469598103934665603ull; // FNV-1a over the raw logit bytes
             const auto * b = (const unsigned char *) lg;
-            for (size_t j = 0; j < (size_t) n_vocab*sizeof(float); ++j) {
+            for (size_t j = 0; j < (size_t) (out_k > 0 ? 2*out_k : n_vocab)*sizeof(float); ++j) {
                 h = (h ^ b[j]) * 1099511628211ull;
             }
             fprintf(fdump, "%d %d %016llx\n", i, tok, (unsigned long long) h);
@@ -1053,6 +1106,8 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
         else if (k == "topk")   cfg.top_k = std::stoi(v);
         else if (k == "topp")   cfg.top_p = std::stof(v);
         else if (k == "seed")   cfg.seed  = (uint32_t) std::stoul(v);
+        else if (k == "gpu_topk") cfg.gpu_topk = v != "0";
+        else if (k == "min_p")  cfg.spec_min_p = std::stof(v);
         else if (k == "n")      cfg.n_gen = std::stoi(v);
         else if (k == "name")   cfg.name  = v;
         else if (k == "prompt") {
