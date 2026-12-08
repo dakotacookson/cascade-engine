@@ -1,0 +1,397 @@
+// cascade-net.h: a stage on another machine. llama-cascade-stage hosts the stage context, the engine talks to it
+// over one TCP connection: requests (header + payload) and replies, strictly in order. Only the stream rows and
+// the token ids cross the wire; checkpoints stay on the remote side, the engine keeps an 8-byte handle.
+// A prompt streams: the engine sends the next chunk while the remote computes the current one and the reply of the
+// previous one travels back (send_decode / recv_decode, at most `window` chunks in flight).
+#pragma once
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace cnet {
+
+enum op : uint32_t {
+    OP_HELLO     = 1, // a = wanted n_ctx (0 = keep; the stage rebuilds its context to fit); reply: i32 n_hc, i32 il_begin, i32 il_end, u32 n_ctx
+    OP_DECODE    = 2, // a = pos0, n = tokens; payload: n i32 ids, then n*n_hc stream rows; reply: n*n_hc rows
+    OP_SEQ_RM    = 3, // a = p0: drop positions [p0, end)
+    OP_KV_RM     = 4, // a = p0: llama_cascade_kv_rm
+    OP_CLEAR     = 5,
+    OP_STATE_GET = 6, // reply: u64 handle of the saved partial sequence state
+    OP_STATE_SET = 7, // payload: u64 handle
+    OP_BYE       = 8,
+};
+
+// flags in the request header
+enum : uint32_t {
+    F_ROWS_F16 = 1, // stream rows travel as f16 both ways (not bit-exact, opt-in)
+    F_NOREPLY  = 2, // no reply on success; a failure is reported by the next reply
+    F_SNAP     = 4, // DECODE: save the partial state after the decode, the reply ends with its u64 handle
+};
+
+#pragma pack(push, 1)
+struct req_hdr {
+    uint32_t op;
+    int32_t  a;
+    uint32_t n;
+    uint32_t flags;
+    uint64_t bytes;
+};
+struct rep_hdr {
+    int32_t  status; // 0 ok
+    uint32_t n;
+    uint64_t bytes;
+    float    ms;     // remote compute time of this request
+};
+#pragma pack(pop)
+
+static bool send_all(int fd, const void * p, size_t n) {
+    const char * c = (const char *) p;
+    while (n > 0) {
+        const ssize_t k = ::send(fd, c, n, MSG_NOSIGNAL);
+        if (k < 0 && errno == EINTR) {
+            continue;
+        }
+        if (k <= 0) {
+            return false;
+        }
+        c += k;
+        n -= (size_t) k;
+    }
+    return true;
+}
+
+// header and payloads in one call, so a small message goes out as one packet
+static bool send_v(int fd, const void * p0, size_t n0, const void * p1 = nullptr, size_t n1 = 0, const void * p2 = nullptr, size_t n2 = 0) {
+    iovec v[3] = { { (void *) p0, n0 }, { (void *) p1, n1 }, { (void *) p2, n2 } };
+    int i = 0;
+    const int cnt = 3;
+    while (i < cnt) {
+        if (v[i].iov_len == 0) {
+            i++;
+            continue;
+        }
+        msghdr m{};
+        m.msg_iov    = v + i;
+        m.msg_iovlen = (size_t) (cnt - i);
+        ssize_t k = ::sendmsg(fd, &m, MSG_NOSIGNAL);
+        if (k < 0 && errno == EINTR) {
+            continue;
+        }
+        if (k <= 0) {
+            return false;
+        }
+        while (k > 0 && i < cnt) {
+            const size_t t = std::min((size_t) k, v[i].iov_len);
+            v[i].iov_base = (char *) v[i].iov_base + t;
+            v[i].iov_len -= t;
+            k -= (ssize_t) t;
+            if (v[i].iov_len == 0) {
+                i++;
+            }
+        }
+    }
+    return true;
+}
+
+static bool recv_all(int fd, void * p, size_t n) {
+    char * c = (char *) p;
+    while (n > 0) {
+        const ssize_t k = ::recv(fd, c, n, 0);
+        if (k < 0 && errno == EINTR) {
+            continue;
+        }
+        if (k <= 0) {
+            return false;
+        }
+        c += k;
+        n -= (size_t) k;
+    }
+    return true;
+}
+
+static void tune(int fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int buf = 16 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+}
+
+// "host:port" -> connected socket, -1 on failure
+static int dial(const std::string & addr) {
+    const size_t c = addr.rfind(':');
+    if (c == std::string::npos) {
+        return -1;
+    }
+    const std::string host = addr.substr(0, c), port = addr.substr(c + 1);
+    addrinfo hints{}, * res = nullptr;
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0) {
+        return -1;
+    }
+    int fd = -1;
+    for (addrinfo * r = res; r; r = r->ai_next) {
+        fd = ::socket(r->ai_family, r->ai_socktype, r->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        if (::connect(fd, r->ai_addr, r->ai_addrlen) == 0) {
+            break;
+        }
+        ::close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd >= 0) {
+        tune(fd);
+    }
+    return fd;
+}
+
+// f32 <-> f16 for the opt-in compressed rows (round to nearest even, no NaN payloads expected)
+static uint16_t f32_to_f16(float f) {
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000;
+    int32_t  e = (int32_t) ((x >> 23) & 0xff) - 127 + 15;
+    uint32_t m = x & 0x7fffff;
+    if (((x >> 23) & 0xff) == 0xff) {
+        return (uint16_t) (sign | 0x7c00 | (m ? 0x200 : 0));
+    }
+    if (e >= 31) {
+        return (uint16_t) (sign | 0x7c00);
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return (uint16_t) sign;
+        }
+        m |= 0x800000;
+        const int shift = 14 - e;
+        uint32_t h = m >> shift;
+        const uint32_t rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (h & 1))) {
+            h++;
+        }
+        return (uint16_t) (sign | h);
+    }
+    uint32_t h = ((uint32_t) e << 10) | (m >> 13);
+    const uint32_t rem = m & 0x1fff;
+    if (rem > 0x1000 || (rem == 0x1000 && (h & 1))) {
+        h++;
+    }
+    return (uint16_t) (sign | h);
+}
+
+static float f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000) << 16;
+    uint32_t e = (h >> 10) & 0x1f, m = h & 0x3ff, x;
+    if (e == 0) {
+        if (m == 0) {
+            x = sign;
+        } else {
+            e = 127 - 15 + 1;
+            while (!(m & 0x400)) {
+                m <<= 1;
+                e--;
+            }
+            x = sign | (e << 23) | ((m & 0x3ff) << 13);
+        }
+    } else if (e == 31) {
+        x = sign | 0x7f800000 | (m << 13);
+    } else {
+        x = sign | ((e + 127 - 15) << 23) | (m << 13);
+    }
+    float f;
+    memcpy(&f, &x, 4);
+    return f;
+}
+
+// rows as they go on the wire: raw f32 or packed f16
+static void pack_rows(const float * src, size_t n, bool f16, std::vector<uint8_t> & out) {
+    if (!f16) {
+        out.resize(n*sizeof(float));
+        memcpy(out.data(), src, out.size());
+        return;
+    }
+    out.resize(n*sizeof(uint16_t));
+    uint16_t * d = (uint16_t *) out.data();
+    for (size_t i = 0; i < n; ++i) {
+        d[i] = f32_to_f16(src[i]);
+    }
+}
+
+static bool unpack_rows(const uint8_t * src, size_t bytes, size_t n, bool f16, float * dst) {
+    if (bytes != n*(f16 ? 2 : 4)) {
+        return false;
+    }
+    if (!f16) {
+        memcpy(dst, src, bytes);
+        return true;
+    }
+    const uint16_t * s = (const uint16_t *) src;
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = f16_to_f32(s[i]);
+    }
+    return true;
+}
+
+// the engine side of one remote stage
+struct remote_stage {
+    int fd = -1;
+    int32_t n_hc = 0, il_begin = 0, il_end = 0;
+    uint32_t n_ctx = 0;
+    bool f16 = false;
+    std::vector<float> rows;     // the last DECODE reply
+    std::vector<uint8_t> wire;   // scratch of the receiving side
+    std::vector<uint8_t> out;    // scratch of the sending side
+    double ms_net    = 0;        // wall time of DECODE calls (network + remote compute)
+    double ms_remote = 0;        // the remote compute part of it
+    std::deque<bool> snaps;      // in flight: did the request ask for a state handle
+    std::mutex snaps_mtx;
+    std::vector<uint8_t> snap;   // the handle of the last F_SNAP reply, taken by state_get
+
+    ~remote_stage() {
+        if (fd >= 0) {
+            req_hdr h{OP_BYE, 0, 0, F_NOREPLY, 0};
+            send_v(fd, &h, sizeof(h));
+            ::close(fd);
+        }
+    }
+
+    bool recv_reply(rep_hdr & r) {
+        if (!recv_all(fd, &r, sizeof(r))) {
+            return false;
+        }
+        // the largest reply is a full batch of f32 rows plus a state handle
+        if (r.bytes > (uint64_t) 1 << 32) {
+            return false;
+        }
+        wire.resize(r.bytes);
+        return r.bytes == 0 || recv_all(fd, wire.data(), r.bytes);
+    }
+
+    bool call(uint32_t op, int32_t a, uint32_t n, const void * p1, size_t b1, const void * p2, size_t b2, rep_hdr & r) {
+        req_hdr h{op, a, n, f16 ? F_ROWS_F16 : 0u, (uint64_t) (b1 + b2)};
+        return send_v(fd, &h, sizeof(h), p1, b1, p2, b2) && recv_reply(r);
+    }
+
+    // the stage server may still be loading: retry for wait_s seconds. n_ctx_want > 0 asks the stage to resize its
+    // context to that window
+    bool connect(const std::string & addr, uint32_t n_ctx_want = 0, int wait_s = 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+            fd = dial(addr);
+            if (fd >= 0 || std::chrono::steady_clock::now() - t0 > std::chrono::seconds(wait_s)) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+        if (fd < 0) {
+            return false;
+        }
+        rep_hdr r{};
+        if (!call(OP_HELLO, (int32_t) n_ctx_want, 0, nullptr, 0, nullptr, 0, r) || r.status != 0 || wire.size() != 16) {
+            return false;
+        }
+        memcpy(&n_hc, wire.data(), 4);
+        memcpy(&il_begin, wire.data() + 4, 4);
+        memcpy(&il_end, wire.data() + 8, 4);
+        memcpy(&n_ctx, wire.data() + 12, 4);
+        return true;
+    }
+
+    // streaming: the request of a chunk goes out now, its reply is read later by recv_decode (in order); the two
+    // may run on different threads, nothing else may use the connection meanwhile
+    bool send_decode(const llama_token * toks, llama_pos pos0, int n, const float * hc, bool want_snap) {
+        pack_rows(hc, (size_t) n*n_hc, f16, out);
+        {
+            std::lock_guard<std::mutex> lk(snaps_mtx);
+            snaps.push_back(want_snap);
+        }
+        const size_t tb = (size_t) n*sizeof(llama_token);
+        req_hdr h{OP_DECODE, pos0, (uint32_t) n, (f16 ? F_ROWS_F16 : 0u) | (want_snap ? F_SNAP : 0u), (uint64_t) (tb + out.size())};
+        return send_v(fd, &h, sizeof(h), toks, tb, out.data(), out.size());
+    }
+
+    bool recv_decode(int n) {
+        bool want_snap = false;
+        {
+            std::lock_guard<std::mutex> lk(snaps_mtx);
+            if (snaps.empty()) {
+                return false;
+            }
+            want_snap = snaps.front();
+            snaps.pop_front();
+        }
+        rep_hdr r{};
+        if (!recv_reply(r) || r.status != 0 || r.n != (uint32_t) n) {
+            return false;
+        }
+        ms_remote += r.ms;
+        size_t bytes = wire.size();
+        if (want_snap) {
+            if (bytes < 8) {
+                return false;
+            }
+            bytes -= 8;
+            snap.assign(wire.data() + bytes, wire.data() + bytes + 8);
+        }
+        rows.resize((size_t) n*n_hc);
+        return unpack_rows(wire.data(), bytes, rows.size(), f16, rows.data());
+    }
+
+    // n tokens from pos0 with their input rows; the output rows land in `rows`
+    bool decode(const llama_token * toks, llama_pos pos0, int n, const float * hc) {
+        return send_decode(toks, pos0, n, hc, false) && recv_decode(n);
+    }
+
+    bool simple(uint32_t op, int32_t a) {
+        rep_hdr r{};
+        return call(op, a, 0, nullptr, 0, nullptr, 0, r) && r.status == 0;
+    }
+
+    // no wait for the reply: a failure shows up as the status of the next reply
+    bool post(uint32_t op, int32_t a) {
+        req_hdr h{op, a, 0, F_NOREPLY, 0};
+        return send_v(fd, &h, sizeof(h));
+    }
+
+    // the remote keeps the state, the engine keeps its handle in place of the bytes; right after a streamed chunk
+    // that asked for it, the handle came with the reply
+    std::vector<uint8_t> state_get() {
+        if (!snap.empty()) {
+            std::vector<uint8_t> h;
+            h.swap(snap);
+            return h;
+        }
+        rep_hdr r{};
+        if (!call(OP_STATE_GET, 0, 0, nullptr, 0, nullptr, 0, r) || r.status != 0 || wire.size() != 8) {
+            return {};
+        }
+        return wire;
+    }
+
+    bool state_set(const std::vector<uint8_t> & handle) {
+        rep_hdr r{};
+        return handle.size() == 8 && call(OP_STATE_SET, 0, 0, handle.data(), 8, nullptr, 0, r) && r.status == 0;
+    }
+};
+
+} // namespace cnet

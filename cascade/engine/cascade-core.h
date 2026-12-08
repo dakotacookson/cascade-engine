@@ -7,6 +7,7 @@
 #include "common.h"
 #include "log.h"
 #include "llama.h"
+#include "cascade-net.h"
 
 #include <algorithm>
 #include <limits>
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,11 +35,58 @@ static double ms_since(clk::time_point t0) {
 }
 
 struct stage {
-    llama_context * ctx = nullptr;
+    llama_context * ctx = nullptr; // null for a remote stage
+    std::shared_ptr<cnet::remote_stage> rem;
     int il_begin = 0;
     int il_end   = -1;
     double ms    = 0; // time spent in this stage
 };
+
+// a remote rollback does not wait for its reply: a failure comes back with the next reply
+static bool stage_seq_rm(stage & s, llama_pos p0) {
+    return s.rem ? s.rem->post(cnet::OP_SEQ_RM, p0) : llama_memory_seq_rm(llama_get_memory(s.ctx), 0, p0, -1);
+}
+
+static bool stage_kv_rm(stage & s, llama_pos p0) {
+    return s.rem ? s.rem->post(cnet::OP_KV_RM, p0) : llama_cascade_kv_rm(s.ctx, 0, p0);
+}
+
+static void stage_clear(stage & s) {
+    if (s.rem) {
+        s.rem->simple(cnet::OP_CLEAR, 0);
+    } else {
+        llama_memory_clear(llama_get_memory(s.ctx), true);
+    }
+}
+
+// partial sequence state; a remote stage keeps it and returns a handle
+static std::vector<uint8_t> stage_state_get(stage & s) {
+    if (s.rem) {
+        return s.rem->state_get();
+    }
+    std::vector<uint8_t> b(llama_state_seq_get_size_ext(s.ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    b.resize(llama_state_seq_get_data_ext(s.ctx, b.data(), b.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    return b;
+}
+
+static bool stage_state_set(stage & s, const std::vector<uint8_t> & b) {
+    if (s.rem) {
+        return s.rem->state_set(b);
+    }
+    return llama_state_seq_set_data_ext(s.ctx, b.data(), b.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == b.size();
+}
+
+// a middle stage on another machine: the input rows go out, its output rows come back
+static bool stage_remote_decode(stage & s, const llama_token * toks, llama_pos pos0, int n, const float * hc, const float ** out) {
+    const auto t0 = clk::now();
+    if (!s.rem->decode(toks, pos0, n, hc)) {
+        LOG_ERR("cascade: remote stage [%d, %d) decode failed at pos %d (n = %d)\n", s.il_begin, s.il_end, pos0, n);
+        return false;
+    }
+    s.rem->ms_net += ms_since(t0);
+    *out = s.rem->rows.data();
+    return true;
+}
 
 // target token choice: greedy (temp <= 0) or top-k -> temperature -> top-p sampling with its own seeded generator.
 // One draw per output token, in order, so a speculative run and a one-token-per-step run with the same seed must
@@ -287,6 +336,17 @@ static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token>
         const bool last_chunk = off + n == toks.size();
         for (size_t s = 0; s < st.size(); ++s) {
             const bool last_stage = s + 1 == st.size();
+            if (st[s].rem) {
+                const auto t0 = clk::now();
+                const float * out = nullptr;
+                if (last_stage || s == 0 || !stage_remote_decode(st[s], toks.data() + off, pos0 + (llama_pos) off, n, hc.data(), &out)) {
+                    return false;
+                }
+                hc.assign(out, out + (size_t) n*n_hc);
+                g_stage_hc[s].assign(out + (size_t) (n - 1)*n_hc, out + (size_t) n*n_hc);
+                st[s].ms += ms_since(t0);
+                continue;
+            }
             common_batch batch(st[s].ctx);
             for (int i = 0; i < n; ++i) {
                 batch.add(toks[off + i], pos0 + (llama_pos) (off + i), 0, (last_stage || g_early) && last_chunk && (i == n - 1 || (all_out && last_stage)));
@@ -320,9 +380,13 @@ static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token>
 // pipelined prompt: one thread per stage, stage s works on chunk c while stage s+1 works on chunk c-1.
 // Each context is used by its own thread only. The result is the same as chain_decode.
 // on_chunk(s, end): stage s has just decoded toks[0, end), called in its own thread before it goes on (checkpoints)
+// want_state(s, end): on_chunk will take the partial state of stage s at end. A remote stage streams its chunks
+// (CASCADE_NET_WINDOW in flight, default 2) and saves those states with the chunk; without want_state it streams
+// only when there is no on_chunk.
 static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> & toks, llama_pos pos0, int n_ubatch, int32_t n_hc,
         const std::function<bool(size_t off, int n)> & on_last = nullptr,
-        const std::function<void(int s, size_t end)> & on_chunk = nullptr) {
+        const std::function<void(int s, size_t end)> & on_chunk = nullptr,
+        const std::function<bool(int s, size_t end)> & want_state = nullptr) {
     const int n_st = (int) st.size();
     const int n_chunks = (int) ((toks.size() + n_ubatch - 1)/n_ubatch);
     std::vector<std::vector<std::vector<float>>> out(n_st, std::vector<std::vector<float>>(n_chunks));
@@ -330,21 +394,123 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
     std::mutex mtx;
     std::condition_variable cv;
     std::atomic<bool> failed{false};
+    // a stage runs at most `lead` chunks ahead of the next: a fast front card would otherwise queue the stream rows of
+    // the whole prompt on the host (n_hc floats a token, 8 GiB at 250K)
+    static const int lead = [] { const char * e = getenv("CASCADE_PIPE_LEAD"); return e ? std::max(1, atoi(e)) : 4; }();
+
+    static const int net_window = [] { const char * e = getenv("CASCADE_NET_WINDOW"); return e ? std::max(1, atoi(e)) : 2; }();
+
+    // a remote middle stage: a sender thread puts chunk c on the wire as soon as the previous stage has it, this
+    // thread takes the replies in order, so transfer both ways overlaps the remote compute
+    auto remote_stream = [&](int s) {
+        cnet::remote_stage & R = *st[s].rem;
+        const int window = (want_state || !on_chunk) ? net_window : 1;
+        int recvd = 0, sent = 0;
+        double ms_send = 0;
+        std::thread sender([&] {
+            for (int c = 0; c < n_chunks; ++c) {
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv.wait(lk, [&] { return (done[s - 1] > c && c - recvd < window) || failed; });
+                    if (failed) {
+                        return;
+                    }
+                }
+                const size_t off = (size_t) c*n_ubatch;
+                const int n = (int) std::min<size_t>(n_ubatch, toks.size() - off);
+                const bool snap = on_chunk && want_state && want_state(s, off + n);
+                const auto t0 = clk::now();
+                const bool ok = R.send_decode(toks.data() + off, pos0 + (llama_pos) off, n, out[s - 1][c].data(), snap);
+                ms_send += ms_since(t0);
+                std::vector<float>().swap(out[s - 1][c]);
+                if (!ok) {
+                    LOG_ERR("cascade: remote stage [%d, %d) send failed at chunk %d\n", st[s].il_begin, st[s].il_end, c);
+                    failed = true;
+                    ::shutdown(R.fd, SHUT_RDWR);
+                    cv.notify_all();
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    sent++;
+                }
+                cv.notify_all();
+            }
+        });
+        double ms_recv = 0;
+        for (int c = 0; c < n_chunks && !failed; ++c) {
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&] { return (c < sent && done[s + 1] >= c - lead) || failed; });
+                if (failed) {
+                    break;
+                }
+            }
+            const size_t off = (size_t) c*n_ubatch;
+            const int n = (int) std::min<size_t>(n_ubatch, toks.size() - off);
+            const auto t0 = clk::now();
+            if (!R.recv_decode(n)) {
+                LOG_ERR("cascade: remote stage [%d, %d) failed at chunk %d (pos %d)\n", st[s].il_begin, st[s].il_end, c, pos0 + (int) off);
+                failed = true;
+                cv.notify_all();
+                break;
+            }
+            ms_recv += ms_since(t0);
+            out[s][c].assign(R.rows.data(), R.rows.data() + (size_t) n*n_hc);
+            if (on_chunk) {
+                on_chunk(s, off + n);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                done[s]++;
+                recvd++;
+            }
+            cv.notify_all();
+        }
+        sender.join();
+        R.ms_net += ms_send + ms_recv;
+        st[s].ms += ms_send + ms_recv;
+    };
 
     std::vector<std::thread> th;
     for (int s = 0; s < n_st; ++s) {
         th.emplace_back([&, s]() {
             const bool last_stage = s + 1 == n_st;
+            if (st[s].rem && !last_stage && s > 0) {
+                remote_stream(s);
+                return;
+            }
             for (int c = 0; c < n_chunks && !failed; ++c) {
-                if (s > 0) {
+                if (s > 0 || !last_stage) {
                     std::unique_lock<std::mutex> lk(mtx);
-                    cv.wait(lk, [&] { return done[s - 1] > c || failed; });
+                    cv.wait(lk, [&] { return ((s == 0 || done[s - 1] > c) && (last_stage || done[s + 1] >= c - lead)) || failed; });
                     if (failed) {
                         break;
                     }
                 }
                 const size_t off = (size_t) c*n_ubatch;
                 const int n = (int) std::min<size_t>(n_ubatch, toks.size() - off);
+                if (st[s].rem) {
+                    const auto t0 = clk::now();
+                    const float * o = nullptr;
+                    if (last_stage || s == 0 || !stage_remote_decode(st[s], toks.data() + off, pos0 + (llama_pos) off, n, out[s - 1][c].data(), &o)) {
+                        failed = true;
+                        cv.notify_all();
+                        break;
+                    }
+                    std::vector<float>().swap(out[s - 1][c]);
+                    out[s][c].assign(o, o + (size_t) n*n_hc);
+                    if (on_chunk) {
+                        on_chunk(s, off + n);
+                    }
+                    st[s].ms += ms_since(t0);
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        done[s]++;
+                    }
+                    cv.notify_all();
+                    continue;
+                }
                 common_batch batch(st[s].ctx);
                 for (int i = 0; i < n; ++i) {
                     batch.add(toks[off + i], pos0 + (llama_pos) (off + i), 0, last_stage && c == n_chunks - 1 && i == n - 1);
