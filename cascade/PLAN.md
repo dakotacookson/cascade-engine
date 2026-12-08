@@ -124,6 +124,32 @@ Also from the aibox3 trace: **the P100 is aibox3's slowest card** (13.8 ms of a 
 the most bandwidth there. Pascal has no fast int8 dot product for the quantized kernels, so the planner must use
 measured stage times, not bandwidth.
 
+## 1f. Drafting with the engram fix in place (phase 1b round 3, aibox1)
+
+| aibox1, lazy off | Code | Prose | Edit | Long |
+|---|---|---|---|---|
+| MTP 2 | **95-99** | **82-85** | 114 | **84** |
+| MTP up to 4, stop below 50% | 80 | 64-66 | 85 | 61 |
+| Prompt lookup + MTP 4 (50%) | 56-69 | 54-62 | **122-149** | 61 |
+
+| aibox3, lazy off | Code | Prose | Edit | Long | Prompt |
+|---|---|---|---|---|---|
+| MTP 2 | 60-68 | 55-56 | 77-81 | 53 | 638 t/s |
+
+- With the engram stall gone, extra MTP drafts cost more than they save (each draft step is ~1.8 ms on the 3060
+  that holds the MTP layer). MTP 2 is the best general setting on aibox1.
+- Prompt lookup only drafts on repeated text, but then drafts 64 tokens. It wins on edits and loses elsewhere.
+  The `CASCADE_SPEC_GATE` experiment (branch `wip/spec-gate`) switched drafters off by acceptance and did not help;
+  next try: cap prompt-lookup draft length by its recent acceptance.
+- **Noise:** two configs that behaved the same differed by 15-25% on prose. Sampling at temperature 1, two runs
+  per prompt, and other programs on aibox1 (ComfyUI, CodeProject.AI, full swap) all add to it.
+
+### Next (in order)
+1. **Better bench:** temperature 0 (same text for every config, so only speed differs and the output check is
+   free), 3 runs per prompt, median and spread reported, background load logged.
+2. Prompt-lookup draft length cap from recent acceptance.
+3. Phase 2: the first two-box track (aibox1 + aibox3).
+
 ## 2. The track (target layout)
 
 ```
