@@ -27,6 +27,7 @@
 #include <csignal>
 #include <ctime>
 #include <memory>
+#include <map>
 #include <set>
 
 static std::atomic<bool> g_ready{false};
@@ -52,6 +53,7 @@ struct gen_stats {
     bool   ctx_full = false;
     double ms_prompt = 0;
     double ms_gen    = 0;
+    std::string timing; // where the generation time went, per step
 };
 
 struct engine {
@@ -88,7 +90,9 @@ struct engine {
 
     ~engine() {
         for (auto & s : st) {
-            llama_free(s.ctx);
+            if (s.ctx) {
+                llama_free(s.ctx);
+            }
         }
         if (m.ctx) {
             llama_free(m.ctx);
@@ -135,10 +139,50 @@ struct engine {
         n_ctx    = cp.n_ctx;
         n_ubatch = (int) cp.n_ubatch;
 
+        // CASCADE_REMOTE=i=host:port[,j=host:port]: stage i runs in llama-cascade-stage on that machine
+        // (a middle stage only: the first takes the tokens, the last makes the logits and the MTP rows)
+        std::map<int, std::string> remote;
+        if (const char * r = getenv("CASCADE_REMOTE")) {
+            std::string rs = r;
+            size_t p = 0;
+            while (p < rs.size()) {
+                size_t q = rs.find(',', p);
+                const std::string item = rs.substr(p, q == std::string::npos ? std::string::npos : q - p);
+                const size_t eq = item.find('=');
+                if (eq != std::string::npos) {
+                    remote[std::stoi(item.substr(0, eq))] = item.substr(eq + 1);
+                }
+                p = q == std::string::npos ? rs.size() : q + 1;
+            }
+        }
+        const bool rows_f16 = env_int("CASCADE_NET_F16", 0) != 0;
+
         for (size_t i = 0; i + 1 < bounds.size(); ++i) {
             stage s;
             s.il_begin = bounds[i];
             s.il_end   = bounds[i + 1];
+            if (remote.count((int) i)) {
+                if (i == 0 || i + 2 == bounds.size()) {
+                    LOG_ERR("cascade-serve: stage %zu cannot be remote, only a middle stage can\n", i);
+                    return false;
+                }
+                s.rem = std::make_shared<cnet::remote_stage>();
+                s.rem->f16 = rows_f16;
+                // the stage server may still be loading (CASCADE_REMOTE_WAIT seconds); it resizes its window to ours
+                if (!s.rem->connect(remote[(int) i], cp.n_ctx, env_int("CASCADE_REMOTE_WAIT", 900))) {
+                    LOG_ERR("cascade-serve: cannot reach the stage server at %s\n", remote[(int) i].c_str());
+                    return false;
+                }
+                if (s.rem->n_hc != n_hc || s.rem->il_begin != s.il_begin || s.rem->il_end != s.il_end || s.rem->n_ctx < cp.n_ctx) {
+                    LOG_ERR("cascade-serve: the stage server at %s has layers [%d, %d), n_hc %d, n_ctx %u; this stage needs [%d, %d), n_hc %d, n_ctx %u\n",
+                            remote[(int) i].c_str(), s.rem->il_begin, s.rem->il_end, s.rem->n_hc, s.rem->n_ctx, s.il_begin, s.il_end, n_hc, cp.n_ctx);
+                    return false;
+                }
+                st.push_back(s);
+                LOG_INF("cascade-serve: stage %zu = layers [%d, %d) on %s%s\n", i, s.il_begin, s.il_end, remote[(int) i].c_str(),
+                        rows_f16 ? " (f16 rows)" : "");
+                continue;
+            }
             llama_context_params c = cp;
             c.cascade_il_begin = s.il_begin;
             c.cascade_il_end   = s.il_end;
@@ -191,7 +235,7 @@ struct engine {
 
     void clear() {
         for (auto & s : st) {
-            llama_memory_clear(llama_get_memory(s.ctx), true);
+            stage_clear(s);
         }
         if (m.ctx) {
             llama_memory_clear(llama_get_memory(m.ctx), true);
@@ -222,8 +266,7 @@ struct engine {
             bool ok = true;
             for (size_t i = 0; i < st.size() && ok; ++i) {
                 const auto & b = ck[best].rs[i];
-                ok = llama_cascade_kv_rm(st[i].ctx, 0, p0) &&
-                     llama_state_seq_set_data_ext(st[i].ctx, b.data(), b.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == b.size();
+                ok = stage_kv_rm(st[i], p0) && stage_state_set(st[i], b);
             }
             if (ok && m.ctx) {
                 ok = llama_memory_seq_rm(llama_get_memory(m.ctx), 0, p0, -1);
@@ -239,12 +282,6 @@ struct engine {
         }
         clear();
         return 0;
-    }
-
-    static std::vector<uint8_t> stage_state(llama_context * ctx) {
-        std::vector<uint8_t> b(llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-        b.resize(llama_state_seq_get_data_ext(ctx, b.data(), b.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-        return b;
     }
 
     // keep the newest checkpoint and, when full, drop the one whose loss leaves the smallest gap
@@ -271,7 +308,7 @@ struct engine {
         c.pos = pos;
         c.h   = h;
         for (auto & s : st) {
-            c.rs.push_back(stage_state(s.ctx));
+            c.rs.push_back(stage_state_get(s));
         }
         add_ckpt(std::move(c));
     }
@@ -345,7 +382,7 @@ struct engine {
                     if (i < 0) {
                         return;
                     }
-                    pend[i].rs[s] = stage_state(st[s].ctx);
+                    pend[i].rs[s] = stage_state_get(st[s]);
                     if (s + 1 == (int) st.size()) {
                         const float * h = m.ctx ? llama_get_embeddings_nextn(last) : nullptr;
                         const int n = (int) (end - ((end - 1)/n_ubatch)*n_ubatch);
@@ -353,7 +390,11 @@ struct engine {
                     }
                 };
             }
-            if (!pipe_decode(st, seg, (llama_pos) from, n_ubatch, n_hc, feed, on_chunk)) {
+            std::function<bool(int, size_t)> want_state = nullptr;
+            if (!pend.empty()) {
+                want_state = [&](int, size_t end) { return pend_at[(end - 1)/n_ubatch] >= 0; };
+            }
+            if (!pipe_decode(st, seg, (llama_pos) from, n_ubatch, n_hc, feed, on_chunk, want_state)) {
                 return false;
             }
             for (auto & c : pend) {
@@ -400,6 +441,33 @@ struct engine {
         };
 
         const auto tg = clk::now();
+        // per-stage time during generation; for a remote stage the wall time splits into its compute and the rest
+        // (network, serialization)
+        std::vector<double> ms0;
+        for (auto & s : st) {
+            ms0.push_back(s.ms);
+            ms0.push_back(s.rem ? s.rem->ms_remote : 0.0);
+        }
+        auto timing = [&]() {
+            const double steps = std::max(1, gs.n_steps > 0 ? gs.n_steps : gs.n_gen);
+            std::string t = "ms/step:";
+            double sum = 0;
+            for (size_t i = 0; i < st.size(); ++i) {
+                const double w = st[i].ms - ms0[2*i];
+                sum += w;
+                char b[128];
+                if (st[i].rem) {
+                    const double c = st[i].rem->ms_remote - ms0[2*i + 1];
+                    snprintf(b, sizeof(b), " s%zu %.2f (remote compute %.2f, net %.2f)", i, w/steps, c/steps, (w - c)/steps);
+                } else {
+                    snprintf(b, sizeof(b), " s%zu %.2f", i, w/steps);
+                }
+                t += b;
+            }
+            char b[96];
+            snprintf(b, sizeof(b), " other %.2f (draft, sampling)", std::max(0.0, ms_since(tg) - sum)/steps);
+            return t + b;
+        };
         llama_token x = pick_row(-1);
         llama_pos p = (llama_pos) L;
         seq.push_back(x);
@@ -420,6 +488,7 @@ struct engine {
             mem.assign(seq.begin(), seq.begin() + p);
             h_last.clear();
             gs.ms_gen = ms_since(tg);
+            gs.timing = timing();
             return true;
         }
 
@@ -571,7 +640,7 @@ struct engine {
             }
             if (n_acc < n_d) {
                 for (auto & s : st) {
-                    if (!llama_memory_seq_rm(llama_get_memory(s.ctx), 0, p + n_acc + 1, -1)) {
+                    if (!stage_seq_rm(s, p + n_acc + 1)) {
                         LOG_ERR("cascade-serve: stage [%d, %d) could not roll back to pos %d\n", s.il_begin, s.il_end, p + n_acc + 1);
                         clear();
                         return false;
@@ -605,6 +674,7 @@ struct engine {
         mem.assign(seq.begin(), seq.begin() + p);
         h_last = pend_h[p - pend_pos];
         gs.ms_gen = ms_since(tg);
+        gs.timing = timing();
         return true;
     }
 };
@@ -990,6 +1060,9 @@ int main(int argc, char ** argv) {
             LOG_INF("cascade-serve: request %s: prompt %d tokens (%d cached) %.0f ms, %.1f t/s | gen %d tokens %.1f t/s | drafts %d/%d accepted in %d steps%s\n",
                     id.c_str(), gs.n_prompt, gs.n_cache, gs.ms_prompt, gs.ms_prompt > 0 ? 1000.0*(gs.n_prompt - gs.n_cache)/gs.ms_prompt : 0.0,
                     gs.n_gen, gs.ms_gen > 0 ? 1000.0*gs.n_gen/gs.ms_gen : 0.0, gs.n_acc, gs.n_draft, gs.n_steps, client_gone ? " (client gone)" : "");
+            if (!gs.timing.empty()) {
+                LOG_INF("cascade-serve: request %s: %s\n", id.c_str(), gs.timing.c_str());
+            }
             if (client_gone) {
                 return;
             }
