@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -610,7 +611,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, res->t_cascade_hc);
         // keep the shared inputs in the graph even if no layer of this stage reads them
         ggml_build_forward_expand(gf, inp_pos);
-        ggml_build_forward_expand(gf, inp_out_ids ? inp_out_ids : res_hc);
+
+        // CASCADE_EARLY=1: also apply the output head to this stage's stream (early-exit guess of the next token)
+        static const bool early = getenv("CASCADE_EARLY") && atoi(getenv("CASCADE_EARLY")) != 0;
+        if (early) {
+            ggml_tensor * e = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
+            e = ggml_get_rows(ctx0, e, inp_out_ids);
+            e = ggml_reshape_3d(ctx0, e, n_embd, hc, e->ne[1]);
+            hc_mix early_mix = build_hc_mix(e, model.hc_head_norm, model.hc_head_down, model.hc_head_up, nullptr, nullptr, -1);
+            res->t_logits = build_lora_mm(model.output, early_mix.cur);
+            cb(res->t_logits, "cascade_early_logits", -1);
+            ggml_build_forward_expand(gf, res->t_logits);
+        } else {
+            ggml_build_forward_expand(gf, inp_out_ids);
+        }
         return;
     }
 
@@ -1346,10 +1360,18 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+        if (emb_host) {
+            return emb_host->ne[1] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        }
         return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+
+    // CASCADE_PLE_HOST=1: the rows are gathered and dequantized here and uploaded as a plain input,
+    // so the graph has no CPU split for the table
+    ggml_tensor * emb_host = nullptr; // F32 [ple_head_dim, ple_n_heads * n_tokens]
+    std::vector<float> emb_buf;
 
     const llama_model & model;
 
@@ -1430,6 +1452,25 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    if (emb_host) {
+        const ggml_tensor * ple = model.per_layer_tok_embd;
+        GGML_ASSERT(ple->buffer && ggml_backend_buffer_is_host(ple->buffer) && "CASCADE_PLE_HOST needs the table in host memory");
+        const int64_t dim = ple->ne[0];
+        const size_t row_size = ggml_row_size(ple->type, dim);
+        const auto * traits = ggml_get_type_traits(ple->type);
+        emb_buf.resize((size_t) dim * idx.size());
+        for (size_t r = 0; r < idx.size(); ++r) {
+            const char * src = (const char *) ple->data + (size_t) idx[r] * row_size;
+            if (ple->type == GGML_TYPE_F32) {
+                memcpy(emb_buf.data() + r*dim, src, dim*sizeof(float));
+            } else {
+                traits->to_float(src, emb_buf.data() + r*dim, dim);
+            }
+        }
+        ggml_backend_tensor_set(emb_host, emb_buf.data(), 0, emb_buf.size()*sizeof(float));
+        return;
+    }
+
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
 
@@ -1475,13 +1516,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
 
-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
-    ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
-    res->add_input(std::move(ple_inp));
+    const char * ple_host_env = getenv("CASCADE_PLE_HOST");
+    const bool ple_host = ple_host_env && atoi(ple_host_env) != 0;
 
-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    ggml_tensor * emb = nullptr;
+    if (ple_host) {
+        ple_inp->emb_host = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.per_layer_tok_embd->ne[0], n_heads * n_tokens);
+        ggml_set_input(ple_inp->emb_host);
+        cb(ple_inp->emb_host, "ple_embd_host", -1);
+        emb = ple_inp->emb_host;
+        res->add_input(std::move(ple_inp));
+    } else {
+        ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+        ggml_set_input(ple_inp->rows);
+        ggml_tensor * rows = ple_inp->rows;
+        res->add_input(std::move(ple_inp));
+
+        // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    }
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }

@@ -4,6 +4,8 @@
 // env:
 //   CASCADE_SPLIT=14,28   first layer of each stage after the first
 //   CASCADE_REF=1         also run a normal full-model context and compare logits and tokens
+//   CASCADE_PIPE=1        read the prompt one stage after the other, then pipelined, and compare
+//   CASCADE_SERVE=<fifo>  load once, then run one test per line: split=16,27 ctx=16384 ref=1 pipe=1 n=32 prompt=FILE name=X
 //
 // usage: llama-cascade-run -m model.gguf [llama.cpp flags] -f prompt.txt -n 64
 
@@ -13,7 +15,9 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <functional>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -53,7 +57,7 @@ static bool g_early = false;
 static std::vector<std::vector<float>> g_stage_hc;
 
 // decode tokens [pos0, pos0 + n) through all stages, the last stage outputs logits of the last token
-static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token> & toks, llama_pos pos0, int n_ubatch, int32_t n_hc) {
+static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token> & toks, llama_pos pos0, int n_ubatch, int32_t n_hc, bool all_out = false) {
     g_stage_hc.assign(st.size(), {});
     std::vector<float> hc;
     for (size_t off = 0; off < toks.size(); off += n_ubatch) {
@@ -63,7 +67,7 @@ static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token>
             const bool last_stage = s + 1 == st.size();
             common_batch batch(st[s].ctx);
             for (int i = 0; i < n; ++i) {
-                batch.add(toks[off + i], pos0 + (llama_pos) (off + i), 0, (last_stage || g_early) && last_chunk && i == n - 1);
+                batch.add(toks[off + i], pos0 + (llama_pos) (off + i), 0, (last_stage || g_early) && last_chunk && (i == n - 1 || (all_out && last_stage)));
             }
             if (s > 0) {
                 llama_cascade_set_hc(st[s].ctx, hc.data(), n);
@@ -93,7 +97,8 @@ static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token>
 
 // pipelined prompt: one thread per stage, stage s works on chunk c while stage s+1 works on chunk c-1.
 // Each context is used by its own thread only. The result is the same as chain_decode.
-static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> & toks, llama_pos pos0, int n_ubatch, int32_t n_hc) {
+static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> & toks, llama_pos pos0, int n_ubatch, int32_t n_hc,
+        const std::function<bool(size_t off, int n)> & on_last = nullptr) {
     const int n_st = (int) st.size();
     const int n_chunks = (int) ((toks.size() + n_ubatch - 1)/n_ubatch);
     std::vector<std::vector<std::vector<float>>> out(n_st, std::vector<std::vector<float>>(n_chunks));
@@ -143,6 +148,11 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
                     out[s][c].assign(o, o + (size_t) n*n_hc);
                 } else {
                     llama_synchronize(st[s].ctx);
+                    if (on_last && !on_last(off, n)) {
+                        failed = true;
+                        cv.notify_all();
+                        break;
+                    }
                 }
                 st[s].ms += ms_since(t0);
                 {
@@ -157,6 +167,30 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
         t.join();
     }
     return !failed;
+}
+
+
+// MTP speculative generation on the stage chain (greedy). Each step: the MTP head drafts n_draft tokens,
+// the stages verify [x, d1..dn] in one pass, the accepted drafts and the bonus token are kept, the stages roll back
+// past them, and the MTP head catches up on the accepted tokens with the target's hidden rows.
+struct mtp_state {
+    llama_context * ctx = nullptr;
+    int32_t n_embd = 0;
+    std::vector<float> zero;
+};
+
+// add entries (tok[i] at pos0 + i, state row h[i]) to the MTP context, output on the last one; returns false on error
+static bool mtp_feed(mtp_state & m, const std::vector<llama_token> & toks, llama_pos pos0, const std::vector<const float *> & h, bool out_last) {
+    common_batch batch(m.ctx);
+    for (size_t i = 0; i < toks.size(); ++i) {
+        const int32_t idx = batch.add(toks[i], pos0 + (llama_pos) i, 0, out_last && i + 1 == toks.size());
+        batch.set_embd_state(idx, { h[i], 1, (size_t) m.n_embd });
+    }
+    if (llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        LOG_ERR("cascade: MTP decode failed at pos %d (%zu tokens)\n", pos0, toks.size());
+        return false;
+    }
+    return true;
 }
 
 static bool ref_decode(llama_context * ctx, const std::vector<llama_token> & toks, llama_pos pos0, int n_ubatch) {
@@ -175,30 +209,46 @@ static bool ref_decode(llama_context * ctx, const std::vector<llama_token> & tok
     return true;
 }
 
-int main(int argc, char ** argv) {
-    common_params params;
-    common_init();
-    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
-        return 1;
-    }
-    llama_backend_init();
-    llama_numa_init(params.numa);
+struct test_cfg {
+    std::string split = "14,28";
+    uint32_t    n_ctx = 0;     // 0 = from the command line
+    bool        ref   = false; // also run a normal full-model context and compare
+    bool        pipe  = false; // read the prompt twice: one stage after the other, then pipelined
+    bool        early = false; // early-exit guesses after each stage
+    bool        ple_host = false; // gather the engram rows on the host, no CPU split in the graph
+    int         mtp   = 0;     // > 0: speculative generation with this many MTP drafts per step
+    int         n_gen = 64;
+    std::string prompt;
+    std::string name;
+};
 
-    auto init = common_init_from_params(params, /*model_only*/ true);
-    llama_model * model = init->model();
-    if (!model) {
-        LOG_ERR("cascade: failed to load the model\n");
-        return 1;
+static bool read_file(const std::string & path, std::string & out) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) {
+        return false;
     }
+    out.clear();
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        out.append(buf, n);
+    }
+    fclose(f);
+    return true;
+}
+
+// one test on an already loaded model: creates the stage contexts, runs, frees them
+static int run_test(llama_model * model, common_params & params, const test_cfg & cfg) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int n_vocab = llama_vocab_n_tokens(vocab);
     const int32_t n_hc = llama_cascade_n_hc(model);
     const int n_layer = llama_model_n_layer(model);
+    LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.n_gen);
+    setenv("CASCADE_PLE_HOST", cfg.ple_host ? "1" : "0", 1);
 
     std::vector<int> bounds = {0};
     {
-        const char * env = getenv("CASCADE_SPLIT");
-        std::string s = env ? env : "14,28";
+        std::string s = cfg.split;
         size_t p = 0;
         while (p < s.size()) {
             size_t q = s.find(',', p);
@@ -209,9 +259,29 @@ int main(int argc, char ** argv) {
     }
 
     llama_context_params cp = common_context_params_to_llama(params);
+    if (cfg.n_ctx > 0) {
+        cp.n_ctx = cfg.n_ctx;
+    }
     const int n_ubatch = (int) cp.n_ubatch;
 
+    // contexts of this test, freed on every exit path so a long-lived engine does not leak VRAM
     std::vector<stage> st;
+    llama_context * ref = nullptr;
+    struct guard_t {
+        std::vector<stage> & st;
+        llama_context *& ref;
+        ~guard_t() {
+            for (auto & s : st) {
+                llama_free(s.ctx);
+            }
+            st.clear();
+            if (ref) {
+                llama_free(ref);
+                ref = nullptr;
+            }
+        }
+    } guard{st, ref};
+
     for (size_t i = 0; i + 1 < bounds.size(); ++i) {
         stage s;
         s.il_begin = bounds[i];
@@ -219,6 +289,9 @@ int main(int argc, char ** argv) {
         llama_context_params c = cp;
         c.cascade_il_begin = s.il_begin;
         c.cascade_il_end   = s.il_end;
+        if (cfg.mtp > 0) {
+            c.n_rs_seq = cfg.mtp; // roll back up to n_draft rejected tokens
+        }
         s.ctx = llama_init_from_model(model, c);
         if (!s.ctx) {
             LOG_ERR("cascade: failed to create stage [%d, %d)\n", s.il_begin, s.il_end);
@@ -229,7 +302,7 @@ int main(int argc, char ** argv) {
     }
 
     // CASCADE_EARLY=1: each non-last stage also outputs logits of the output head applied to its stream
-    const bool early = getenv("CASCADE_EARLY") && atoi(getenv("CASCADE_EARLY"));
+    const bool early = cfg.early;
     g_early = early;
     const int n_bound = (int) bounds.size() - 2; // stage boundaries
     std::vector<int> early_top1(n_bound, 0), early_top4(n_bound, 0);
@@ -250,8 +323,7 @@ int main(int argc, char ** argv) {
         return true;
     };
 
-    llama_context * ref = nullptr;
-    if (getenv("CASCADE_REF") && atoi(getenv("CASCADE_REF"))) {
+    if (cfg.ref) {
         ref = llama_init_from_model(model, cp);
         if (!ref) {
             LOG_ERR("cascade: failed to create the reference context\n");
@@ -259,16 +331,254 @@ int main(int argc, char ** argv) {
         }
     }
 
-    std::vector<llama_token> prompt = common_tokenize(vocab, params.prompt, true, true);
+    std::vector<llama_token> prompt = common_tokenize(vocab, cfg.prompt, true, true);
     if (prompt.empty()) {
         LOG_ERR("cascade: empty prompt\n");
         return 1;
     }
-    const int n_gen = params.n_predict > 0 ? params.n_predict : 64;
+    const int n_gen = cfg.n_gen;
     LOG_INF("cascade: prompt %zu tokens, generating %d, n_ctx %u, n_ubatch %d, n_hc %d\n", prompt.size(), n_gen, cp.n_ctx, n_ubatch, n_hc);
 
+    if (cfg.mtp > 0) {
+        const int n_draft = cfg.mtp;
+        llama_context * last = st.back().ctx;
+        llama_set_embeddings_nextn(last, true, /*masked*/ false);
+
+        mtp_state m;
+        {
+            llama_context_params c = cp;
+            c.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            c.n_rs_seq = 0;
+            m.ctx = llama_init_from_model(model, c);
+            if (!m.ctx) {
+                LOG_ERR("cascade: failed to create the MTP context\n");
+                return 1;
+            }
+            llama_set_embeddings_nextn(m.ctx, true, /*masked*/ true);
+        }
+        struct mtp_guard_t { llama_context * c; ~mtp_guard_t() { llama_free(c); } } mtp_guard{m.ctx};
+        m.n_embd = n_hc;
+        m.zero.assign(n_hc, 0.0f);
+
+        // prompt: the MTP head sees each prompt token with the target row of the token before it
+        std::vector<float> h_prev = m.zero;
+        auto feed_chunk = [&](size_t off, int n) {
+            std::vector<llama_token> tk(prompt.begin() + off, prompt.begin() + off + n);
+            std::vector<std::vector<float>> rows(n);
+            const float * h = llama_get_embeddings_nextn(last);
+            if (!h) {
+                LOG_ERR("cascade: the last stage has no hidden rows\n");
+                return false;
+            }
+            std::vector<const float *> hp(n);
+            hp[0] = h_prev.data();
+            for (int i = 1; i < n; ++i) {
+                hp[i] = h + (size_t) (i - 1)*n_hc;
+            }
+            const bool ok = mtp_feed(m, tk, (llama_pos) off, hp, false);
+            h_prev.assign(h + (size_t) (n - 1)*n_hc, h + (size_t) n*n_hc);
+            return ok;
+        };
+        auto t0 = clk::now();
+        if (cfg.pipe) {
+            if (!pipe_decode(st, prompt, 0, n_ubatch, n_hc, feed_chunk)) {
+                return 1;
+            }
+        } else {
+            for (size_t off = 0; off < prompt.size(); off += n_ubatch) {
+                const int n = (int) std::min<size_t>(n_ubatch, prompt.size() - off);
+                std::vector<llama_token> tk(prompt.begin() + off, prompt.begin() + off + n);
+                if (!chain_decode(st, tk, (llama_pos) off, n_ubatch, n_hc) || !feed_chunk(off, n)) {
+                    return 1;
+                }
+            }
+        }
+        const double ms_prompt = ms_since(t0);
+
+        // generation
+        std::vector<llama_token> out;
+        llama_token x = argmax(llama_get_logits_ith(last, -1), n_vocab);
+        out.push_back(x);
+        llama_pos p = (llama_pos) prompt.size();
+        // MTP entries that are known to be right, fed at the start of the next draft
+        std::vector<llama_token> pend_tok = {x};
+        std::vector<std::vector<float>> pend_h = {h_prev};
+        llama_pos pend_pos = p;
+
+        int n_steps = 0, n_acc_total = 0;
+        std::vector<std::vector<int>> cands;              // [draft pos] top-4 MTP candidates of this step
+        std::vector<std::array<int64_t, 6>> rank(n_draft); // [pos] rank 0..3, 4 = not in top 4, 5 = samples
+        std::vector<int> acc_hist(n_draft + 1, 0);
+        double ms_draft = 0, ms_verify = 0, ms_fix = 0;
+        for (auto & s : st) {
+            s.ms = 0;
+        }
+        t0 = clk::now();
+        while ((int) out.size() < n_gen && !llama_vocab_is_eog(vocab, x)) {
+            // draft
+            auto t1 = clk::now();
+            std::vector<llama_token> d;
+            {
+                std::vector<const float *> hp;
+                for (auto & h : pend_h) {
+                    hp.push_back(h.data());
+                }
+                if (!mtp_feed(m, pend_tok, pend_pos, hp, true)) {
+                    return 1;
+                }
+                cands.assign(n_draft, {});
+                for (int k = 0; k < n_draft; ++k) {
+                    const float * lg = llama_get_logits_ith(m.ctx, -1);
+                    {
+                        std::vector<int> idx(n_vocab);
+                        for (int i = 0; i < n_vocab; ++i) idx[i] = i;
+                        std::partial_sort(idx.begin(), idx.begin() + 4, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+                        cands[k].assign(idx.begin(), idx.begin() + 4);
+                    }
+                    const llama_token t = argmax(lg, n_vocab);
+                    d.push_back(t);
+                    if (k + 1 == n_draft) {
+                        break;
+                    }
+                    std::vector<float> hr(llama_get_embeddings_nextn_ith(m.ctx, -1), llama_get_embeddings_nextn_ith(m.ctx, -1) + n_hc);
+                    if (!mtp_feed(m, {t}, p + 1 + k, {hr.data()}, true)) {
+                        return 1;
+                    }
+                }
+                // drop the entries built on the MTP head's own rows, they are redone with target rows
+                llama_memory_seq_rm(llama_get_memory(m.ctx), 0, p + 1, -1);
+            }
+            ms_draft += ms_since(t1);
+
+            // verify [x, d...] in one pass through the stages
+            t1 = clk::now();
+            std::vector<llama_token> vt = {x};
+            vt.insert(vt.end(), d.begin(), d.end());
+            if (!chain_decode(st, vt, p, n_ubatch, n_hc, /*all_out*/ true)) {
+                return 1;
+            }
+            ms_verify += ms_since(t1);
+
+            t1 = clk::now();
+            int n_acc = 0;
+            llama_token bonus = -1;
+            for (int i = 0; i <= n_draft; ++i) {
+                const llama_token t = argmax(llama_get_logits_ith(last, i), n_vocab);
+                if (i < n_draft && t == d[i]) {
+                    n_acc++;
+                    continue;
+                }
+                bonus = t;
+                break;
+            }
+            // rank of the true token among the MTP candidates, at each position up to the first miss
+            for (int i = 0; i <= n_acc && i < n_draft; ++i) {
+                const llama_token truth = i < n_acc ? d[i] : bonus;
+                int r = 4;
+                for (int k = 0; k < 4; ++k) {
+                    if (cands[i][k] == truth) {
+                        r = k;
+                        break;
+                    }
+                }
+                rank[i][r]++;
+                rank[i][5]++;
+            }
+            for (int i = 0; i < n_acc; ++i) {
+                out.push_back(d[i]);
+            }
+            out.push_back(bonus);
+            acc_hist[n_acc]++;
+            n_acc_total += n_acc;
+            n_steps++;
+
+            // keep the target rows of the kept tokens before the stages roll back
+            pend_tok.clear();
+            pend_h.clear();
+            for (int i = 0; i <= n_acc; ++i) {
+                pend_tok.push_back(i < n_acc ? d[i] : bonus);
+                const float * h = llama_get_embeddings_nextn_ith(last, i);
+                pend_h.emplace_back(h, h + n_hc);
+            }
+            pend_pos = p + 1;
+            if (n_acc < n_draft) {
+                for (auto & s : st) {
+                    if (!llama_memory_seq_rm(llama_get_memory(s.ctx), 0, p + n_acc + 1, -1)) {
+                        LOG_ERR("cascade: stage [%d, %d) could not roll back to pos %d\n", s.il_begin, s.il_end, p + n_acc + 1);
+                        return 1;
+                    }
+                }
+            }
+            ms_fix += ms_since(t1);
+            x = bonus;
+            p += n_acc + 1;
+        }
+        const double ms_gen = ms_since(t0);
+        const int n_new = (int) out.size() - 1; // the first token came from the prompt pass
+
+        std::string text;
+        for (auto t : out) {
+            text += common_token_to_piece(vocab, t);
+        }
+        LOG("\n--- output (%zu tokens) ---\n%s\n---\n", out.size(), text.c_str());
+        LOG("cascade: prompt %zu tokens %s: %.1f ms (%.1f t/s)\n", prompt.size(), cfg.pipe ? "pipelined" : "one stage after the other", ms_prompt, 1000.0*prompt.size()/ms_prompt);
+        LOG("cascade: MTP generation: %d tokens in %d steps, %.2f tokens/step, %.1f t/s (%.2f ms/step: draft %.2f, verify %.2f, accept+rollback %.2f)\n",
+            n_new, n_steps, (double) n_new/n_steps, 1000.0*n_new/ms_gen, ms_gen/n_steps, ms_draft/n_steps, ms_verify/n_steps, ms_fix/n_steps);
+        std::string hist;
+        for (int i = 0; i <= n_draft; ++i) {
+            hist += " " + std::to_string(i) + ":" + std::to_string(acc_hist[i]);
+        }
+        LOG("cascade: accepted drafts per step:%s\n", hist.c_str());
+        for (int i = 0; i < n_draft; ++i) {
+            const double n = (double) std::max<int64_t>(1, rank[i][5]);
+            LOG("cascade: MTP draft pos %d (earlier ones right): true token is top1 %.1f%%, in top2 %.1f%%, top3 %.1f%%, top4 %.1f%% (%lld samples)\n",
+                i + 1, 100*rank[i][0]/n, 100*(rank[i][0] + rank[i][1])/n, 100*(rank[i][0] + rank[i][1] + rank[i][2])/n,
+                100*(rank[i][0] + rank[i][1] + rank[i][2] + rank[i][3])/n, (long long) rank[i][5]);
+        }
+        for (size_t s = 0; s < st.size(); ++s) {
+            LOG("cascade: stage %zu layers [%d, %d): %.2f ms/step\n", s, st[s].il_begin, st[s].il_end < 0 ? n_layer : st[s].il_end, st[s].ms/n_steps);
+        }
+
+        if (ref) {
+            // the stock model, one token at a time, greedy: the text must be the same
+            if (!ref_decode(ref, prompt, 0, n_ubatch)) {
+                return 1;
+            }
+            std::vector<llama_token> rout;
+            llama_pos rp = (llama_pos) prompt.size();
+            auto t2 = clk::now();
+            while (rout.size() < out.size()) {
+                const llama_token t = argmax(llama_get_logits_ith(ref, -1), n_vocab);
+                rout.push_back(t);
+                if (llama_vocab_is_eog(vocab, t) || rout.size() == out.size()) {
+                    break;
+                }
+                if (!ref_decode(ref, {t}, rp++, n_ubatch)) {
+                    return 1;
+                }
+            }
+            const double ms_r = ms_since(t2);
+            size_t first_diff = std::string::npos;
+            for (size_t i = 0; i < std::min(out.size(), rout.size()); ++i) {
+                if (out[i] != rout[i]) {
+                    first_diff = i;
+                    break;
+                }
+            }
+            LOG("cascade: reference (stock, one token per step): %.1f t/s\n", 1000.0*rout.size()/ms_r);
+            if (first_diff == std::string::npos) {
+                LOG("cascade: CHECK PASS: all %zu tokens identical to the stock model\n", out.size());
+            } else {
+                LOG("cascade: CHECK DIFF at token %zu of %zu (cascade %d '%s', stock %d '%s')\n", first_diff, out.size(),
+                    out[first_diff], common_token_to_piece(vocab, out[first_diff]).c_str(), rout[first_diff], common_token_to_piece(vocab, rout[first_diff]).c_str());
+                return 2;
+            }
+        }
+        return 0;
+    }
+
     // prompt: CASCADE_PIPE=1 reads it twice, first one stage after the other, then pipelined, and compares the two
-    const bool pipe = getenv("CASCADE_PIPE") && atoi(getenv("CASCADE_PIPE"));
+    const bool pipe = cfg.pipe;
     double ms_prompt_seq = 0;
     std::vector<float> logits_seq;
     auto t0 = clk::now();
@@ -401,12 +711,115 @@ int main(int argc, char ** argv) {
         LOG("cascade: CHECK %s: %d of %d tokens differ, max logit diff %.5f\n", n_mismatch == 0 ? "PASS" : "FAIL", n_mismatch, n, max_diff);
     }
 
-    for (auto & s : st) {
-        llama_free(s.ctx);
-    }
-    if (ref) {
-        llama_free(ref);
-    }
-    llama_backend_free();
+
     return n_mismatch == 0 ? 0 : 2;
+}
+
+static bool env_on(const char * name) {
+    const char * v = getenv(name);
+    return v && atoi(v) != 0;
+}
+
+// parse "key=value key=value ...": split ctx ref pipe early n prompt(file) name
+static bool parse_test(const std::string & line, test_cfg & cfg) {
+    size_t p = 0;
+    while (p < line.size()) {
+        while (p < line.size() && line[p] == ' ') p++;
+        size_t q = line.find(' ', p);
+        if (q == std::string::npos) q = line.size();
+        const std::string kv = line.substr(p, q - p);
+        p = q;
+        if (kv.empty()) continue;
+        const size_t e = kv.find('=');
+        if (e == std::string::npos) {
+            LOG_ERR("cascade: bad test field '%s'\n", kv.c_str());
+            return false;
+        }
+        const std::string k = kv.substr(0, e), v = kv.substr(e + 1);
+        if      (k == "split")  cfg.split = v;
+        else if (k == "ctx")    cfg.n_ctx = (uint32_t) std::stoul(v);
+        else if (k == "ref")    cfg.ref   = v != "0";
+        else if (k == "pipe")   cfg.pipe  = v != "0";
+        else if (k == "early")  cfg.early = v != "0";
+        else if (k == "ple_host") cfg.ple_host = v != "0";
+        else if (k == "mtp")    cfg.mtp   = std::stoi(v);
+        else if (k == "n")      cfg.n_gen = std::stoi(v);
+        else if (k == "name")   cfg.name  = v;
+        else if (k == "prompt") {
+            if (!read_file(v, cfg.prompt)) {
+                LOG_ERR("cascade: cannot read prompt file %s\n", v.c_str());
+                return false;
+            }
+        } else {
+            LOG_ERR("cascade: unknown test field '%s'\n", k.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+int main(int argc, char ** argv) {
+    common_params params;
+    common_init();
+    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
+        return 1;
+    }
+    llama_backend_init();
+    llama_numa_init(params.numa);
+
+    const auto t_load = clk::now();
+    auto init = common_init_from_params(params, /*model_only*/ true);
+    llama_model * model = init->model();
+    if (!model) {
+        LOG_ERR("cascade: failed to load the model\n");
+        return 1;
+    }
+    LOG("cascade: model loaded in %.0f s\n", ms_since(t_load)/1000.0);
+
+    // CASCADE_SERVE=<fifo>: keep the model loaded and run one test per line written to the fifo, "quit" ends
+    const char * serve = getenv("CASCADE_SERVE");
+    if (serve) {
+        LOG("cascade: READY, reading tests from %s\n", serve);
+        while (true) {
+            FILE * f = fopen(serve, "r");
+            if (!f) {
+                LOG_ERR("cascade: cannot open %s\n", serve);
+                return 1;
+            }
+            char line[8192];
+            bool quit = false;
+            while (fgets(line, sizeof(line), f)) {
+                std::string l(line);
+                while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+                if (l.empty()) continue;
+                if (l == "quit") { quit = true; break; }
+                test_cfg cfg;
+                cfg.prompt = params.prompt;
+                int rc = 1;
+                if (parse_test(l, cfg)) {
+                    rc = run_test(model, params, cfg);
+                }
+                LOG("cascade: TEST-DONE %s rc %d\n", cfg.name.c_str(), rc);
+                fflush(stdout);
+                fflush(stderr);
+            }
+            fclose(f);
+            if (quit) break;
+        }
+        llama_backend_free();
+        return 0;
+    }
+
+    test_cfg cfg;
+    cfg.split  = getenv("CASCADE_SPLIT") ? getenv("CASCADE_SPLIT") : "14,28";
+    cfg.ref    = env_on("CASCADE_REF");
+    cfg.pipe   = env_on("CASCADE_PIPE");
+    cfg.early  = env_on("CASCADE_EARLY");
+    cfg.ple_host = env_on("CASCADE_PLE_HOST");
+    cfg.n_gen  = params.n_predict > 0 ? params.n_predict : 64;
+    cfg.prompt = params.prompt;
+    cfg.name   = "cli";
+    const int rc = run_test(model, params, cfg);
+    llama_backend_free();
+    return rc;
 }
