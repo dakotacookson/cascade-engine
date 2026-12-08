@@ -234,6 +234,15 @@ llama_context::llama_context(
 
     cparams.ctx_other = nullptr;
 
+    cparams.cascade_il_begin = std::max(0, params.cascade_il_begin);
+    cparams.cascade_il_end   = params.cascade_il_end < 0 ? (int32_t) hparams.n_layer() : std::min<int32_t>(params.cascade_il_end, hparams.n_layer());
+    if (cparams.cascade_il_begin != 0 || cparams.cascade_il_end != (int32_t) hparams.n_layer()) {
+        if (cparams.cascade_il_begin >= cparams.cascade_il_end) {
+            throw std::runtime_error(format("cascade stage: empty layer range [%d, %d)", cparams.cascade_il_begin, cparams.cascade_il_end));
+        }
+        LLAMA_LOG_INFO("%s: cascade stage: layers [%d, %d) of %u\n", __func__, cparams.cascade_il_begin, cparams.cascade_il_end, hparams.n_layer());
+    }
+
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {
@@ -2284,6 +2293,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    cascade_hc_out_n = 0;
+    if (cparams.cascade_il_end < (int32_t) model.hparams.n_layer()) {
+        // sized once up front: the async copies of the ubatches must not see the buffer move
+        cascade_hc_out.resize((size_t) n_tokens_all*llama_cascade_n_hc(&model));
+    }
+
     while (true) {
         mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
         if (!mctx) {
@@ -2433,6 +2448,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
+
+        if (auto * t_hc = res->t_cascade_hc) {
+            // cascade stage: copy the stream of this ubatch after the rows of the previous ubatches
+            const int64_t n_hc = t_hc->ne[0];
+            const int64_t row0 = cascade_hc_out_n;
+            GGML_ASSERT((size_t) (row0 + ubatch.n_tokens)*n_hc <= cascade_hc_out.size());
+            ggml_backend_t backend_hc = ggml_backend_sched_get_tensor_backend(sched.get(), t_hc);
+            ggml_backend_tensor_get_async(backend_hc, t_hc, cascade_hc_out.data() + row0*n_hc, 0, ubatch.n_tokens*n_hc*sizeof(float));
+            cascade_hc_out_n += ubatch.n_tokens;
+        }
 
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
@@ -4492,6 +4517,8 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.cascade_il_begin            =*/ 0,
+        /*.cascade_il_end              =*/ -1,
     };
 
     return result;
@@ -4669,6 +4696,30 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
+}
+
+void llama_context::cascade_set_hc(const float * data, int32_t n_tokens) {
+    const int64_t n_hc = llama_cascade_n_hc(&model);
+    cascade_hc_in.assign(data, data + n_tokens*n_hc);
+    cparams.cascade_hc_in   = cascade_hc_in.data();
+    cparams.cascade_hc_in_n = n_tokens;
+}
+
+int32_t llama_cascade_n_hc(const llama_model * model) {
+    const auto & hp = model->hparams;
+    return hp.dsv4_hc_mult > 1 ? (int32_t) (hp.dsv4_hc_mult*hp.n_embd) : 0;
+}
+
+void llama_cascade_set_hc(llama_context * ctx, const float * data, int32_t n_tokens) {
+    ctx->cascade_set_hc(data, n_tokens);
+}
+
+const float * llama_cascade_get_hc(llama_context * ctx, int32_t * n_tokens) {
+    ctx->synchronize();
+    if (n_tokens) {
+        *n_tokens = ctx->cascade_hc_out_n;
+    }
+    return ctx->cascade_hc_out_n > 0 ? ctx->cascade_hc_out.data() : nullptr;
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {

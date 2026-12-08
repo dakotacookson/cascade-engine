@@ -436,6 +436,12 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // cascade stage: compute only layers [cascade_il_begin, cascade_il_end), -1 = up to the last layer [EXPERIMENTAL]
+        // a stage that does not start at layer 0 reads the hyper-connection stream from llama_cascade_set_hc()
+        // a stage that does not end at the last layer writes it to llama_cascade_get_hc() and produces no logits
+        int32_t cascade_il_begin;
+        int32_t cascade_il_end;
     };
 
     struct llama_model_tensor_override {
@@ -588,6 +594,14 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+
+    // cascade stages [EXPERIMENTAL]
+    // floats per token of the hyper-connection stream passed between stages (0 if the model has none)
+    LLAMA_API int32_t llama_cascade_n_hc(const struct llama_model * model);
+    // input stream for the next llama_decode of a stage with cascade_il_begin > 0: [n_tokens][n_hc], copied
+    LLAMA_API void    llama_cascade_set_hc(struct llama_context * ctx, const float * data, int32_t n_tokens);
+    // output stream of the last llama_decode of a stage with cascade_il_end < n_layer: [n_tokens][n_hc], or NULL
+    LLAMA_API const float * llama_cascade_get_hc(struct llama_context * ctx, int32_t * n_tokens);
 
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);

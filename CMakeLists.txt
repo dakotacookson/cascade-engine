@@ -249,6 +249,7 @@ endif()
 
 if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_EXAMPLES)
     add_subdirectory(examples)
+    add_subdirectory(cascade/engine)
     add_subdirectory(pocs)
 endif()
 
