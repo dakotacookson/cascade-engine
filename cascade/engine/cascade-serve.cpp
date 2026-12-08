@@ -80,7 +80,9 @@ struct engine {
         std::vector<float> h;  // hidden row of token pos - 1
         std::vector<std::vector<uint8_t>> rs; // recurrent state of each stage, in host memory
     };
-    std::vector<ckpt> ck;
+    std::vector<ckpt> ck; // the turn checkpoints and one every ck_every prompt tokens, at most ck_max + 2
+    int ck_every = 16384;
+    int ck_max   = 16;
 
     explicit engine(common_params & p) : params(p) {}
 
@@ -154,7 +156,8 @@ struct engine {
         }
         last = st.back().ctx;
         n_ctx = llama_n_ctx(last);
-        ck.resize(2);
+        ck_every = std::max(n_ubatch, env_int("CASCADE_CKPT_EVERY", 16384));
+        ck_max   = std::max(0, env_int("CASCADE_CKPT_MAX", 16));
 
         if (n_draft > 0) {
             llama_set_embeddings_nextn(last, true, /*masked*/ false);
@@ -195,9 +198,7 @@ struct engine {
         }
         mem.clear();
         h_last.clear();
-        for (auto & c : ck) {
-            c.pos = -1;
-        }
+        ck.clear();
     }
 
     // put the memory at the longest usable prefix of prompt, return its length
@@ -230,11 +231,8 @@ struct engine {
             if (ok) {
                 mem.resize(p0);
                 h_last = ck[best].h;
-                for (auto & c : ck) {
-                    if (c.pos > p0) {
-                        c.pos = -1;
-                    }
-                }
+                ck.erase(std::remove_if(ck.begin(), ck.end(), [&](const ckpt & c) { return c.pos > p0; }), ck.end());
+                LOG_INF("cascade-serve: prompt cache: restored the checkpoint at %d of %zu common tokens\n", p0, lcp);
                 return p0;
             }
             LOG_WRN("cascade-serve: checkpoint restore at %d failed, clearing the cache\n", p0);
@@ -243,27 +241,39 @@ struct engine {
         return 0;
     }
 
+    static std::vector<uint8_t> stage_state(llama_context * ctx) {
+        std::vector<uint8_t> b(llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        b.resize(llama_state_seq_get_data_ext(ctx, b.data(), b.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        return b;
+    }
+
+    // keep the newest checkpoint and, when full, drop the one whose loss leaves the smallest gap
+    void add_ckpt(ckpt && c) {
+        ck.erase(std::remove_if(ck.begin(), ck.end(), [&](const ckpt & o) { return o.pos == c.pos; }), ck.end());
+        ck.push_back(std::move(c));
+        std::sort(ck.begin(), ck.end(), [](const ckpt & a, const ckpt & b) { return a.pos < b.pos; });
+        while (ck.size() > (size_t) ck_max + 2) {
+            size_t drop = 0;
+            llama_pos gap = std::numeric_limits<llama_pos>::max();
+            for (size_t i = 0; i + 1 < ck.size(); ++i) {
+                const llama_pos g = ck[i + 1].pos - (i > 0 ? ck[i - 1].pos : 0);
+                if (g < gap) {
+                    gap  = g;
+                    drop = i;
+                }
+            }
+            ck.erase(ck.begin() + drop);
+        }
+    }
+
     void save_ckpt(llama_pos pos, const std::vector<float> & h) {
-        ckpt * slot = nullptr;
-        for (auto & c : ck) {
-            if (c.pos == pos) {
-                slot = &c;
-                break;
-            }
+        ckpt c;
+        c.pos = pos;
+        c.h   = h;
+        for (auto & s : st) {
+            c.rs.push_back(stage_state(s.ctx));
         }
-        for (auto & c : ck) {
-            if (!slot || (slot->pos >= 0 && c.pos < slot->pos)) {
-                slot = &c;
-            }
-        }
-        slot->rs.resize(st.size());
-        for (size_t i = 0; i < st.size(); ++i) {
-            auto & b = slot->rs[i];
-            b.resize(llama_state_seq_get_size_ext(st[i].ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-            b.resize(llama_state_seq_get_data_ext(st[i].ctx, b.data(), b.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-        }
-        slot->pos = pos;
-        slot->h   = h;
+        add_ckpt(std::move(c));
     }
 
     // run prompt[a, L) through the stages (pipelined) and the MTP head, saving checkpoints on the way
@@ -312,8 +322,42 @@ struct engine {
                     return ok;
                 };
             }
-            if (!pipe_decode(st, seg, (llama_pos) from, n_ubatch, n_hc, feed)) {
+            // a checkpoint at each chunk end that crosses a multiple of ck_every, saved by every stage right after
+            // that chunk, so the pipeline never waits for it
+            std::vector<ckpt> pend;
+            std::vector<int>  pend_at((seg.size() + n_ubatch - 1)/n_ubatch, -1);
+            if (ck_max > 0) {
+                for (size_t c = 0; c < pend_at.size(); ++c) {
+                    const size_t end = std::min(seg.size(), (c + 1)*n_ubatch);
+                    const size_t a1  = base + end, a0 = base + c*n_ubatch;
+                    if (end < seg.size() && a1/ck_every > a0/ck_every) {
+                        pend_at[c] = (int) pend.size();
+                        pend.emplace_back();
+                        pend.back().pos = (llama_pos) a1;
+                        pend.back().rs.resize(st.size());
+                    }
+                }
+            }
+            std::function<void(int, size_t)> on_chunk = nullptr;
+            if (!pend.empty()) {
+                on_chunk = [&](int s, size_t end) {
+                    const int i = pend_at[(end - 1)/n_ubatch];
+                    if (i < 0) {
+                        return;
+                    }
+                    pend[i].rs[s] = stage_state(st[s].ctx);
+                    if (s + 1 == (int) st.size()) {
+                        const float * h = m.ctx ? llama_get_embeddings_nextn(last) : nullptr;
+                        const int n = (int) (end - ((end - 1)/n_ubatch)*n_ubatch);
+                        pend[i].h = h ? std::vector<float>(h + (size_t) (n - 1)*n_hc, h + (size_t) n*n_hc) : m.zero;
+                    }
+                };
+            }
+            if (!pipe_decode(st, seg, (llama_pos) from, n_ubatch, n_hc, feed, on_chunk)) {
                 return false;
+            }
+            for (auto & c : pend) {
+                add_ckpt(std::move(c));
             }
             from = c;
             if (c < L) {
@@ -710,6 +754,20 @@ int main(int argc, char ** argv) {
         } catch (const std::exception & ex) {
             LOG_ERR("cascade-serve: chat template error: %s\n", ex.what());
             std::exit(1);
+        }
+        // warm up: the first request otherwise pays for the CUDA/cuBLAS setup of every batch shape (8.8 s seen)
+        if (env_int("CASCADE_WARMUP", 1) != 0) {
+            const auto t_w = clk::now();
+            std::string text;
+            for (int i = 0; i < 40; ++i) {
+                text += "The engine warms up every batch shape once before the first request. ";
+            }
+            const auto toks = common_tokenize(e->vocab, text, true, false);
+            picker pw(1.0f, 20, 0.95f, 1);
+            gen_stats gw;
+            e->generate(toks, pw, 8, [](llama_token) { return true; }, gw);
+            e->clear();
+            LOG_INF("cascade-serve: warm-up %zu prompt tokens and %d generated in %.0f ms\n", toks.size(), gw.n_gen, ms_since(t_w));
         }
         init = std::move(ir);
         eng  = std::move(e);

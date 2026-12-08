@@ -50,7 +50,7 @@ def run(pos, truth, top, lg, h, k_nn, lam, tau):
             for j, wj in zip(prev[sel], w):
                 t = int(truth[j])
                 score[t] = score.get(t, 0.0) + lam * float(wj)
-        ranked = sorted(score, key=score.get, reverse=True)
+        ranked = sorted(score, key=lambda t: score[t], reverse=True)
         hit1[i] = ranked[0] == truth[i]
         hit3[i] = truth[i] in ranked[:3]
     return base1, base3, hit1, hit3

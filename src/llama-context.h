@@ -525,4 +525,12 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // CASCADE_HOST_PROF=1: host time per decode call, split by phase, logged every 256 calls
+    struct host_prof {
+        bool    on = false;
+        int64_t n = 0, n_built = 0;
+        double  ms_decode = 0, ms_apply = 0, ms_graph = 0, ms_inputs = 0, ms_launch = 0;
+    };
+    mutable host_prof hprof;
 };
