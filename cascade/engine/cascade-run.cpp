@@ -239,7 +239,9 @@ struct test_cfg {
     bool        ple_host = false; // gather the engram rows on the host, no CPU split in the graph
     int         mtp   = 0;     // > 0: speculative generation with this many MTP drafts per step
     bool        cascade = false; // generation cascade: front stages run ahead on the MTP guess while the last stage checks
-    int         suffix  = 0;     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
+    bool        rank    = false; // log where the true token ranks among the MTP's top 4 (costs a vocab sort per draft)
+    int         suffix  = 0;
+    std::string dump;            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
     int         n_gen = 64;
     std::string prompt;
     std::string name;
@@ -312,8 +314,13 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         llama_context_params c = cp;
         c.cascade_il_begin = s.il_begin;
         c.cascade_il_end   = s.il_end;
-        if (cfg.mtp > 0 || cfg.cascade || cfg.suffix > 0) {
-            c.n_rs_seq = std::max({1, cfg.mtp, cfg.suffix}); // roll back up to the longest draft (1 for the cascade guess)
+        if (cfg.mtp > 0 || cfg.suffix > 0) {
+            c.n_rs_seq = std::max(cfg.mtp, cfg.suffix); // roll back up to the longest draft
+        }
+        if (cfg.cascade && s.il_end >= 0 && s.il_end < n_layer) {
+            // front stages run the guess in its own ubatch: a second sequence holds the saved recurrent state
+            c.n_seq_max  = 2;
+            c.kv_unified = true;
         }
         s.ctx = llama_init_from_model(model, c);
         if (!s.ctx) {
@@ -378,6 +385,8 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             llama_context_params c = cp;
             c.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
             c.n_rs_seq = 0;
+            // at 262K the MTP layer's prompt compute buffer at ubatch 1024 (1.5 GiB) does not fit next to the last stage
+            c.n_ubatch = std::min<uint32_t>(c.n_ubatch, 256);
             m.ctx = llama_init_from_model(model, c);
             if (!m.ctx) {
                 LOG_ERR("cascade: failed to create the MTP context\n");
@@ -486,7 +495,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                     ok_a = run_stage(n_st - 1, x, p, &hc_x, nullptr);
                     if (ok_a) {
                         t_true = argmax(llama_get_logits_ith(last, -1), n_vocab);
-                        const float * h = llama_get_embeddings_nextn_ith(last, -1);
+                        const float * h = llama_get_embeddings_nextn_ith(last, 0); // unmasked rows: index by batch position
                         h_p.assign(h, h + n_hc);
                     }
                     ms_a += ms_since(t1);
@@ -496,6 +505,9 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                     ok_b = mtp_feed(m, {x}, p, {h_prev.data()}, true);
                     if (ok_b) {
                         guess = argmax(llama_get_logits_ith(m.ctx, -1), n_vocab);
+                        for (int s = 0; s + 1 < n_st; ++s) {
+                            llama_cascade_rs_save(st[s].ctx, 0, 1);
+                        }
                         ok_b = run_front(guess, p + 1, hc_guess);
                     }
                     ms_b += ms_since(t1);
@@ -512,7 +524,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 } else {
                     n_miss++;
                     for (int s = 0; s + 1 < n_st; ++s) {
-                        if (!llama_memory_seq_rm(llama_get_memory(st[s].ctx), 0, p + 1, -1)) {
+                        if (!llama_cascade_rs_restore(st[s].ctx, 0, 1, p + 1)) {
                             LOG_ERR("cascade: stage %d could not roll back the wrong guess at pos %d\n", s, p + 1);
                             return 1;
                         }
@@ -615,7 +627,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 cands.assign(n_draft, {});
                 for (int k = 0; k < n_draft; ++k) {
                     const float * lg = llama_get_logits_ith(m.ctx, -1);
-                    {
+                    if (cfg.rank) {
                         std::vector<int> idx(n_vocab);
                         for (int i = 0; i < n_vocab; ++i) idx[i] = i;
                         std::partial_sort(idx.begin(), idx.begin() + 4, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
@@ -659,7 +671,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 break;
             }
             // rank of the true token among the MTP candidates, at each position up to the first miss
-            for (int i = 0; used_mtp && i <= n_acc && i < n_draft; ++i) {
+            for (int i = 0; cfg.rank && used_mtp && i <= n_acc && i < n_draft; ++i) {
                 const llama_token truth = i < n_acc ? d[i] : bonus;
                 int r = 4;
                 for (int k = 0; k < 4; ++k) {
@@ -725,7 +737,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             LOG("cascade: suffix drafter used on %d of %d steps, %.2f drafts accepted per use\n", n_suffix_steps, n_steps, (double) n_suffix_acc/std::max(1, n_suffix_steps));
         }
         LOG("cascade: accepted drafts per step:%s\n", hist_s.c_str());
-        for (int i = 0; i < n_draft; ++i) {
+        for (int i = 0; cfg.rank && i < n_draft; ++i) {
             const double n = (double) std::max<int64_t>(1, rank[i][5]);
             LOG("cascade: MTP draft pos %d (earlier ones right): true token is top1 %.1f%%, in top2 %.1f%%, top3 %.1f%%, top4 %.1f%% (%lld samples)\n",
                 i + 1, 100*rank[i][0]/n, 100*(rank[i][0] + rank[i][1])/n, 100*(rank[i][0] + rank[i][1] + rank[i][2])/n,
@@ -848,9 +860,20 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     double ms_ref = 0;
     t0 = clk::now();
     double ms_chain = 0;
+    FILE * fdump = cfg.dump.empty() ? nullptr : fopen(cfg.dump.c_str(), "w");
+    struct fdump_guard_t { FILE * f; ~fdump_guard_t() { if (f) fclose(f); } } fdump_guard{fdump};
     for (int i = 0; i < n_gen; ++i) {
-        const llama_token tok = argmax(llama_get_logits_ith(st.back().ctx, -1), n_vocab);
+        const float * lg = llama_get_logits_ith(st.back().ctx, -1);
+        const llama_token tok = argmax(lg, n_vocab);
         out.push_back(tok);
+        if (fdump) {
+            uint64_t h = 1469598103934665603ull; // FNV-1a over the raw logit bytes
+            const auto * b = (const unsigned char *) lg;
+            for (size_t j = 0; j < (size_t) n_vocab*sizeof(float); ++j) {
+                h = (h ^ b[j]) * 1099511628211ull;
+            }
+            fprintf(fdump, "%d %d %016llx\n", i, tok, (unsigned long long) h);
+        }
         if (llama_vocab_is_eog(vocab, tok)) {
             break;
         }
@@ -941,6 +964,8 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
         else if (k == "mtp")    cfg.mtp   = std::stoi(v);
         else if (k == "cascade") cfg.cascade = v != "0";
         else if (k == "suffix") cfg.suffix = std::stoi(v);
+        else if (k == "rank")   cfg.rank   = v != "0";
+        else if (k == "dump")   cfg.dump   = v;
         else if (k == "n")      cfg.n_gen = std::stoi(v);
         else if (k == "name")   cfg.name  = v;
         else if (k == "prompt") {

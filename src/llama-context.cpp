@@ -7,6 +7,10 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-memory-recurrent.h"
+#include "llama-kv-cache.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -4712,6 +4716,36 @@ int32_t llama_cascade_n_hc(const llama_model * model) {
 
 void llama_cascade_set_hc(llama_context * ctx, const float * data, int32_t n_tokens) {
     ctx->cascade_set_hc(data, n_tokens);
+}
+
+bool llama_cascade_rs_save(llama_context * ctx, llama_seq_id seq_src, llama_seq_id seq_dst) {
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    if (!hyb) {
+        LLAMA_LOG_ERROR("%s: the memory is not hybrid\n", __func__);
+        return false;
+    }
+    auto * recr = hyb->get_mem_recr();
+    recr->seq_rm(seq_dst, -1, -1);
+    recr->seq_cp(seq_src, seq_dst, -1, -1);
+    return true;
+}
+
+bool llama_cascade_rs_restore(llama_context * ctx, llama_seq_id seq, llama_seq_id seq_saved, llama_pos p0) {
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    if (!hyb) {
+        LLAMA_LOG_ERROR("%s: the memory is not hybrid\n", __func__);
+        return false;
+    }
+    bool ok;
+    if (auto * hidx = dynamic_cast<llama_memory_hybrid_idx *>(hyb)) {
+        ok = hidx->seq_rm_kv(seq, p0, -1);
+    } else {
+        ok = hyb->get_mem_attn()->seq_rm(seq, p0, -1);
+    }
+    auto * recr = hyb->get_mem_recr();
+    recr->seq_rm(seq, -1, -1);
+    recr->seq_cp(seq_saved, seq, -1, -1);
+    return ok;
 }
 
 const float * llama_cascade_get_hc(llama_context * ctx, int32_t * n_tokens) {

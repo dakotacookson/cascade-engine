@@ -191,6 +191,10 @@ Found so far (aibox1, all checked against stock, greedy):
 - CUDA graphs are active (942 reuses). The cards still run 2-5x below their memory limit: kernel cost, not launches.
 - 16 layers on card 0 at 262K leaves too little memory: decode drops to 76 ms/token. 15 is the limit.
 
+### Hard constraints (user, 2026-12-08)
+- End goal: 256K (262144) context is practical. KV cache stays q8_0, model quantization is never changed.
+- Prompt prefill stays fast. Decode gains are measured against our own engine first.
+
 ### Ideas, ranked by expected decode gain (2026-12-08)
 1. Fuse the small ops. Profile first (`cascade/engine/profile.sh`, `prof_summary.py`). Likely candidates: the 4-way
    hyper-connection mix and combine (small matmuls and norms, twice per layer), the DeltaNet gates, MoE routing (top-k,
