@@ -28,9 +28,15 @@ if not rows:
     sys.exit("no kernels")
 
 # decode window: after the largest gap in the trace (model warmup/prompt -> generation), to the end
-gaps = [(rows[i + 1][0] - (rows[i][0] + rows[i][1]), i) for i in range(len(rows) - 1)]
-cut = max(gaps[: len(gaps) // 2] or gaps)[1] + 1
-win = rows[cut:]
+# --last-ms X: the window is the last X ms of the trace instead (when a long prompt leaves no clear gap)
+if "--last-ms" in sys.argv:
+    t_end = max(st + d for st, d, _, _ in rows)
+    t_from = t_end - float(sys.argv[sys.argv.index("--last-ms") + 1]) * 1e6
+    win = [r for r in rows if r[0] >= t_from]
+else:
+    gaps = [(rows[i + 1][0] - (rows[i][0] + rows[i][1]), i) for i in range(len(rows) - 1)]
+    cut = max(gaps[: len(gaps) // 2] or gaps)[1] + 1
+    win = rows[cut:]
 t0, t1 = win[0][0], max(s + d for s, d, _, _ in win)
 wall = (t1 - t0) / 1e6
 print(f"decode window: {wall:.1f} ms, {len(win)} kernels, {wall / n_tok:.2f} ms per token (counting {n_tok} tokens)")

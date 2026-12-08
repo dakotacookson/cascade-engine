@@ -2,6 +2,8 @@
 #include "dequantize.cuh"
 #include "convert.cuh"
 
+#include <cstdlib>
+
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void k_get_rows(
         const void * __restrict__ src0, const int32_t * __restrict__ src1, dst_t * __restrict__ dst,
@@ -163,8 +165,13 @@ static void get_rows_cuda_q(
         const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb10, const size_t nb11, const size_t nb12,
         const size_t nb1, const size_t nb2, const size_t nb3,
         cudaStream_t stream) {
-    const dim3 block_dims(CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
-    const int block_num_y = (ne00 + 2*CUDA_GET_ROWS_BLOCK_SIZE - 1) / (2*CUDA_GET_ROWS_BLOCK_SIZE);
+    // each thread writes 2 values: short rows (e.g. 128-wide pooled index keys) need fewer threads, idle ones only cost
+    // GGML_CUDA_GET_ROWS_FULL_BLOCK=1: always 256 threads (A/B check)
+    static const bool full_block = getenv("GGML_CUDA_GET_ROWS_FULL_BLOCK") != nullptr;
+    const int block_size  = full_block ? CUDA_GET_ROWS_BLOCK_SIZE :
+        (int) std::min<int64_t>(CUDA_GET_ROWS_BLOCK_SIZE, std::max<int64_t>(WARP_SIZE, (ne00/2 + WARP_SIZE - 1)/WARP_SIZE*WARP_SIZE));
+    const dim3 block_dims(block_size, 1, 1);
+    const int block_num_y = (ne00 + 2*block_size - 1) / (2*block_size);
     const dim3 block_nums(ne10, MIN(block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX));
 
     // strides in elements

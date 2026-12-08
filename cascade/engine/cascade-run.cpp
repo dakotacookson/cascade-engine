@@ -11,6 +11,8 @@
 
 #include "cascade-core.h"
 
+#include <memory>
+
 struct test_cfg {
     std::string split = "14,28";
     uint32_t    n_ctx = 0;     // 0 = from the command line
@@ -20,6 +22,7 @@ struct test_cfg {
     bool        ple_host = false; // gather the engram rows on the host, no CPU split in the graph
     int         mtp   = 0;     // > 0: speculative generation with this many MTP drafts per step
     bool        cascade = false; // generation cascade: front stages run ahead on the MTP guess while the last stage checks
+    bool        pgen    = false; // pipelined generation: each stage works on a different token, the front stages on MTP guesses
     bool        rank    = false; // log where the true token ranks among the MTP's top 4 (costs a vocab sort per draft)
     int         suffix  = 0;     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
     std::string dump;            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)
@@ -115,7 +118,11 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         if (cfg.mtp > 0 || cfg.suffix > 0) {
             c.n_rs_seq = std::max(cfg.mtp, cfg.suffix); // roll back up to the longest draft
         }
-        if (cfg.cascade && s.il_end >= 0 && s.il_end < n_layer) {
+        if (cfg.pgen && s.il_end >= 0 && s.il_end < n_layer) {
+            // front stages: seq 1..4 hold the recurrent state saved before each token, by position % 4
+            c.n_seq_max  = 5;
+            c.kv_unified = true;
+        } else if (cfg.cascade && s.il_end >= 0 && s.il_end < n_layer) {
             // front stages run the guess in its own ubatch: a second sequence holds the saved recurrent state
             c.n_seq_max  = 2;
             c.kv_unified = true;
@@ -180,7 +187,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     const int n_gen = cfg.n_gen;
     LOG_INF("cascade: prompt %zu tokens, generating %d, n_ctx %u, n_ubatch %d, n_hc %d\n", prompt.size(), n_gen, cp.n_ctx, n_ubatch, n_hc);
 
-    if (cfg.mtp > 0 || cfg.cascade || cfg.suffix > 0) {
+    if (cfg.mtp > 0 || cfg.cascade || cfg.suffix > 0 || cfg.pgen) {
         const int n_draft = std::max(1, cfg.mtp);
         llama_context * last = st.back().ctx;
         llama_set_embeddings_nextn(last, true, /*masked*/ false);
@@ -243,6 +250,257 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             }
         }
         const double ms_prompt = ms_since(t0);
+
+        if (cfg.pgen) {
+            // pipelined generation: every tick each stage runs one token, stage s on position p + (n_st - 1 - s).
+            // The last stage only gets checked tokens, so its output is the same as plain one-token decode.
+            // The front stages run MTP guesses; they save their recurrent state before each token and restore it
+            // when a guess turns out wrong.
+            const int n_st = (int) st.size();
+            const int R = 4; // checkpoint sequences 1..R, by position % R
+            struct item {
+                llama_pos pos;
+                llama_token tok;
+                int next; // next stage to run it
+                std::vector<float> hc;
+            };
+            std::vector<item> fl; // in flight, by position
+            std::vector<llama_pos> done_upto(n_st, (llama_pos) prompt.size() - 1);
+            std::vector<double> busy(n_st, 0.0);
+
+            // one persistent worker per stage
+            struct worker {
+                std::thread th;
+                std::mutex mx;
+                std::condition_variable cv;
+                std::function<bool()> job;
+                bool has = false, done = false, ok = true, quit = false;
+            };
+            std::vector<std::unique_ptr<worker>> wk;
+            for (int i = 0; i < n_st; ++i) {
+                wk.emplace_back(new worker());
+                worker * w = wk.back().get();
+                w->th = std::thread([w]() {
+                    while (true) {
+                        std::unique_lock<std::mutex> lk(w->mx);
+                        w->cv.wait(lk, [w] { return w->has || w->quit; });
+                        if (w->quit) {
+                            return;
+                        }
+                        auto job = std::move(w->job);
+                        w->has = false;
+                        lk.unlock();
+                        const bool ok = job();
+                        lk.lock();
+                        w->ok = ok;
+                        w->done = true;
+                        w->cv.notify_all();
+                    }
+                });
+            }
+            struct pool_guard_t {
+                std::vector<std::unique_ptr<worker>> & wk;
+                ~pool_guard_t() {
+                    for (auto & w : wk) {
+                        {
+                            std::lock_guard<std::mutex> lk(w->mx);
+                            w->quit = true;
+                        }
+                        w->cv.notify_all();
+                        w->th.join();
+                    }
+                }
+            } pool_guard{wk};
+
+            auto run_job = [&](int s, item & it) {
+                const bool last_stage = s + 1 == n_st;
+                const auto t = clk::now();
+                if (!last_stage) {
+                    llama_cascade_rs_save(st[s].ctx, 0, 1 + (it.pos % R));
+                }
+                common_batch b(st[s].ctx);
+                b.add(it.tok, it.pos, 0, last_stage);
+                if (s > 0) {
+                    llama_cascade_set_hc(st[s].ctx, it.hc.data(), 1);
+                }
+                if (llama_process(st[s].ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+                    LOG_ERR("cascade: pgen stage %d decode failed at pos %d\n", s, it.pos);
+                    return false;
+                }
+                if (!last_stage) {
+                    int32_t n_out = 0;
+                    const float * o = llama_cascade_get_hc(st[s].ctx, &n_out);
+                    it.hc.assign(o, o + n_hc);
+                } else {
+                    llama_synchronize(st[s].ctx);
+                }
+                done_upto[s] = it.pos;
+                busy[s] += ms_since(t);
+                return true;
+            };
+
+            // MTP: true entries up to mtp_pos; mtp_next is its guess for mtp_pos + 1, mtp_row its own hidden row
+            llama_pos mtp_pos = -1;
+            llama_token mtp_next = -1;
+            std::vector<float> mtp_row;
+            auto mtp_true = [&](llama_token tok, llama_pos pos, const float * h) {
+                llama_memory_seq_rm(llama_get_memory(m.ctx), 0, pos, -1);
+                if (!mtp_feed(m, {tok}, pos, {h}, true)) {
+                    return false;
+                }
+                mtp_pos = pos;
+                mtp_next = argmax(llama_get_logits_ith(m.ctx, -1), n_vd);
+                const float * r = llama_get_embeddings_nextn_ith(m.ctx, -1);
+                mtp_row.assign(r, r + n_hc);
+                return true;
+            };
+            // guess for position q, -1 if MTP cannot reach it
+            auto guess = [&](llama_pos q, llama_token tok_prev) -> llama_token {
+                if (q == mtp_pos + 1) {
+                    return mtp_next;
+                }
+                if (q == mtp_pos + 2) {
+                    if (!mtp_feed(m, {tok_prev}, q - 1, {mtp_row.data()}, true)) {
+                        return -1;
+                    }
+                    const llama_token g = argmax(llama_get_logits_ith(m.ctx, -1), n_vd);
+                    llama_memory_seq_rm(llama_get_memory(m.ctx), 0, q - 1, -1);
+                    return g;
+                }
+                return -1;
+            };
+
+            std::vector<llama_token> out;
+            llama_token x = pick_last(last, -1);
+            out.push_back(x);
+            const llama_pos L = (llama_pos) prompt.size();
+            if (!mtp_true(x, L, h_prev.data())) {
+                return 1;
+            }
+            fl.push_back({L, x, 0, {}});
+            int n_hit = 0, n_miss = 0, n_ticks = 0, n_stall = 0;
+            double ms_par = 0, ms_mtp = 0;
+            const auto tg = clk::now();
+            while ((int) out.size() < n_gen && !llama_vocab_is_eog(vocab, out.back())) {
+                // run every in-flight item on its next stage, in parallel
+                auto t1 = clk::now();
+                std::vector<int> used;
+                for (auto & it : fl) {
+                    if (it.next >= n_st) {
+                        continue;
+                    }
+                    worker * w = wk[it.next].get();
+                    item * ip = &it;
+                    const int s = it.next;
+                    {
+                        std::lock_guard<std::mutex> lk(w->mx);
+                        w->job = [&, s, ip]() { return run_job(s, *ip); };
+                        w->has = true;
+                        w->done = false;
+                    }
+                    w->cv.notify_all();
+                    used.push_back(s);
+                }
+                bool ok = true;
+                for (int s : used) {
+                    worker * w = wk[s].get();
+                    std::unique_lock<std::mutex> lk(w->mx);
+                    w->cv.wait(lk, [w] { return w->done; });
+                    ok = ok && w->ok;
+                }
+                if (!ok) {
+                    return 1;
+                }
+                for (auto & it : fl) {
+                    it.next++;
+                }
+                ms_par += ms_since(t1);
+                n_ticks++;
+
+                t1 = clk::now();
+                if (!fl.empty() && fl.front().next == n_st) {
+                    const item a = fl.front();
+                    fl.erase(fl.begin());
+                    const llama_token y = pick_last(last, -1);
+                    const float * h = llama_get_embeddings_nextn_ith(last, 0);
+                    out.push_back(y);
+                    if (!mtp_true(y, a.pos + 1, h)) {
+                        return 1;
+                    }
+                    if (!fl.empty() && fl.front().pos == a.pos + 1) {
+                        if (fl.front().tok == y) {
+                            n_hit++;
+                        } else {
+                            n_miss++;
+                            for (int s = 0; s + 1 < n_st; ++s) {
+                                if (done_upto[s] >= a.pos + 1) {
+                                    if (!llama_cascade_rs_restore(st[s].ctx, 0, 1 + ((a.pos + 1) % R), a.pos + 1)) {
+                                        LOG_ERR("cascade: pgen stage %d could not roll back to pos %d\n", s, a.pos + 1);
+                                        return 1;
+                                    }
+                                    done_upto[s] = a.pos;
+                                }
+                            }
+                            fl.clear();
+                            fl.push_back({a.pos + 1, y, 0, {}});
+                        }
+                    } else {
+                        fl.push_back({a.pos + 1, y, 0, {}});
+                    }
+                }
+                // a new guess into stage 0 when it is free
+                if (!fl.empty() && fl.back().next >= 1 && fl.back().next < n_st) {
+                    const llama_token g = guess(fl.back().pos + 1, fl.back().tok);
+                    if (g >= 0) {
+                        fl.push_back({fl.back().pos + 1, g, 0, {}});
+                    } else {
+                        n_stall++;
+                    }
+                }
+                ms_mtp += ms_since(t1);
+            }
+            const double ms_gen = ms_since(tg);
+            const int n_new = (int) out.size() - 1;
+            std::string text;
+            for (auto t : out) {
+                text += common_token_to_piece(vocab, t);
+            }
+            LOG("\n--- output (%zu tokens) ---\n%s\n---\n", out.size(), text.c_str());
+            LOG("cascade: prompt %zu tokens %s: %.1f ms (%.1f t/s)\n", prompt.size(), cfg.pipe ? "pipelined" : "one stage after the other", ms_prompt, 1000.0*prompt.size()/ms_prompt);
+            LOG("cascade: PIPELINED GENERATION: %d tokens, %.1f t/s, %.2f ms/token | %d ticks (%.2f ms: stages %.2f, MTP+bookkeeping %.2f) | guess right %d, wrong %d (%.1f%%), stalls %d\n",
+                n_new, 1000.0*n_new/ms_gen, ms_gen/n_new, n_ticks, ms_gen/n_ticks, ms_par/n_ticks, ms_mtp/n_ticks, n_hit, n_miss, 100.0*n_hit/std::max(1, n_hit + n_miss), n_stall);
+            for (int s = 0; s < n_st; ++s) {
+                LOG("cascade: stage %d layers [%d, %d): busy %.2f ms/tick (%.0f%% of the time)\n", s, st[s].il_begin, st[s].il_end < 0 ? n_layer : st[s].il_end,
+                    busy[s]/n_ticks, 100.0*busy[s]/ms_gen);
+            }
+            if (ref) {
+                if (!ref_decode(ref, prompt, 0, n_ubatch)) {
+                    return 1;
+                }
+                std::vector<llama_token> rout;
+                llama_pos rp = (llama_pos) prompt.size();
+                const auto t2 = clk::now();
+                while (rout.size() < out.size()) {
+                    const llama_token t = pick_ref(llama_get_logits_ith(ref, -1), n_vocab);
+                    rout.push_back(t);
+                    if (llama_vocab_is_eog(vocab, t) || rout.size() == out.size()) {
+                        break;
+                    }
+                    if (!ref_decode(ref, {t}, rp++, n_ubatch)) {
+                        return 1;
+                    }
+                }
+                LOG("cascade: reference (stock, one token per step): %.1f t/s\n", 1000.0*rout.size()/ms_since(t2));
+                for (size_t i = 0; i < std::min(out.size(), rout.size()); ++i) {
+                    if (out[i] != rout[i]) {
+                        LOG("cascade: CHECK DIFF at token %zu of %zu\n", i, out.size());
+                        return 2;
+                    }
+                }
+                LOG("cascade: CHECK PASS: all %zu tokens identical to the stock model\n", out.size());
+            }
+            return 0;
+        }
 
         if (cfg.cascade) {
             // one token per step; thread A: last stage checks x at p; thread B: MTP guesses p+1, front stages run it
@@ -893,6 +1151,7 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
         else if (k == "ple_host") cfg.ple_host = v != "0";
         else if (k == "mtp")    cfg.mtp   = std::stoi(v);
         else if (k == "cascade") cfg.cascade = v != "0";
+        else if (k == "pgen")    cfg.pgen    = v != "0";
         else if (k == "suffix") cfg.suffix = std::stoi(v);
         else if (k == "rank")   cfg.rank   = v != "0";
         else if (k == "dump")   cfg.dump   = v;
