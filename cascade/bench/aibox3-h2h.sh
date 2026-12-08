@@ -12,7 +12,7 @@ L=~/cascade-logs
 STOCK=~/llama.cpp-33682/build/bin/llama-server
 TAG=$(date +%Y%m%d-%H%M%S)
 SPEC=(--spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-ngl 99 --presence-penalty 0 --repeat-penalty 1.0)
-[ "$CTX" -lt 250000 ] && export BENCH_SKIP=240K
+if [ -z "${BENCH_SKIP:-}" ]; then [ "$CTX" -lt 250000 ] && export BENCH_SKIP=240K; [ "$CTX" -lt 125000 ] && export BENCH_SKIP=120K,240K; fi
 
 nvidia-smi --query-gpu=timestamp,index,name,temperature.gpu,clocks.sm,power.draw,utilization.gpu,memory.used,clocks_throttle_reasons.active \
   --format=csv,noheader -l 1 > $L/thermal-aibox3-$TAG.csv &
