@@ -150,6 +150,36 @@ measured stage times, not bandwidth.
 2. Prompt-lookup draft length cap from recent acceptance.
 3. Phase 2: the first two-box track (aibox1 + aibox3).
 
+## 1g. Cascade engine: findings and task list (2026-12-08)
+
+**Fixed goal:** one request at a time, always 262144 context, every card working on that request at once.
+
+Found so far (aibox1, all checked against stock, greedy):
+- Stage contexts work: layers 0-13 / 14-27 / 28-39, one context per card, 48/48 tokens identical, logit diff 0.
+  Stage times per token 3.55 / 4.97 / 5.71 ms; the chain costs 0.66 ms over stock.
+- Early exit does not work for this model: the guess after layer 36 of 40 matches the final token only 23.5% of the
+  time (layer 28: 7%). The hyper-connection stream lines up with the head only at the end. Guesses must come from MTP.
+- Simulation with measured numbers: a generation cascade fed by plain MTP guesses only ties MTP-2 speculative
+  decoding (~109-120 vs 109 t/s). It needs better guesses (tree) to pull ahead.
+- The cards are bound by kernel launch overhead, not memory: per token the 3080 Ti needs ~0.7 ms for its weights at
+  full bandwidth but takes 3.55 ms; a 3060 needs ~1.75 ms and takes 4.97 ms.
+
+### Task list (one test at a time, each checked token-for-token against stock, nvidia-smi logged alongside)
+1. Pipelined prompt reading on the stage engine (all cards on different prompt chunks) - in test
+2. MTP top-k hit rate per position (`CASCADE_MTP_RANK=1`) - code ready, sizes the tree
+3. Kernel overhead, the largest single target:
+   a. Check that CUDA graphs are active. llama.cpp turns them off for CPU splits in the graph (the engram step on
+      card 0), batches over 1 token (MTP checks) and some ops. Profile which passes run as graphs.
+   b. Fuse small ops: hyper-connection mix/combine math and DeltaNet gate math into fewer kernels.
+   c. Move the engram step out of the graph: gather the 16 rows on the host beforehand and upload them as a plain
+      input, removing the CPU split (a CPU-GPU sync in card 0's pass that may disable CUDA graphs).
+4. Layer split by measured speed (more layers on the 3080 Ti), MTP head on the 3080 Ti
+5. Tree verification (top 2-3 MTP candidates per position in one pass)
+6. Generation cascade fed by the tree (cards 0-1 run ahead on the likely next tokens)
+7. Hide CPU work between steps (per-stage threads)
+8. Fetch engram rows early for guessed tokens (follows from 3c)
+9. Speed at 100K-250K context, then the sparse-attention indexer if it is the cost there
+
 ## 2. The track (target layout)
 
 ```
