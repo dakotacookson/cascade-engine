@@ -204,6 +204,8 @@ Found so far (aibox1, all checked against stock, greedy):
 6. Suffix drafter for repetitive text (edits, refactors).
 7. Long-context check at 100K-250K; indexer work if it is the cost there.
 8. Engine as a real server: OpenAI-style endpoint on the stage engine so the farm can use it.
+9. Cross-box work: aibox3 only, and only last, once speed gains are proven on aibox1 (user, 2026-12-08).
+   The 4080 and aibox2 are out of scope for now.
 
 ### Later: across boxes and the full track
 13. Two-box track (aibox1 + aibox3): find where the RPC server went in this llama.cpp version, run stages on aibox3,
