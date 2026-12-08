@@ -1864,10 +1864,22 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+    // CASCADE_SKIP_TENSORS=regex: host tensors whose name matches are left unread (their pages never touched),
+    // for a cascade stage process that never computes those layers
+    static const char * skip_env = getenv("CASCADE_SKIP_TENSORS");
+    static const std::regex skip_re(skip_env ? skip_env : "");
+    size_t n_skipped = 0, size_skipped = 0;
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
             // this can happen with split experts models
+            continue;
+        }
+        if (skip_env && *skip_env && !use_mmap && !lazy.has(cur) && cur->buffer && ggml_backend_buffer_is_host(cur->buffer) &&
+                std::regex_search(ggml_get_name(cur), skip_re)) {
+            n_skipped++;
+            size_skipped += ggml_nbytes(cur);
+            size_done += ggml_nbytes(cur);
             continue;
         }
 
@@ -2014,6 +2026,9 @@ bool llama_model_loader::load_all_data(
         }
 
         size_done += n_size;
+    }
+    if (n_skipped > 0) {
+        LLAMA_LOG_INFO("%s: CASCADE_SKIP_TENSORS: left %zu host tensors (%.2f GiB) unread\n", __func__, n_skipped, size_skipped/1073741824.0);
     }
 
     // free temporary resources used for async uploads
