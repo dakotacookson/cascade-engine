@@ -4719,6 +4719,19 @@ void llama_context::cascade_set_hc(const float * data, int32_t n_tokens) {
     cparams.cascade_hc_in_n = n_tokens;
 }
 
+int32_t llama_cascade_layer_dev(const llama_model * model, int32_t il) {
+    if (il < 0 || il >= (int32_t) model->hparams.n_layer()) {
+        return -1;
+    }
+    const ggml_backend_dev_t dev = model->dev_layer(il);
+    for (size_t i = 0; i < model->devices.size(); ++i) {
+        if (model->devices[i].dev == dev) {
+            return (int32_t) i;
+        }
+    }
+    return -1;
+}
+
 int32_t llama_cascade_n_hc(const llama_model * model) {
     const auto & hp = model->hparams;
     return hp.dsv4_hc_mult > 1 ? (int32_t) (hp.dsv4_hc_mult*hp.n_embd) : 0;
