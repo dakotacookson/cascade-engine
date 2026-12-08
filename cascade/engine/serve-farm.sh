@@ -13,5 +13,6 @@ GGML_CUDA_P2P=1 nohup build/bin/llama-cascade-server \
   --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-ngl 99 \
   --temp 1 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0 --repeat-penalty 1.0 \
   --ctx-size 262144 --flash-attn on --jinja --cache-type-k q8_0 --cache-type-v q8_0 \
+  --override-tensor per_layer_token_embd=CPU \
   --device "CUDA0,CUDA1,CUDA2" --host 127.0.0.1 --port "$PORT" "$@" > "$LOG" 2>&1 &
 echo "server pid $! log $LOG"

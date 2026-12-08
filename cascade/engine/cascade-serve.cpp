@@ -627,7 +627,8 @@ int main(int argc, char ** argv) {
     }
     n_draft = env_int("CASCADE_MTP", n_draft);
     params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
-    params.load_mtp = n_draft > 0;
+    // always load the MTP weights: the stage graphs without them are untested (MTP off crashed on the first request)
+    params.load_mtp = n_draft > 0 || env_int("CASCADE_LOAD_MTP", 1) != 0;
     if (!getenv("CASCADE_PLE_HOST")) {
         setenv("CASCADE_PLE_HOST", "1", 1);
     }
