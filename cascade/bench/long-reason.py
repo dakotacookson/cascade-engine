@@ -42,9 +42,9 @@ def check(content, key, picks):
     ok = 0
     for p in picks:
         want = key[str(p)]
-        # the line or paragraph after "#p"
-        m = re.search(rf"#\s*{p}\b(.*?)(?=#\s*\d+\b|\Z)", content, re.S)
-        seg = m.group(1) if m else ""
+        # the last mention of "#p" is the final answer line (worked lines come first, often without $ amounts)
+        ms = list(re.finditer(rf"#\s*{p}\b(.*?)(?=#\s*\d+\b|\Z)", content, re.S))
+        seg = ms[-1].group(1) if ms else ""
         got = {}
         for name in want:
             mm = re.findall(rf"{name}\D{{0,25}}?\$\s*(\d+)", seg)
@@ -97,8 +97,25 @@ def run(port, label, prefix, temps):
         print(f"  {label} temp {temp}: {total_ok} of 6 right")
 
 
+def regrade(label, prefix, temps):
+    # re-score saved replies (~/cascade-logs/longreason-LABEL-tT-turnN.txt) with the same picks as run()
+    key = json.load(open(prefix + ".json"))
+    rnd = random.Random(99)
+    for temp in temps:
+        picks = [sorted(rnd.sample(range(1, len(key) + 1), 3)), sorted(rnd.sample(range(1, len(key) + 1), 3))]
+        ok = 0
+        for turn in (1, 2):
+            txt = open(f"/home/zazi/cascade-logs/longreason-{label}-t{temp}-turn{turn}.txt").read()
+            content = txt.split("\n=====\n", 1)[1] if "\n=====\n" in txt else txt
+            print(f"  {label} temp {temp} turn {turn}:")
+            ok += check(content, key, picks[turn - 1])
+        print(f"  {label} temp {temp}: {ok} of 6 right")
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "gen":
+    if sys.argv[1] == "regrade":
+        regrade(sys.argv[2], sys.argv[3], [float(x) for x in (sys.argv[4] if len(sys.argv) > 4 else "0,1").split(",")])
+    elif sys.argv[1] == "gen":
         gen(int(sys.argv[2]), sys.argv[3])
     else:
         temps = [float(x) for x in (sys.argv[5] if len(sys.argv) > 5 else "0,1").split(",")]
