@@ -2,7 +2,8 @@
 # aibox3: stock llama-server (the aibox1 baseline commit) vs llama-cascade-server, same box flags, MTP 2, temp 1.
 # Logs every GPU's temperature, SM clock and throttle reasons each second; waits for the P100 to cool between runs.
 # usage: [TS=3,8,4] cascade/bench/aibox3-h2h.sh [ctx]   (default 262144; 131072 skips the 240K prompt;
-#        TS overrides the box tensor split for both servers)
+#        TS overrides the box tensor split for both servers; COOL is the P100 start temperature, default 70;
+#        BENCH_SKIP=120K,240K skips prompts)
 set -u
 cd ~/cascade-engine
 source cascade/bench/box_common.sh
@@ -36,7 +37,7 @@ trap 'kill $MON $DOG 2>/dev/null' EXIT
 aborted() { [ -f $ABORT ] && { echo "queue stopped: P100 reached 80 C"; exit 3; }; }
 cool() {
   local t; t=$(p100_temp)
-  while [ "${t:-0}" -ge 70 ]; do echo "P100 at ${t} C, cooling"; sleep 20; t=$(p100_temp); done
+  while [ "${t:-0}" -ge "${COOL:-70}" ]; do echo "P100 at ${t} C, cooling"; sleep 20; t=$(p100_temp); done
   echo "P100 at ${t} C"
 }
 serve() { # label binary port [extra args]
