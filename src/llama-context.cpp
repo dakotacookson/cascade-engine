@@ -239,6 +239,7 @@ llama_context::llama_context(
     cparams.ctx_other = nullptr;
 
     cparams.cascade_il_begin = std::max(0, params.cascade_il_begin);
+    cparams.cascade_out_topk = std::max(0, params.cascade_out_topk);
     cparams.cascade_il_end   = params.cascade_il_end < 0 ? (int32_t) hparams.n_layer() : std::min<int32_t>(params.cascade_il_end, hparams.n_layer());
     if (cparams.cascade_il_begin != 0 || cparams.cascade_il_end != (int32_t) hparams.n_layer()) {
         if (cparams.cascade_il_begin >= cparams.cascade_il_end) {
@@ -4531,6 +4532,7 @@ llama_context_params llama_context_default_params() {
         /*.ctx_other                   =*/ nullptr,
         /*.cascade_il_begin            =*/ 0,
         /*.cascade_il_end              =*/ -1,
+        /*.cascade_out_topk            =*/ 0,
     };
 
     return result;

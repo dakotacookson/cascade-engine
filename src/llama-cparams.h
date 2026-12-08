@@ -75,6 +75,7 @@ struct llama_cparams {
     // cascade stage layer range [il_begin, il_end), see llama_context_params
     int32_t cascade_il_begin = 0;
     int32_t cascade_il_end   = -1;
+    int32_t cascade_out_topk = 0;
     // host rows [n_tokens][n_hc] for the stage input, set by llama_cascade_set_hc()
     const float * cascade_hc_in   = nullptr;
     int32_t       cascade_hc_in_n = 0;

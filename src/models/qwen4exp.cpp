@@ -651,6 +651,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
+
+    if (cparams.cascade_out_topk > 0) {
+        // top k on the GPU: each row becomes k scores then their k ids as floats (exact below 2^24)
+        const int64_t k     = std::min<int64_t>(cparams.cascade_out_topk, cur->ne[0]);
+        ggml_tensor * idx   = ggml_top_k(ctx0, cur, (int) k);                                                   // [k, n_out] i32
+        ggml_tensor * val   = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, cur, 1, cur->ne[0], cur->ne[1]), idx); // [1, k, n_out]
+        val = ggml_reshape_2d(ctx0, val, k, cur->ne[1]);
+        cur = ggml_concat(ctx0, val, ggml_cast(ctx0, idx, GGML_TYPE_F32), 0);                                 // [2k, n_out]
+        cb(cur, "result_topk", -1);
+    }
     res->t_logits = cur;
 }
 

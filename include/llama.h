@@ -442,6 +442,9 @@ extern "C" {
         // a stage that does not end at the last layer writes it to llama_cascade_get_hc() and produces no logits
         int32_t cascade_il_begin;
         int32_t cascade_il_end;
+        // > 0: the last stage picks the top k scores on the GPU and each logits row holds only k scores then their
+        // k token ids (as floats), in no particular order; the rest of the row is not written [EXPERIMENTAL]
+        int32_t cascade_out_topk;
     };
 
     struct llama_model_tensor_override {
