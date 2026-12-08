@@ -328,6 +328,125 @@ static __global__ void lightning_indexer_kernel_vec(
     }
 }
 
+// decode batches with 4 heads: one thread per key, every head and token in registers, no cross-lane reduction.
+// The vec kernel sums a dot product with a xor butterfly and keeps lane 0; lane l holds the products of
+// elements 4l..4l+3. Visiting the 32 chunks in bit-reversed lane order and folding a stack whenever the
+// count completes a power of two adds the same pairs in the same order, so the scores are bit-identical.
+template <int NT, ggml_type TYPE_K>
+static __global__ void lightning_indexer_kernel_dec(
+        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        int64_t n_kv,
+        size_t nb1, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw3,
+        size_t nbm1, size_t nbm3,
+        int64_t nem3
+    ) {
+    constexpr int N_HEAD = 4;
+    constexpr int N_LANE = 32; // float4 chunks of a 128-element key
+
+    const int i_stream = blockIdx.z;
+    const int64_t i_kv = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+
+    __shared__ float4 q_sh[NT][N_HEAD][N_LANE];
+    __shared__ float  w_sh[NT][N_HEAD];
+
+    for (int i = threadIdx.x; i < NT*N_HEAD*N_LANE; i += blockDim.x) {
+        const int t = i / (N_HEAD*N_LANE), h = (i / N_LANE) % N_HEAD, l = i % N_LANE;
+        q_sh[t][h][l] = *(const float4 *) ((const char *) Q + t*nbq2 + i_stream*nbq3 + h*nbq1 + l*sizeof(float4));
+    }
+    if (threadIdx.x < NT*N_HEAD) {
+        const int t = threadIdx.x / N_HEAD, h = threadIdx.x % N_HEAD;
+        w_sh[t][h] = ((const float *) ((const char *) W + t*nbw1 + i_stream*nbw3))[h];
+    }
+    __syncthreads();
+
+    if (i_kv >= n_kv) {
+        return;
+    }
+
+    const char * k_base = K + i_kv*nbk2 + i_stream*nbk3;
+
+    // q8_0: the whole key (4 blocks of 34 bytes) in 17 8-byte loads, then bytes from registers, so each sector is
+    // fetched once instead of once per 4-byte chunk (the dispatcher checks the 8-byte alignment)
+    uint32_t kw[TYPE_K == GGML_TYPE_Q8_0 ? 34 : 1];
+    if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+#pragma unroll
+        for (int i = 0; i < 17; ++i) {
+            const uint2 v = ((const uint2 *) k_base)[i];
+            kw[2*i + 0] = v.x;
+            kw[2*i + 1] = v.y;
+        }
+    }
+
+    float stk[NT][N_HEAD][6];
+
+#pragma unroll
+    for (int s = 0; s < N_LANE; ++s) {
+        const int l = ((s & 1) << 4) | ((s & 2) << 2) | (s & 4) | ((s & 8) >> 2) | ((s & 16) >> 4);
+        float4 k4;
+        if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+            // elements 4l..4l+3 sit in block b = l/8 at byte 34b + 2 + 4(l%8); its scale at byte 34b
+            const int ib = l / 8;
+            const int o_d = 34*ib, o_q = 34*ib + 2 + 4*(l % 8);
+            const uint32_t dw = kw[o_d/4] >> (8*(o_d % 4));
+            const float d = __half2float(__ushort_as_half((unsigned short) (dw & 0xffff)));
+            // the 4 quants are byte-aligned only: assemble them from the two words they span
+            const uint64_t two = ((uint64_t) kw[o_q/4 + 1 < 34 ? o_q/4 + 1 : o_q/4] << 32) | kw[o_q/4];
+            const uint32_t q4 = (uint32_t) (two >> (8*(o_q % 4)));
+            k4.x = d * (int8_t) (q4 & 0xff);
+            k4.y = d * (int8_t) ((q4 >> 8) & 0xff);
+            k4.z = d * (int8_t) ((q4 >> 16) & 0xff);
+            k4.w = d * (int8_t) (q4 >> 24);
+        } else if constexpr (TYPE_K == GGML_TYPE_F32) {
+            k4 = ((const float4 *) k_base)[l];
+        } else {
+            constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
+            dequantize_k(k_base, &k4, l * 4);
+        }
+        // stack depth before this push: the number of set bits in s
+        const int sp = (s & 1) + ((s >> 1) & 1) + ((s >> 2) & 1) + ((s >> 3) & 1) + ((s >> 4) & 1);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+#pragma unroll
+            for (int h = 0; h < N_HEAD; ++h) {
+                const float4 q4 = q_sh[t][h][l];
+                float qk = 0.0f;
+                ggml_cuda_mad(qk, q4.x, k4.x);
+                ggml_cuda_mad(qk, q4.y, k4.y);
+                ggml_cuda_mad(qk, q4.z, k4.z);
+                ggml_cuda_mad(qk, q4.w, k4.w);
+                stk[t][h][sp] = qk;
+                // fold once per trailing one of s: the older (lower lane) value is the left operand
+                int top = sp;
+#pragma unroll
+                for (int b = 0; b < 5; ++b) {
+                    if (((s >> b) & 1) == 0) {
+                        break;
+                    }
+                    stk[t][h][top - 1] += stk[t][h][top];
+                    top--;
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < N_HEAD; ++h) {
+            float sum = stk[t][h][0];
+            sum = (sum > 0.0f) ? sum : 0.0f;
+            score += sum * w_sh[t][h];
+        }
+        const half * m_base = (const half *) ((const char *) M + t*nbm1 + (i_stream%nem3)*nbm3);
+        float * dst_base = (float *) ((char *) dst + t*nb1 + i_stream*nb3);
+        dst_base[i_kv] = score + __half2float(m_base[i_kv]);
+    }
+}
+
 // one block scores a tile of K_VECS_PER_BLOCK keys against TOKENS_PER_BLOCK tokens: the keys are
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
@@ -500,6 +619,15 @@ static __global__ void lightning_indexer_kernel_tile(
             nem3                                                                            \
         );                                                                                  \
     } else
+
+// GGML_CUDA_LI_DEC=0 keeps decode batches on the vec kernel (same scores, slower)
+static bool ggml_cuda_lightning_indexer_dec_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_LI_DEC");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
 
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
@@ -677,6 +805,22 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_BF16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F32)
         GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 4 && n_batch <= 4 && ggml_cuda_lightning_indexer_dec_enabled() &&
+               ((k->type == GGML_TYPE_Q8_0 && (uintptr_t) k_d % 8 == 0 && nbk2 % 8 == 0 && nbk3 % 8 == 0) ||
+                k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32)) {
+        constexpr int threads = 128;
+        dim3 block(threads, 1, 1);
+        dim3 grid((n_kv + threads - 1) / threads, 1, n_stream);
+#define LI_DEC_CASE(NT, TK)                                                                                      \
+        if (n_batch == NT && k->type == TK) {                                                                   \
+            lightning_indexer_kernel_dec<NT, TK><<<grid, block, 0, ctx.stream()>>>(                             \
+                q_d, k_d, w_d, m_d, dst_d, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3); \
+        } else
+#define LI_DEC_TYPES(NT) LI_DEC_CASE(NT, GGML_TYPE_Q8_0) LI_DEC_CASE(NT, GGML_TYPE_F16) LI_DEC_CASE(NT, GGML_TYPE_F32)
+        LI_DEC_TYPES(1) LI_DEC_TYPES(2) LI_DEC_TYPES(3) LI_DEC_TYPES(4)
+        GGML_ABORT("fatal error");
+#undef LI_DEC_TYPES
+#undef LI_DEC_CASE
     } else if (n_embd == 128 && n_head == 4) {
         // a batch smaller than a token tile, use vector kernel
         constexpr int K_VECS_PER_WARP = 8;
