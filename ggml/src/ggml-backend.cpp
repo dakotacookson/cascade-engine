@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -2280,16 +2281,62 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// cascade trace: CASCADE_TRACE=<file> appends one JSON line per split and one per graph.
+// Each split is synchronized before the next one starts, so times are exact per device but devices do not overlap.
+struct cascade_trace {
+    FILE *   f     = nullptr;
+    uint64_t graph = 0;
+    std::string buf;
+    cascade_trace() {
+        const char * path = getenv("CASCADE_TRACE");
+        if (path && *path) {
+            f = fopen(path, "a");
+            if (!f) {
+                GGML_LOG_ERROR("cascade trace: cannot open CASCADE_TRACE=%s for append\n", path);
+            } else {
+                GGML_LOG_INFO("cascade trace: writing per-split timings to %s (splits are serialized)\n", path);
+            }
+        }
+    }
+    ~cascade_trace() { if (f) { fclose(f); } }
+    static int64_t now_us() { return ggml_time_us(); }
+    static void json_str(std::string & out, const char * s) {
+        out += '"';
+        for (; s && *s; ++s) {
+            if (*s == '"' || *s == '\\') { out += '\\'; }
+            if ((unsigned char) *s >= 0x20) { out += *s; }
+        }
+        out += '"';
+    }
+};
+
+static cascade_trace & cascade_trace_get() {
+    static cascade_trace t;
+    return t;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
 
+    cascade_trace & ctr = cascade_trace_get();
+    const bool tracing = ctr.f != nullptr;
+    const int64_t t_graph0 = tracing ? cascade_trace::now_us() : 0;
+    std::vector<int64_t> by_dev;
+    if (tracing) {
+        by_dev.assign(sched->n_backends, 0);
+        ctr.buf.clear();
+        ctr.graph++;
+    }
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        const int64_t t_split0 = tracing ? cascade_trace::now_us() : 0;
+        int64_t t_copied = 0;
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2324,9 +2371,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (tracing) {
+            ggml_backend_synchronize(split_backend);
+            t_copied = cascade_trace::now_us();
+        }
+
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
+                if (tracing) {
+                    GGML_LOG_ERROR("cascade trace: graph %llu split %d on %s failed with status %d\n",
+                                   (unsigned long long) ctr.graph, split_id, ggml_backend_name(split_backend), (int) ec);
+                }
                 return ec;
             }
         } else {
@@ -2368,7 +2424,49 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
+        if (tracing) {
+            ggml_backend_synchronize(split_backend);
+            const int64_t t_done = cascade_trace::now_us();
+            by_dev[split_backend_id] += t_done - t_split0;
+            const int n_nodes = split->graph.n_nodes;
+            std::string & b = ctr.buf;
+            b += "{\"ev\":\"split\",\"g\":" + std::to_string(ctr.graph) + ",\"s\":" + std::to_string(split_id) + ",\"dev\":";
+            cascade_trace::json_str(b, ggml_backend_name(split_backend));
+            b += ",\"nodes\":" + std::to_string(n_nodes) + ",\"inputs\":" + std::to_string(split->n_inputs);
+            if (n_nodes > 0) {
+                const ggml_tensor * t0 = split->graph.nodes[0];
+                b += ",\"ne\":[" + std::to_string(t0->ne[0]) + "," + std::to_string(t0->ne[1]) + "," + std::to_string(t0->ne[2]) + "]";
+            }
+            b += ",\"first\":";
+            cascade_trace::json_str(b, n_nodes > 0 ? split->graph.nodes[0]->name : "");
+            b += ",\"last\":";
+            cascade_trace::json_str(b, n_nodes > 0 ? split->graph.nodes[n_nodes - 1]->name : "");
+            b += ",\"copy_us\":" + std::to_string(t_copied - t_split0) + ",\"compute_us\":" + std::to_string(t_done - t_copied) + "}\n";
+        }
+
         prev_backend_id = split_backend_id;
+    }
+
+    if (tracing) {
+        std::string & b = ctr.buf;
+        b += "{\"ev\":\"graph\",\"g\":" + std::to_string(ctr.graph) + ",\"t_us\":" + std::to_string(t_graph0) +
+             ",\"splits\":" + std::to_string(sched->n_splits) + ",\"total_us\":" + std::to_string(cascade_trace::now_us() - t_graph0) +
+             ",\"by_dev\":{";
+        bool first = true;
+        for (int i = 0; i < sched->n_backends; i++) {
+            if (by_dev[i] == 0) {
+                continue;
+            }
+            if (!first) {
+                b += ',';
+            }
+            first = false;
+            cascade_trace::json_str(b, ggml_backend_name(sched->backends[i]));
+            b += ':' + std::to_string(by_dev[i]);
+        }
+        b += "}}\n";
+        fwrite(b.data(), 1, b.size(), ctr.f);
+        fflush(ctr.f);
     }
 
     return GGML_STATUS_SUCCESS;
