@@ -2886,6 +2886,16 @@ struct common_speculative {
     // which implementaion was used for a given seq_id
     std::vector<common_speculative_impl *> impl_last;
 
+    // CASCADE_SPEC_GATE: skip a drafter that is not last in the chain while its recent acceptance is low
+    struct gate_state {
+        float  acc     = 1.0f; // moving average of accepted / drafted tokens
+        size_t skipped = 0;    // drafts skipped since the last try
+        bool   closed  = false;
+    };
+    float gate_min = 0.0f;                         // 0 = gate off
+    std::map<std::pair<const common_speculative_impl *, llama_seq_id>, gate_state> gate;
+    std::vector<size_t> last_draft_len;
+
     std::vector<double> synth_probs;
 };
 
@@ -3487,8 +3497,17 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .dparams     = */ common_speculative_draft_params_vec(n_seq),
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+        /* .gate_min    = */ 0.0f,
+        /* .gate        = */ {},
+        /* .last_draft_len = */ std::vector<size_t>(n_seq, 0),
         /* .synth_probs = */ {},
     });
+
+    if (const char * g = getenv("CASCADE_SPEC_GATE"); g && *g) {
+        result->gate_min = std::clamp((float) atof(g), 0.0f, 1.0f);
+        LOG_INF("%s: CASCADE_SPEC_GATE: drafters before the last one are skipped while their acceptance is below %.2f\n",
+                __func__, (double) result->gate_min);
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -3584,11 +3603,29 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // every gate_retry skipped drafts, a closed drafter gets one try so it can reopen
+    constexpr size_t gate_retry = 16;
+
     for (auto & impl : spec->impls) {
+        std::vector<llama_seq_id> gated;
+        if (spec->gate_min > 0.0f && impl.get() != spec->impls.back().get()) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                auto & g = spec->gate[{impl.get(), seq_id}];
+                if (dparams[seq_id].drafting && g.closed && ++g.skipped % gate_retry != 0) {
+                    dparams[seq_id].drafting = false;
+                    gated.push_back(seq_id);
+                }
+            }
+        }
+
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
             impl->n_call_draft++;
+        }
+
+        for (llama_seq_id seq_id : gated) {
+            dparams[seq_id].drafting = true;
         }
 
         int n_drafting = 0;
@@ -3625,6 +3662,7 @@ void common_speculative_draft(common_speculative * spec) {
 
                     // remember which implementation was used
                     spec->impl_last[seq_id] = impl.get();
+                    spec->last_draft_len[seq_id] = result.size();
 
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += result.size();
@@ -3677,6 +3715,20 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
         impl->accept(seq_id, n_accepted, false);
         impl->n_call_accept++;
+    }
+
+    if (spec->gate_min > 0.0f && spec->last_draft_len[seq_id] > 0) {
+        auto & g = spec->gate[{impl, seq_id}];
+        const float ratio = (float) n_accepted / (float) spec->last_draft_len[seq_id];
+        g.acc = 0.8f * g.acc + 0.2f * ratio;
+        const bool closed = g.acc < spec->gate_min;
+        if (closed != g.closed) {
+            LOG_INF("%s: CASCADE_SPEC_GATE seq %d: %s %s (acceptance avg %.2f, last %u/%zu)\n", __func__, seq_id,
+                    common_speculative_type_to_str(impl->type).c_str(), closed ? "closed" : "reopened",
+                    (double) g.acc, (unsigned) n_accepted, spec->last_draft_len[seq_id]);
+        }
+        g.closed  = closed;
+        g.skipped = 0;
     }
 
     // accept with the rest of the implementations, using is_other == true
