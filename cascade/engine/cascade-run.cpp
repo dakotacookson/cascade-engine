@@ -26,6 +26,7 @@ struct test_cfg {
     bool        pgen    = false; // pipelined generation: each stage works on a different token, the front stages on MTP guesses
     bool        rank    = false; // log where the true token ranks among the MTP's top 4 (costs a vocab sort per draft)
     int         suffix  = 0;     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
+    std::string ddump;           // MTP path: per guess at draft positions 1-2, the MTP hidden row, top-8 and the true token (binary)
     std::string dump;            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)
     int         draft_vocab = 0; // > 0: the MTP head scores only the first N token ids
     float       temp  = 1.0f;  // target sampling, default the farm settings: temp 1, top-k 20, top-p 0.95 (temp=0: greedy)
@@ -668,6 +669,9 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
 
         int n_steps = 0, n_acc_total = 0;
         std::vector<std::vector<int>> cands;              // [draft pos] top-4 MTP candidates of this step
+        struct dd_entry { std::vector<int32_t> top; std::vector<float> lg, h; };
+        std::vector<dd_entry> dd_rec;
+        FILE * fddump = cfg.ddump.empty() ? nullptr : fopen(cfg.ddump.c_str(), "wb");
         std::vector<std::array<int64_t, 6>> rank(n_draft); // [pos] rank 0..3, 4 = not in top 4, 5 = samples
         const int n_draft_max = std::max(n_draft, cfg.suffix);
         std::vector<int> acc_hist(n_draft_max + 1, 0);
@@ -739,8 +743,21 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 pend_tok.clear();
                 pend_h.clear();
                 cands.assign(n_draft, {});
+                dd_rec.clear();
                 for (int k = 0; k < k_step; ++k) {
                     const float * lg = llama_get_logits_ith(m.ctx, -1);
+                    if (fddump && k < 2) {
+                        // record: int32 pos, int32 truth (filled later), int32 top8[8], float logit8[8], float h[n_hc]
+                        std::vector<int> idx(n_vd);
+                        for (int i = 0; i < n_vd; ++i) idx[i] = i;
+                        std::partial_sort(idx.begin(), idx.begin() + 8, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+                        dd_rec.emplace_back();
+                        auto & r = dd_rec.back();
+                        r.top.assign(idx.begin(), idx.begin() + 8);
+                        for (int i = 0; i < 8; ++i) r.lg.push_back(lg[idx[i]]);
+                        const float * h = llama_get_embeddings_nextn_ith(m.ctx, -1);
+                        r.h.assign(h, h + n_hc);
+                    }
                     if (cfg.rank) {
                         std::vector<int> idx(n_vd);
                         for (int i = 0; i < n_vd; ++i) idx[i] = i;
@@ -833,6 +850,13 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 bonus = t;
                 break;
             }
+            for (int i = 0; fddump && used_mtp && i <= n_acc && i < (int) dd_rec.size(); ++i) {
+                const int32_t hdr[2] = { i, (int32_t) (i < n_acc ? d[i] : bonus) };
+                fwrite(hdr, sizeof(hdr), 1, fddump);
+                fwrite(dd_rec[i].top.data(), sizeof(int32_t), 8, fddump);
+                fwrite(dd_rec[i].lg.data(), sizeof(float), 8, fddump);
+                fwrite(dd_rec[i].h.data(), sizeof(float), n_hc, fddump);
+            }
             // rank of the true token among the MTP candidates, at each position up to the first miss
             for (int i = 0; cfg.rank && used_mtp && i <= n_acc && i < n_draft; ++i) {
                 const llama_token truth = i < n_acc ? d[i] : bonus;
@@ -894,6 +918,10 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         }
         LOG("\n--- output (%zu tokens) ---\n%s\n---\n", out.size(), text.c_str());
         LOG("cascade: prompt %zu tokens %s: %.1f ms (%.1f t/s)\n", prompt.size(), cfg.pipe ? "pipelined" : "one stage after the other", ms_prompt, 1000.0*prompt.size()/ms_prompt);
+        if (fddump) {
+            fclose(fddump);
+            fddump = nullptr;
+        }
         LOG("cascade: MTP generation: %d tokens in %d steps, %.2f tokens/step, %.1f t/s (%.2f ms/step: draft %.2f, verify %.2f, accept+rollback %.2f)\n",
             n_new, n_steps, (double) n_new/n_steps, 1000.0*n_new/ms_gen, ms_gen/n_steps, ms_draft/n_steps, ms_verify/n_steps, ms_fix/n_steps);
         std::string hist_s;
@@ -1160,6 +1188,7 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
         else if (k == "nseq")    cfg.nseq    = std::stoi(v);
         else if (k == "suffix") cfg.suffix = std::stoi(v);
         else if (k == "rank")   cfg.rank   = v != "0";
+        else if (k == "ddump")  cfg.ddump  = v;
         else if (k == "dump")   cfg.dump   = v;
         else if (k == "dvocab") cfg.draft_vocab = std::stoi(v);
         else if (k == "temp")   cfg.temp  = std::stof(v);
