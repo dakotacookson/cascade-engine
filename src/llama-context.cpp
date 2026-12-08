@@ -4753,6 +4753,18 @@ bool llama_cascade_rs_save(llama_context * ctx, llama_seq_id seq_src, llama_seq_
     return true;
 }
 
+bool llama_cascade_kv_rm(llama_context * ctx, llama_seq_id seq, llama_pos p0) {
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    if (!hyb) {
+        LLAMA_LOG_ERROR("%s: the memory is not hybrid\n", __func__);
+        return false;
+    }
+    if (auto * hidx = dynamic_cast<llama_memory_hybrid_idx *>(hyb)) {
+        return hidx->seq_rm_kv(seq, p0, -1);
+    }
+    return hyb->get_mem_attn()->seq_rm(seq, p0, -1);
+}
+
 bool llama_cascade_rs_restore(llama_context * ctx, llama_seq_id seq, llama_seq_id seq_saved, llama_pos p0) {
     auto * hyb = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
     if (!hyb) {

@@ -25,7 +25,8 @@ def post(body, stream=False) -> Any:
 
 
 def wait_ready():
-    while True:
+    t0 = time.time()
+    while time.time() - t0 < 1200:
         try:
             with urllib.request.urlopen(URL + "/health", timeout=5) as r:
                 if r.status == 200:
@@ -33,6 +34,7 @@ def wait_ready():
         except Exception:
             pass
         time.sleep(2)
+    sys.exit("server not ready after 20 minutes")
 
 
 def chat(msgs, temp=0.0, n=96, **kw):

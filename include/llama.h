@@ -614,6 +614,8 @@ extern "C" {
     // restore: seq drops its attention/indexer entries from p0 on and takes the recurrent state saved in seq_saved.
     LLAMA_API bool llama_cascade_rs_save   (struct llama_context * ctx, llama_seq_id seq_src, llama_seq_id seq_dst);
     LLAMA_API bool llama_cascade_rs_restore(struct llama_context * ctx, llama_seq_id seq, llama_seq_id seq_saved, llama_pos p0);
+    // drop the attention (and indexer) cache of seq from p0 on, the recurrent state is left as it is
+    LLAMA_API bool llama_cascade_kv_rm(struct llama_context * ctx, llama_seq_id seq, llama_pos p0);
 
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
