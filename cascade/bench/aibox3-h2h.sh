@@ -1,7 +1,8 @@
 #!/bin/bash
 # aibox3: stock llama-server (the aibox1 baseline commit) vs llama-cascade-server, same box flags, MTP 2, temp 1.
 # Logs every GPU's temperature, SM clock and throttle reasons each second; waits for the P100 to cool between runs.
-# usage: cascade/bench/aibox3-h2h.sh [ctx]      (default 262144; 131072 skips the 240K prompt)
+# usage: [TS=3,8,4] cascade/bench/aibox3-h2h.sh [ctx]   (default 262144; 131072 skips the 240K prompt;
+#        TS overrides the box tensor split for both servers)
 set -u
 cd ~/cascade-engine
 source cascade/bench/box_common.sh
@@ -43,8 +44,9 @@ serve() { # label binary port [extra args]
   local label=$1 bin=$2 port=$3; shift 3
   local log=$L/server-aibox3-$label-$TAG.log
   cool
-  echo "===== $label: $bin ctx $CTX"
-  nohup "$bin" "${COMMON[@]}" "${SPEC[@]}" --ctx-size $CTX --host 127.0.0.1 --port $port "$@" > $log 2>&1 &
+  echo "===== $label: $bin ctx $CTX split ${TS:-box default}"
+  local ts=(); [ -n "${TS:-}" ] && ts=(--tensor-split "$TS")
+  nohup "$bin" "${COMMON[@]}" "${SPEC[@]}" "${ts[@]}" --ctx-size $CTX --host 127.0.0.1 --port $port "$@" > $log 2>&1 &
   PID=$!
   timeout 7200 python3 cascade/bench/bench-server.py $port aibox3-$label-$TAG || echo "BENCH FAILED: $label (see $log)"
   grep -E "CUDA error|out of memory|failed to allocate" $log | head -3
