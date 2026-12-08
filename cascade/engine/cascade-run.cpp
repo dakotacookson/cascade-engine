@@ -241,7 +241,8 @@ struct test_cfg {
     bool        cascade = false; // generation cascade: front stages run ahead on the MTP guess while the last stage checks
     bool        rank    = false; // log where the true token ranks among the MTP's top 4 (costs a vocab sort per draft)
     int         suffix  = 0;
-    std::string dump;            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
+    std::string dump;
+    int         draft_vocab = 0; // > 0: the MTP head scores only the first N token ids            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
     int         n_gen = 64;
     std::string prompt;
     std::string name;
@@ -268,7 +269,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     const int n_vocab = llama_vocab_n_tokens(vocab);
     const int32_t n_hc = llama_cascade_n_hc(model);
     const int n_layer = llama_model_n_layer(model);
-    LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, cascade %d, suffix %d, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.cascade, cfg.suffix, cfg.n_gen);
+    LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, cascade %d, suffix %d, dvocab %d, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.cascade, cfg.suffix, cfg.draft_vocab, cfg.n_gen);
     setenv("CASCADE_PLE_HOST", cfg.ple_host ? "1" : "0", 1);
 
     std::vector<int> bounds = {0};
@@ -384,6 +385,11 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         {
             llama_context_params c = cp;
             c.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            if (cfg.draft_vocab > 0) {
+                setenv("CASCADE_DRAFT_VOCAB", std::to_string(cfg.draft_vocab).c_str(), 1);
+            } else {
+                unsetenv("CASCADE_DRAFT_VOCAB");
+            }
             c.n_rs_seq = 0;
             // at 262K the MTP layer's prompt compute buffer at ubatch 1024 (1.5 GiB) does not fit next to the last stage
             c.n_ubatch = std::min<uint32_t>(c.n_ubatch, 256);
@@ -396,6 +402,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         }
         struct mtp_guard_t { llama_context * c; ~mtp_guard_t() { llama_free(c); } } mtp_guard{m.ctx};
         m.n_embd = n_hc;
+        const int n_vd = cfg.draft_vocab > 0 ? std::min(cfg.draft_vocab, n_vocab) : n_vocab; // draft argmax range
         m.zero.assign(n_hc, 0.0f);
 
         // prompt: the MTP head sees each prompt token with the target row of the token before it
@@ -504,7 +511,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                     const auto t1 = clk::now();
                     ok_b = mtp_feed(m, {x}, p, {h_prev.data()}, true);
                     if (ok_b) {
-                        guess = argmax(llama_get_logits_ith(m.ctx, -1), n_vocab);
+                        guess = argmax(llama_get_logits_ith(m.ctx, -1), n_vd);
                         for (int s = 0; s + 1 < n_st; ++s) {
                             llama_cascade_rs_save(st[s].ctx, 0, 1);
                         }
@@ -628,12 +635,12 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 for (int k = 0; k < n_draft; ++k) {
                     const float * lg = llama_get_logits_ith(m.ctx, -1);
                     if (cfg.rank) {
-                        std::vector<int> idx(n_vocab);
-                        for (int i = 0; i < n_vocab; ++i) idx[i] = i;
+                        std::vector<int> idx(n_vd);
+                        for (int i = 0; i < n_vd; ++i) idx[i] = i;
                         std::partial_sort(idx.begin(), idx.begin() + 4, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
                         cands[k].assign(idx.begin(), idx.begin() + 4);
                     }
-                    const llama_token t = argmax(lg, n_vocab);
+                    const llama_token t = argmax(lg, n_vd);
                     d.push_back(t);
                     if (k + 1 == n_draft) {
                         break;
@@ -966,6 +973,7 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
         else if (k == "suffix") cfg.suffix = std::stoi(v);
         else if (k == "rank")   cfg.rank   = v != "0";
         else if (k == "dump")   cfg.dump   = v;
+        else if (k == "dvocab") cfg.draft_vocab = std::stoi(v);
         else if (k == "n")      cfg.n_gen = std::stoi(v);
         else if (k == "name")   cfg.name  = v;
         else if (k == "prompt") {

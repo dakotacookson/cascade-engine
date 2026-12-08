@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -739,7 +740,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // CASCADE_DRAFT_VOCAB=K: score only the first K token ids (a view of the head, no copy). The drafts only guess;
+    // the target model checks them, so the output does not change, only how often a guess is right.
+    ggml_tensor * w_out = model.output;
+    if (const char * dv = getenv("CASCADE_DRAFT_VOCAB")) {
+        const int64_t k = atoll(dv);
+        if (k > 0 && k < model.output->ne[1]) {
+            w_out = ggml_view_2d(ctx0, model.output, model.output->ne[0], k, model.output->nb[1], 0);
+        }
+    }
+    cur = build_lora_mm(w_out, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
