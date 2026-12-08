@@ -76,9 +76,9 @@ struct engine {
     std::vector<llama_token> mem;    // tokens in the stage memory (seq 0), by position
     std::vector<float>       h_last; // target hidden row of mem.back(), for the next MTP entry
     struct ckpt {
-        llama_seq_id seq;
         llama_pos    pos = -1; // recurrent state after tokens [0, pos), -1 = empty
         std::vector<float> h;  // hidden row of token pos - 1
+        std::vector<std::vector<uint8_t>> rs; // recurrent state of each stage, in host memory
     };
     std::vector<ckpt> ck;
 
@@ -128,8 +128,8 @@ struct engine {
         }
 
         llama_context_params cp = common_context_params_to_llama(params);
-        cp.n_seq_max  = 1 + 2; // seq 0 and two checkpoint sequences (recurrent state only)
-        cp.kv_unified = true;
+        // one sequence: checkpoints go to host memory, extra sequences would double the compute buffers at 262K
+        cp.n_seq_max  = 1;
         n_ctx    = cp.n_ctx;
         n_ubatch = (int) cp.n_ubatch;
 
@@ -154,7 +154,7 @@ struct engine {
         }
         last = st.back().ctx;
         n_ctx = llama_n_ctx(last);
-        ck = {{1}, {2}};
+        ck.resize(2);
 
         if (n_draft > 0) {
             llama_set_embeddings_nextn(last, true, /*masked*/ false);
@@ -163,7 +163,7 @@ struct engine {
             c.n_seq_max  = 1;
             c.kv_unified = false;
             c.n_rs_seq   = 0;
-            c.n_ubatch   = std::min<uint32_t>(c.n_ubatch, 256); // the MTP prompt compute buffer must fit next to the last stage
+            c.n_ubatch   = std::min<uint32_t>(c.n_ubatch, (uint32_t) env_int("CASCADE_MTP_UBATCH", 64)); // its compute buffer must fit next to the last stage at 262K
             const int dv = env_int("CASCADE_DRAFT_VOCAB", 65536); // ids < 64K hold about 97.5% of real text, the draft head is half the cost
             setenv("CASCADE_DRAFT_VOCAB", std::to_string(dv).c_str(), 1);
             m.ctx = llama_init_from_model(model, c);
@@ -219,8 +219,10 @@ struct engine {
         if (best >= 0) {
             const llama_pos p0 = ck[best].pos;
             bool ok = true;
-            for (auto & s : st) {
-                ok = ok && llama_cascade_rs_restore(s.ctx, 0, ck[best].seq, p0);
+            for (size_t i = 0; i < st.size() && ok; ++i) {
+                const auto & b = ck[best].rs[i];
+                ok = llama_cascade_kv_rm(st[i].ctx, 0, p0) &&
+                     llama_state_seq_set_data_ext(st[i].ctx, b.data(), b.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == b.size();
             }
             if (ok && m.ctx) {
                 ok = llama_memory_seq_rm(llama_get_memory(m.ctx), 0, p0, -1);
@@ -254,8 +256,11 @@ struct engine {
                 slot = &c;
             }
         }
-        for (auto & s : st) {
-            llama_cascade_rs_save(s.ctx, 0, slot->seq);
+        slot->rs.resize(st.size());
+        for (size_t i = 0; i < st.size(); ++i) {
+            auto & b = slot->rs[i];
+            b.resize(llama_state_seq_get_size_ext(st[i].ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+            b.resize(llama_state_seq_get_data_ext(st[i].ctx, b.data(), b.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
         }
         slot->pos = pos;
         slot->h   = h;

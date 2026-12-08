@@ -22,6 +22,7 @@ struct test_cfg {
     bool        ple_host = false; // gather the engram rows on the host, no CPU split in the graph
     int         mtp   = 0;     // > 0: speculative generation with this many MTP drafts per step
     bool        cascade = false; // generation cascade: front stages run ahead on the MTP guess while the last stage checks
+    int         nseq    = 0;     // > 0: every stage gets this many sequences in a unified cache (overhead check)
     bool        pgen    = false; // pipelined generation: each stage works on a different token, the front stages on MTP guesses
     bool        rank    = false; // log where the true token ranks among the MTP's top 4 (costs a vocab sort per draft)
     int         suffix  = 0;     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
@@ -117,6 +118,10 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         c.cascade_out_topk = i + 2 == bounds.size() ? out_k : 0;
         if (cfg.mtp > 0 || cfg.suffix > 0) {
             c.n_rs_seq = std::max(cfg.mtp, cfg.suffix); // roll back up to the longest draft
+        }
+        if (cfg.nseq > 0) {
+            c.n_seq_max  = cfg.nseq;
+            c.kv_unified = true;
         }
         if (cfg.pgen && s.il_end >= 0 && s.il_end < n_layer) {
             // front stages: seq 1..4 hold the recurrent state saved before each token, by position % 4
@@ -1152,6 +1157,7 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
         else if (k == "mtp")    cfg.mtp   = std::stoi(v);
         else if (k == "cascade") cfg.cascade = v != "0";
         else if (k == "pgen")    cfg.pgen    = v != "0";
+        else if (k == "nseq")    cfg.nseq    = std::stoi(v);
         else if (k == "suffix") cfg.suffix = std::stoi(v);
         else if (k == "rank")   cfg.rank   = v != "0";
         else if (k == "dump")   cfg.dump   = v;
@@ -1240,6 +1246,7 @@ int main(int argc, char ** argv) {
     cfg.pipe   = env_on("CASCADE_PIPE");
     cfg.early  = env_on("CASCADE_EARLY");
     cfg.ple_host = env_on("CASCADE_PLE_HOST");
+    cfg.nseq   = getenv("CASCADE_NSEQ") ? atoi(getenv("CASCADE_NSEQ")) : 0;
     cfg.n_gen  = params.n_predict > 0 ? params.n_predict : 64;
     cfg.prompt = params.prompt;
     cfg.name   = "cli";
