@@ -207,6 +207,11 @@ public:
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+    // kpool_linear() only: the graph builds pool_mask and pool_idxs itself from lin_nv (F32 [1, n_tokens], visible
+    // pools per token) and lin_thr (F32 [1], kpool times the real pool count), nothing here scales with the pool count
+    void set_input_kpool_linear(ggml_tensor * lin_nv, ggml_tensor * lin_thr, ggml_tensor * tail_idxs,
+                                ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                                const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;
