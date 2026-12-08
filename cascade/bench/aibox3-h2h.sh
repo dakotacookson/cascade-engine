@@ -54,11 +54,15 @@ serve() { # label binary port [extra args]
 }
 stop() { kill -TERM $PID 2>/dev/null; sleep 15; kill -KILL $PID 2>/dev/null; sleep 5; }
 
-serve stock "$STOCK" 47411; stop; aborted
-serve cascade build/bin/llama-cascade-server 47410; aborted
-cool; aborted
-timeout 3000 python3 cascade/engine/serve-test.py 47410 || echo "SERVER CHECKS FAILED"
-stop; aborted
+# after each bench: the reasoning sanity check and the server checks, on stock too as the control
+checks() { # label port
+  cool; aborted
+  timeout 1800 python3 cascade/bench/sanity-reason.py $2 aibox3-$1-$TAG || echo "SANITY FAILED: $1"
+  aborted
+  timeout 3000 python3 cascade/engine/serve-test.py $2 || echo "SERVER CHECKS FAILED: $1"
+}
+serve stock "$STOCK" 47411; aborted; checks stock 47411; stop; aborted
+serve cascade build/bin/llama-cascade-server 47410; aborted; checks cascade 47410; stop; aborted
 echo "max temperature per GPU, and seconds with any throttle reason other than idle:"
 awk -F', ' '{n=$3; t=$4+0; if (t>mx[n]) mx[n]=t; if ($9 != "0x0000000000000000" && $9 != "0x0000000000000001") th[n]++} END{for (k in mx) printf "  %-28s max %d C, throttled %d s\n", k, mx[k], th[k]}' $L/thermal-aibox3-$TAG.csv
 echo AIBOX3-H2H-DONE
