@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
@@ -350,6 +351,9 @@ struct llama_memory_hybrid_idx::kpool_layout {
 
         // Where the pool scan stopped, so an append resumes instead of starting over.
         size_t j_next = 0;
+
+        // leading pools whose rep is cell i*kpool + kpool - 1 of stream 0
+        uint32_t n_lin = 0;
     };
 
     std::array<seq, LLAMA_MAX_SEQ> seqs;
@@ -482,6 +486,15 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             }
         }
         sq.j_next = j;
+
+        sq.n_lin = std::min<uint32_t>(sq.n_lin, (uint32_t) sq.pools.size());
+        if (!keep) {
+            sq.n_lin = 0;
+        }
+        while (sq.n_lin < sq.pools.size() && sq.strm == 0 &&
+               sq.cells[sq.pools[sq.n_lin] + kpool - 1].second == sq.n_lin*kpool + kpool - 1) {
+            ++sq.n_lin;
+        }
 
         lay.n_pool_real += (uint32_t) sq.pools.size();
     }
@@ -619,6 +632,11 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, idxs);
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::view_pooled(int64_t n_pool, int64_t kpool) const {
+    GGML_ASSERT(n_pool*kpool <= pooled->ne[1]);
+    return ggml_view_3d(ctx, pooled, pooled->ne[0], 1, n_pool, pooled->nb[1], kpool*pooled->nb[1], (kpool - 1)*pooled->nb[1]);
+}
+
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
@@ -751,6 +769,25 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
     return kpool_pad(kpool_cur().n_pool_ub);
+}
+
+bool llama_memory_hybrid_idx_context::kpool_linear() const {
+    static const bool enabled = [] {
+        const char * e = getenv("CASCADE_KPOOL_VIEW");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!enabled || !kpool_st) {
+        return false;
+    }
+    const auto & lay = mem->kpool_layout_get();
+    const auto & st  = kpool_cur();
+    // every pool scored is one of seq 0, in order, and the padded rows stay inside the cache
+    if (lay.seqs[0].n_lin != lay.seqs[0].pools.size() || st.n_pool_ub != lay.seqs[0].pools.size() ||
+        st.n_pool_real != st.n_pool_ub) {
+        return false;
+    }
+    const auto * idx = mem->get_mem_idx();
+    return idx->get_n_stream() == 1 && (uint64_t) get_n_kpool()*mem->get_kpool() <= idx->get_size();
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
