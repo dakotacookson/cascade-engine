@@ -158,6 +158,21 @@ Graph reuse works (254 of 256). The k-pool input fill costs 0.41 ms per card (0.
 on cards 1 and 2 rises from 0.16 / 0.14 ms at 16K to 1.68 / 0.91 ms at 240K. At 30K CUDA graphs are reused cleanly;
 a 240K debug run is next.
 
+**k-pool tables built on the GPU** (`CASCADE_KPOOL_GPU`, default on, linear layout only): the host no longer fills
+and uploads index and mask tables over every pool each token (~1.5 MB per stage per token at 240K). Cards 1 and 2 sit
+on PCIe x1 and x2 links, which is why their launch time grew with context. Exact: bit-identical logits at 30K (64
+steps) and 240K (32 steps), greedy vs stock PASS, MTP accept counts unchanged.
+
+| test (harness) | before | after | stock server |
+|---|---|---|---|
+| plain 120K | 53.7 | **66.8** (+24%) | |
+| MTP 2 120K | 75.4 | **84.2** (+12%) | 66.6 |
+| plain 240K | 50.6 | **62.3** (+23%) | |
+| MTP 2 240K | 56.2 | **68.8** (+22%) | 49.2 |
+
+Host time per card per token at 240K: inputs 0.44 / 0.41 / 0.42 -> 0.011 / 0.002 / 0.002 ms, launch 0.19 / 1.68 /
+0.92 -> 0.10 / 0.15 / 0.12 ms.
+
 **Guess hit rates at temp 1** (true token in MTP top N, earlier guesses right):
 
 | prompt | 1 ahead top 1 / top 3 | 2 ahead top 1 / top 3 / top 4 | 3 ahead top 3 |
