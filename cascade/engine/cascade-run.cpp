@@ -340,6 +340,7 @@ struct test_cfg {
     float       top_p = 0.95f;
     uint32_t    seed  = 1234;
     bool        gpu_topk = false;
+    bool        spec_cost  = false; // pick the draft count per step from measured cost and acceptance, 0 drafts allowed (Strata's STRATA_SPEC_COST)
     float       spec_min_p = 0.0f; // > 0: draft a further token only while the MTP head was this sure of the last one (Strata's --spec-min-p) // the last stage picks the top k on the GPU, only k scores and ids come back            // plain generation: write "step token hash-of-all-logits" lines here (bitwise compare across runs)     // > 0: when the recent text repeats earlier text, draft up to this many tokens by copying it
     int         n_gen = 64;
     std::string prompt;
@@ -367,7 +368,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     const int n_vocab = llama_vocab_n_tokens(vocab);
     const int32_t n_hc = llama_cascade_n_hc(model);
     const int n_layer = llama_model_n_layer(model);
-    LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, cascade %d, suffix %d, dvocab %d, temp %.2f top-k %d top-p %.2f seed %u, gpu_topk %d, min_p %.2f, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.cascade, cfg.suffix, cfg.draft_vocab, cfg.temp, cfg.top_k, cfg.top_p, cfg.seed, cfg.gpu_topk, cfg.spec_min_p, cfg.n_gen);
+    LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, cascade %d, suffix %d, dvocab %d, temp %.2f top-k %d top-p %.2f seed %u, gpu_topk %d, min_p %.2f, cost %d, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.cascade, cfg.suffix, cfg.draft_vocab, cfg.temp, cfg.top_k, cfg.top_p, cfg.seed, cfg.gpu_topk, cfg.spec_min_p, cfg.spec_cost, cfg.n_gen);
     setenv("CASCADE_PLE_HOST", cfg.ple_host ? "1" : "0", 1);
 
     std::vector<int> bounds = {0};
@@ -721,6 +722,41 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         hist.push_back(x);
         int n_suffix_steps = 0, n_suffix_acc = 0;
         int n_short = 0; // steps where min_p stopped drafting early
+        // cost-aware window: running estimates of P(draft i right | earlier ones right), ms per draft, verify ms per window
+        std::vector<double> est_acc(n_draft, 0.7);
+        std::vector<double> est_verify(n_draft + 1, -1.0);
+        double est_draft = -1.0;
+        std::vector<int> k_hist(n_draft + 1, 0);
+        const auto choose_k = [&](int step) {
+            if (!cfg.spec_cost) {
+                return n_draft;
+            }
+            // try every window size early on, and window 1 now and then so the estimates stay fresh
+            for (int k = 0; k <= n_draft; ++k) {
+                if (est_verify[k] < 0) {
+                    return k;
+                }
+            }
+            if (step % 16 == 0) {
+                return std::max(1, n_draft);
+            }
+            int best = 0;
+            double best_rate = 0;
+            double expect = 1, run = 1;
+            for (int k = 0; k <= n_draft; ++k) {
+                if (k > 0) {
+                    run *= est_acc[k - 1];
+                    expect += run;
+                }
+                const double ms = est_verify[k] + k*est_draft;
+                if (ms > 0 && expect/ms > best_rate) {
+                    best_rate = expect/ms;
+                    best = k;
+                }
+            }
+            return best;
+        };
+        const auto ema = [](double & v, double x) { v = v < 0 ? x : 0.85*v + 0.15*x; };
         double ms_draft = 0, ms_verify = 0, ms_fix = 0;
         for (auto & s : st) {
             s.ms = 0;
@@ -734,7 +770,9 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             if (cfg.suffix > 0) {
                 d = suffix_draft(hist, cfg.suffix);
             }
-            if (d.empty() && cfg.mtp > 0) {
+            const int k_step = choose_k(n_steps);
+            k_hist[k_step]++;
+            if (d.empty() && cfg.mtp > 0 && k_step > 0) {
                 used_mtp = true;
                 std::vector<const float *> hp;
                 for (auto & h : pend_h) {
@@ -746,7 +784,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 pend_tok.clear();
                 pend_h.clear();
                 cands.assign(n_draft, {});
-                for (int k = 0; k < n_draft; ++k) {
+                for (int k = 0; k < k_step; ++k) {
                     const float * lg = llama_get_logits_ith(m.ctx, -1);
                     if (cfg.rank) {
                         std::vector<int> idx(n_vd);
@@ -756,7 +794,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                     }
                     const llama_token t = argmax(lg, n_vd);
                     d.push_back(t);
-                    if (k + 1 == n_draft) {
+                    if (k + 1 == k_step) {
                         break;
                     }
                     if (cfg.spec_min_p > 0.0f) {
@@ -778,7 +816,11 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 // drop the entries built on the MTP head's own rows, they are redone with target rows
                 llama_memory_seq_rm(llama_get_memory(m.ctx), 0, p + 1, -1);
             }
-            ms_draft += ms_since(t1);
+            const double ms_d = ms_since(t1);
+            ms_draft += ms_d;
+            if (used_mtp && !d.empty()) {
+                ema(est_draft, ms_d/d.size());
+            }
 
             // verify [x, d...] in one pass through the stages
             t1 = clk::now();
@@ -787,7 +829,11 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             if (!chain_decode(st, vt, p, n_ubatch, n_hc, /*all_out*/ true)) {
                 return 1;
             }
-            ms_verify += ms_since(t1);
+            const double ms_v = ms_since(t1);
+            ms_verify += ms_v;
+            if ((int) d.size() <= n_draft) {
+                ema(est_verify[d.size()], ms_v);
+            }
 
             t1 = clk::now();
             int n_acc = 0;
@@ -814,6 +860,10 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 }
                 rank[i][r]++;
                 rank[i][5]++;
+            }
+            for (int i = 0; used_mtp && i < n_d && i <= n_acc && i < n_draft; ++i) {
+                double & a = est_acc[i];
+                a = 0.9*a + 0.1*(i < n_acc ? 1.0 : 0.0);
             }
             for (int i = 0; i < n_acc; ++i) {
                 out.push_back(d[i]);
@@ -871,6 +921,13 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         LOG("cascade: accepted drafts per step:%s\n", hist_s.c_str());
         if (cfg.spec_min_p > 0.0f) {
             LOG("cascade: min_p %.2f stopped drafting early on %d of %d steps\n", cfg.spec_min_p, n_short, n_steps);
+        }
+        if (cfg.spec_cost) {
+            std::string kh;
+            for (int k = 0; k <= n_draft; ++k) {
+                kh += " " + std::to_string(k) + ":" + std::to_string(k_hist[k]);
+            }
+            LOG("cascade: cost-aware window, drafts tried per step:%s (est. ms/draft %.2f)\n", kh.c_str(), est_draft);
         }
         for (int i = 0; cfg.rank && i < n_draft; ++i) {
             const double n = (double) std::max<int64_t>(1, rank[i][5]);
@@ -1108,6 +1165,7 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
         else if (k == "seed")   cfg.seed  = (uint32_t) std::stoul(v);
         else if (k == "gpu_topk") cfg.gpu_topk = v != "0";
         else if (k == "min_p")  cfg.spec_min_p = std::stof(v);
+        else if (k == "cost")   cfg.spec_cost  = v != "0";
         else if (k == "n")      cfg.n_gen = std::stoi(v);
         else if (k == "name")   cfg.name  = v;
         else if (k == "prompt") {
