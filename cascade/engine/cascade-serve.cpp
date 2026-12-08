@@ -25,6 +25,7 @@
 #include <cpp-httplib/httplib.h>
 
 #include <csignal>
+#include <cstring>
 #include <ctime>
 #include <memory>
 #include <map>
@@ -723,7 +724,18 @@ static json usage_json(const gen_stats & gs) {
     };
 }
 
+int cascade_stage_main(int argc, char ** argv);
+int cascade_run_main(int argc, char ** argv);
+
 int main(int argc, char ** argv) {
+    // one binary: --cascade-stage runs the remote stage server, --cascade-run runs the test harness
+    if (argc > 1 && (strcmp(argv[1], "--cascade-stage") == 0 || strcmp(argv[1], "--cascade-run") == 0)) {
+        const bool stage = strcmp(argv[1], "--cascade-stage") == 0;
+        std::vector<char *> args(argv, argv + argc);
+        args.erase(args.begin() + 1);
+        args.push_back(nullptr);
+        return stage ? cascade_stage_main(argc - 1, args.data()) : cascade_run_main(argc - 1, args.data());
+    }
     common_params params;
     common_init();
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
