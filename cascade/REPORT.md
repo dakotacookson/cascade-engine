@@ -121,3 +121,26 @@ loading anything larger.
   every step, so it never hit this. Fixed (the values are copied on every reuse). The MTP-off server passes every
   check (72.5 t/s), and the exactness set re-passes after the fix.
 - Farm swap: replace the binary only. The farm script needs no changes. I have not touched any farm config.
+
+## 8. Since the morning report (updated as results land)
+
+**Done and measured:**
+
+| change | result | exact? |
+|---|---|---|
+| indexer reads the pooled keys in place (strided q8_0 view, no per-token gather of every pool) | plain 240K 45.3 -> **50.6 t/s (+12%)**, MTP 2 240K 51.8 -> **56.1 (+8%)**, plain 120K 56.4 -> 59.7, MTP 2 120K **75.7 t/s** (stock: 66.6) | bit-identical logits, 64 steps at 30K; greedy vs stock PASS |
+| MTP-off server crash: stage input read a freed params copy on graph reuse | fixed; MTP-off server passes every check, cached next turn identical to from scratch | yes |
+| speculative sampling on by default in the server | the farm runs the binary without env | yes (exact accept rule) |
+
+**Item 2 of the next-steps list (server MTP slower than the harness at 120K) is answered:** per verify step the server
+costs the same as the harness (32.7 vs 31.3 ms at 120K, 26.6 vs 26.0 at 30K) and the same as stock (32.8 ms). The gap
+was draft acceptance on different prompts, not speed.
+
+**Built, testing now (queue 20/21):** interval prompt checkpoints in the server (every 16K tokens, at most 16, saved by
+each stage right after its chunk so the pipeline never waits), warm-up at load, per-phase host timers
+(`CASCADE_HOST_PROF=1`), guess hit-rate measurements (MTP top-1..4 at 1-3 ahead, early exit after each card), and a
+guess dump plus replay script for a memory-adapted (kNN) guesser (`cascade/tools/knn_draft_sim.py`).
+
+**Plan agreed:** a branching cascade (pipelined decode with 2-3 guessed branches in flight, exact multi-draft
+speculative sampling), fed by an MTP head that adapts to the conversation, with spare boxes supplying guesses instead
+of sitting on the critical path; megakernels later. Go/no-go for the branching cascade: top-3 hit rate at 2 ahead.

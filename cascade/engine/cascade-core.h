@@ -9,6 +9,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <limits>
 #include <array>
 #include <cmath>
 #include <random>
@@ -318,8 +319,10 @@ static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token>
 
 // pipelined prompt: one thread per stage, stage s works on chunk c while stage s+1 works on chunk c-1.
 // Each context is used by its own thread only. The result is the same as chain_decode.
+// on_chunk(s, end): stage s has just decoded toks[0, end), called in its own thread before it goes on (checkpoints)
 static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> & toks, llama_pos pos0, int n_ubatch, int32_t n_hc,
-        const std::function<bool(size_t off, int n)> & on_last = nullptr) {
+        const std::function<bool(size_t off, int n)> & on_last = nullptr,
+        const std::function<void(int s, size_t end)> & on_chunk = nullptr) {
     const int n_st = (int) st.size();
     const int n_chunks = (int) ((toks.size() + n_ubatch - 1)/n_ubatch);
     std::vector<std::vector<std::vector<float>>> out(n_st, std::vector<std::vector<float>>(n_chunks));
@@ -374,6 +377,9 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
                         cv.notify_all();
                         break;
                     }
+                }
+                if (on_chunk) {
+                    on_chunk(s, off + n);
                 }
                 st[s].ms += ms_since(t0);
                 {
