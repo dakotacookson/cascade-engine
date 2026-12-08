@@ -2484,7 +2484,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                if (t_logits->ne[0] == n_vocab) {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                } else {
+                    // a draft head over the first ne[0] token ids (cascade draft vocab): the rest of each row is not written
+                    GGML_ASSERT(t_logits->ne[0] < n_vocab && t_logits->nb[1] == t_logits->ne[0]*sizeof(float));
+                    for (int64_t r = 0; r < n_outputs; ++r) {
+                        ggml_backend_tensor_get_async(backend_res, t_logits, logits_out + r*n_vocab, r*t_logits->nb[1], t_logits->nb[1]);
+                    }
+                }
             }
         }
 
