@@ -9,6 +9,7 @@
 //
 // usage: llama-cascade-run -m model.gguf [llama.cpp flags] -f prompt.txt -n 64
 
+#include "cascade-args.h"
 #include "cascade-core.h"
 
 #include <memory>
@@ -1682,7 +1683,8 @@ static bool parse_test(const std::string & line, test_cfg & cfg) {
 int cascade_run_main(int argc, char ** argv) {
     common_params params;
     common_init();
-    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
+    cascade_args cargs(argc, argv);
+    if (!cargs.ok || !common_params_parse(cargs.argc(), cargs.argv(), params, LLAMA_EXAMPLE_COMMON)) {
         return 1;
     }
     llama_backend_init();

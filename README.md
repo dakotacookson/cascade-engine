@@ -10,9 +10,9 @@ Created by **Dakota Cookson**
 [![License: MIT](https://img.shields.io/badge/license-MIT-555555?style=for-the-badge)](LICENSE)
 [![CUDA](https://img.shields.io/badge/CUDA-RTX%2030%20%7C%2020%20%7C%20P100-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](#the-rig)
 
-[![Decode](https://img.shields.io/badge/decode%20%40%20249K%20context-84%20t%2Fs-2ea043?style=flat-square)](#one-box-256k-window)
+[![Decode](https://img.shields.io/badge/decode%20%40%20249K%20context-91.8%20t%2Fs-2ea043?style=flat-square)](#one-box-256k-window)
 [![Prompt reading](https://img.shields.io/badge/prompt%20reading-2%2C388%20t%2Fs-2ea043?style=flat-square)](#one-box-256k-window)
-[![vs stock](https://img.shields.io/badge/vs%20stock-1.7x%20decode%20%7C%202.6x%20prompt-8957e5?style=flat-square)](#one-box-256k-window)
+[![vs stock](https://img.shields.io/badge/vs%20stock-1.9x%20decode%20%7C%202.6x%20prompt-8957e5?style=flat-square)](#one-box-256k-window)
 [![Two boxes](https://img.shields.io/badge/two%20boxes%20vs%20stock%20RPC-18x%20prompt%20%7C%205x%20decode-8957e5?style=flat-square)](#two-boxes-32k-window)
 
 <sub>Cascade Engine, by Dakota Cookson, is a fork of <a href="https://github.com/ggml-org/llama.cpp"><b>llama.cpp</b></a> by Georgi Gerganov and the ggml-org contributors.<br>Everything here stands on their work; see <a href="#built-on-llamacpp">Built on llama.cpp</a>.</sub>
@@ -35,10 +35,10 @@ Created by **Dakota Cookson**
 <tr>
 <td width="33%" valign="top">
 
-### 84 t/s at 249K
+### 91.8 t/s at 249K
 
 Decode speed with the context almost full, through the HTTP server, on 3080 Ti + 2x 3060.
-**1.7x** the stock build.
+**1.9x** the stock build.
 
 </td>
 <td width="33%" valign="top">
@@ -90,28 +90,32 @@ Every number comes from real runs on the hardware below, through the server, the
 ```mermaid
 xychart-beta
     title "Decode with a ~249K-token prompt (tokens/s, higher is better)"
-    x-axis ["stock llama.cpp", "Cascade q8_0", "Cascade q4_0"]
+    x-axis ["stock llama.cpp", "Cascade q8_0", "Cascade q4_0", "Cascade q8_0 + GPU top-k"]
     y-axis "tokens/s" 0 --> 100
-    bar [49.2, 84.4, 84.5]
+    bar [49.2, 84.4, 84.5, 91.8]
 ```
 
 ```mermaid
 xychart-beta
     title "Prompt reading, ~249K-token prompt (tokens/s, higher is better)"
-    x-axis ["stock llama.cpp", "Cascade q8_0", "Cascade q4_0"]
+    x-axis ["stock llama.cpp", "Cascade q8_0", "Cascade q4_0", "Cascade q8_0 + GPU top-k"]
     y-axis "tokens/s" 0 --> 2500
-    bar [865, 2238, 2388]
+    bar [865, 2238, 2388, 2246]
 ```
 
-| ~249K-token prompt | stock llama.cpp | **Cascade, KV q8_0** | **Cascade, KV q4_0** |
-|:---|---:|---:|---:|
-| Prompt reading | 865 t/s <sup>1</sup> | 2,238 t/s | **2,388 t/s** |
-| Decode | 49.2 t/s | 84.2 to 84.4 t/s | **84.5 t/s** |
-| Next turn on the same chat | 52.3 t/s | **88.9 t/s** | 83.1 t/s |
-| Time to start that next reply | | **0.3 s** | **0.3 s** |
-| Peak VRAM per card | | 10.6 / 9.7 / 11.2 GB | 11.2 / 9.0 / 9.5 GB |
+| ~249K-token prompt | stock llama.cpp | **Cascade, KV q8_0** | **Cascade, KV q4_0** | **Cascade, KV q8_0 + GPU top-k** |
+|:---|---:|---:|---:|---:|
+| Prompt reading | 865 t/s <sup>1</sup> | 2,238 t/s | **2,388 t/s** | 2,246 t/s |
+| Decode | 49.2 t/s | 84.2 to 84.4 t/s | 84.5 t/s | **91.8 t/s** |
+| Next turn on the same chat | 52.3 t/s | 88.9 t/s | 83.1 t/s | **88.9 t/s** |
+| Time to start that next reply | | **0.3 s** | **0.3 s** | |
+| Peak VRAM per card | | 10.6 / 9.7 / 11.2 GB | 11.2 / 9.0 / 9.5 GB | |
 
 <sup>1</sup> Half of stock's prompt was already cached from the previous request; Cascade read all 249K from scratch.
+
+**GPU top-k** (now the default) has the last card pick the 64 best candidates per token itself, so only those cross
+PCIe instead of the full 248K-entry logit row. Same replies, token for token; decode at 249K goes from about 84 to
+**91.8 t/s** (1.9x stock).
 
 Live through the farm's API gateway (key auth, llama-swap, the farm's generated start script) the same prompt runs at
 **83.1 t/s decode and 2,195 t/s prompt reading**, and **84.8 t/s** on the next turn.
@@ -143,6 +147,29 @@ xychart-beta
 | Next turn on the 30K chat | 48.5 t/s | **63.0 t/s** | 1.3x |
 | Short prompt, code | 69.9 t/s | **72.4 t/s** | 1.04x |
 
+#### Two boxes, 256K window (current build)
+
+Since the table above, the second box's layout was fixed (each card now holds the KV cache of the layers it runs,
+instead of a split that sent every layer's attention across cards) and the P100 kernels below were added. Same two
+machines, layers 18-32 on the second box, 256K window:
+
+| | before (old layout) | **now** |
+|:---|---:|---:|
+| 30K prompt: prompt reading | 634 t/s | **1,001 t/s** |
+| 30K prompt: decode | 30.5 t/s | **68.2 t/s** (2.2x) |
+| Short prompt, code | 52 to 54 t/s | **76.8 t/s** |
+| Short prompt, prose | 52 t/s | **66.7 t/s** |
+| ~249K prompt: prompt reading | not run <sup>2</sup> | **537 t/s** (7.7 min) |
+| ~249K prompt: decode | not run <sup>2</sup> | **51.1 t/s** |
+| Next turn on the 249K chat | not run <sup>2</sup> | **52.4 t/s** |
+| 512K window, ~498K prompt: decode | | **41.7 t/s** |
+| 512K window, ~498K prompt: prompt reading | | **347 t/s** (24 min) |
+| Next turn on the 498K chat | | **42.7 t/s** |
+| Second box's compute per step at 30K | 51.2 ms | **13.7 ms** |
+
+<sup>2</sup> At 51 ms a step on the second box already at 30K, the old layout would have taken hours at 249K.
+Stock RPC was not run at 256K.
+
 **Why the gap is so large:** stock RPC splits the model op by op and pays a network round trip for many of those
 ops. Cascade gives each machine whole layers and its own KV cache, so the only traffic is one 32 KB hidden state per
 token per boundary: **2.1 ms per step, flat at any context length.**
@@ -162,13 +189,53 @@ One generated token, 15 layers on the second box, short context:
 | Stage 2, output head, MTP | aibox1: 3060 | 33-39 | 6.7 ms |
 | Draft and sampling | aibox1 | | 3.8 ms |
 
-Per layer, aibox3 takes **about 1.3 ms against 0.4 ms on aibox1: 3.4x slower.** The bottleneck is the second box's
-cards, not the network. The Tesla P100 (Pascal, sm_60) has no fast int8 dot-product instruction, which the quantized
-kernels rely on, and the 2060s are a generation behind the 3060s.
+Per layer, aibox3 took **about 1.3 ms against 0.4 ms on aibox1: 3.4x slower.** Most of that turned out to be the
+layout: the weights of each layer sat on one card and its KV cache on another, so the graph split at every layer.
+With each card holding its own layers' cache (`--cascade-gpu-layers`) the second box's 15 layers take **12.9 ms
+instead of 19.8 ms** at short context and 13.7 instead of 51 ms at 30K.
 
-So today **two boxes are for capacity, not speed**: aibox1 alone at 84 t/s beats any two-box layout, and two boxes
-are how the model reaches 512K. Long-context two-box runs were measured before the q4_0 fix and are being redone, so
-they are left out.
+Two boxes are still **for capacity, not speed**: every layer moved to slower cards adds its time to each step, so
+aibox1 alone (91.8 t/s at 249K) beats any two-box layout (51.1 t/s). Two boxes are how the model reaches 512K.
+
+</details>
+
+### Older cards: the Tesla P100
+
+The second box has a Tesla P100 (Pascal, sm_60, 2016). It has no int8 dot-product instruction, which llama.cpp's
+quantized matrix-vector kernels rely on, but it does have full-rate FP16. Cascade includes **qr0n's GP100 FP16
+matrix-vector kernels** ([qr0n/p100-llama-cpp](https://github.com/qr0n/p100-llama-cpp), MIT), which run only on a
+P100: every other card's code is unchanged (checked: token-identical replies on the RTX 30 box before and after).
+
+| P100 alone, 4096 x 14336 matrix, 3 tokens per step | llama.cpp kernel | **GP100 kernel** | |
+|:---|---:|---:|:---:|
+| Q8_0 | 239 us | **157 us** | 1.5x |
+| Q4_K | 230 us | **105 us** | 2.2x |
+| Q6_K | 254 us | **176 us** | 1.4x |
+| IQ4_XS | 183 us | **168 us** | 1.1x |
+| Correctness against the CPU (Q8_0, Q4_K, IQ4_XS, Q6_K) | | **121 / 121 pass** | |
+
+In the full model the gain is smaller: **the P100's share of each step went from 15.4 to 15.0 ms (2.7%)**, because
+this model's dense matrices are small (hidden size 2048) and its MoE experts, a quarter of the P100's time, are not
+covered yet. CUDA graphs on Pascal (`--cuda-graphs-pascal on`) are safe here (identical replies) and add about 1%.
+The fix that mattered on that box was the layout above.
+
+<details>
+<summary><b>P100 measurements, second box alone (2060 SUPER + P100 + 2060), 256K window, KV f16</b></summary>
+
+<br>
+
+| | P100 kernels off | **P100 kernels on** |
+|:---|---:|---:|
+| P100 share of a step, short context | 15.41 ms | **15.06 ms** |
+| P100 share of a step, at 249K | 31.75 ms | **31.22 ms** |
+| 30K prompt: prompt reading | 859 t/s | 858 t/s |
+| ~249K prompt: prompt reading | 302 t/s | 301 t/s |
+| ~249K prompt: decode | 41.9 t/s | 41.4 t/s <sup>3</sup> |
+
+<sup>3</sup> Decode tokens per second also depend on how many drafted tokens are accepted, which differs between runs
+with different kernels; the per-step times above are the direct comparison.
+
+Next for older cards: the MoE expert kernels, and prompt reading on the P100 (302 t/s at 249K).
 
 </details>
 
@@ -246,9 +313,12 @@ git clone git@github.com:dakotacookson/cascade-engine.git
 cd cascade-engine
 git checkout staging
 
-# CMAKE_CUDA_ARCHITECTURES: 86 for RTX 30-series; list every architecture your cards need
+# CMAKE_CUDA_ARCHITECTURES: list every card generation you run, one binary covers them all:
+# 60 P100, 61 GTX 10-series, 75 RTX 20-series, 86 RTX 30-series, 89 RTX 40-series, 120 RTX 50-series
+# (89 and 120 need CUDA 12.8 or newer; RTX 50 cards need driver 570 or newer). Leave out what you do not run:
+# each one adds build time.
 # the $ORIGIN library path lets you copy the binary and its libraries to a release folder
-cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DCMAKE_BUILD_TYPE=Release \
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="60;61;75;86;89;120" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN'
 cmake --build build --target llama-cascade-server -j
 ```
@@ -268,8 +338,8 @@ build/bin/llama-cascade-server \
   --device CUDA0,CUDA1,CUDA2 --host 127.0.0.1 --port 8080
 ```
 
-On three GPUs the layer split is chosen for you (15,13,14 with q8_0; 17,13,12 with q4_0). `-ts` or `CASCADE_TS`
-overrides it.
+On three GPUs the layer split is chosen for you (15,13,14 with q8_0; 17,13,12 with q4_0). `-ts`, `--cascade-ts`
+or `--cascade-gpu-layers` overrides it. Every cascade setting is a flag like the ones above: see [Settings](#settings).
 
 ### 3. Drop it into llama-swap or the Llama RPC Farm
 
@@ -295,28 +365,85 @@ Then turn on **Settings -> Performance mode** in the farm for full speed.
 
 <br>
 
-On the second box, run the same binary as a stage server for a range of layers:
+On the second box, run the same binary as a stage server for a range of layers. `--cascade-gpu-layers` says which
+card runs which of them (here layers 18-32 over three cards):
 
 ```bash
-CASCADE_STAGE_LAYERS=18,28 CASCADE_STAGE_LISTEN=0.0.0.0:47500 \
-CASCADE_SKIP_TENSORS='^blk\.([0-9]|1[0-7]|2[89]|3[0-9]|40)\.|^output\.' \
-llama-cascade-server --cascade-stage -m model.gguf -ngl 99 --ctx-size 32768 --flash-attn on \
-  --cache-type-k q8_0 --cache-type-v q8_0 --no-host --no-repack \
-  -ot 'blk\.([0-9]|1[0-7]|2[89]|3[0-9]|40)\.=CPU' -ot 'output\.=CPU'
+llama-cascade-server --cascade-stage -m model.gguf -ngl 99 --ctx-size 262144 --flash-attn on \
+  --cascade-stage-layers 18,33 --cascade-stage-listen 0.0.0.0:47500 \
+  --cascade-skip-tensors '^blk\.([0-9]|1[0-7]|3[3-9]|40)\.|^output\.' \
+  --cascade-gpu-layers CUDA0=18-22,CUDA1=23-26,CUDA2=27-32 \
+  --cache-type-k f16 --cache-type-v f16 --no-host --no-repack \
+  -ot 'blk\.([0-9]|1[0-7]|3[3-9]|40)\.=CPU' -ot 'output\.=CPU'
 ```
 
 On the main box, tell the server which stage is remote:
 
 ```bash
-CASCADE_SPLIT=18,28 CASCADE_REMOTE=1=<second-box-ip>:47500 CASCADE_SKIP_TENSORS='^blk\.(1[89]|2[0-7])\.' \
-llama-cascade-server <your usual flags> --no-host --no-repack -ot 'blk\.(1[89]|2[0-7])\.=CPU'
+llama-cascade-server <your usual flags> --no-host --no-repack \
+  --cascade-split 18,33 --cascade-remote 1=<second-box-ip>:47500 \
+  --cascade-skip-tensors '^blk\.(1[89]|2[0-9]|3[012])\.' -ot 'blk\.(1[89]|2[0-9]|3[012])\.=CPU'
 ```
 
-Both boxes can load at the same time; the main server waits for the stage server (`CASCADE_REMOTE_WAIT`, default
-900 s). Working launchers live in [`cascade/bench/`](cascade/bench/), and every environment setting is listed in
-[`cascade/README.md`](cascade/README.md).
+Both boxes can load at the same time; the main server waits for the stage server (`--cascade-remote-wait`, default
+900 s). Working launchers live in [`cascade/bench/`](cascade/bench/).
+
+Give each card its layers with `--cascade-gpu-layers` rather than `-ot` plus `--tensor-split` by hand: it puts each
+layer's weights and its cache on the same card. When the two disagree, every layer hops between cards and decode
+can be 2-4x slower (on our second box, 30 -> 68 t/s at 30K came from fixing exactly that).
 
 </details>
+
+## Settings
+
+Every cascade setting is a command-line flag, so it goes straight into a farm or llama-swap model config next to
+the usual `llama-server` flags. `llama-cascade-server --help` lists them. Each flag sets an environment variable of
+the same meaning (`--cascade-gpu-topk` -> `CASCADE_GPU_TOPK`); the variables still work, and a flag wins over one.
+On/off flags take `on` or `off`.
+
+| Flag | Default | What it does |
+|:---|:---|:---|
+| **Layout** | | |
+| `--cascade-gpu-layers CUDA0=A-B,...` | | layers per card; writes the matching `-ot` and `--tensor-split` |
+| `--cascade-ts A,B,C` | 15,13,14 on Qwen4 with 3 cards | tensor split when `-ts` is not given |
+| `--cascade-split B1,B2,...` | | stage boundaries in layers |
+| `--cascade-remote I=HOST:PORT,...` | | stages run by another machine |
+| `--cascade-remote-wait SEC` | 900 | how long to wait for a remote stage at start |
+| `--cascade-skip-tensors REGEX` | | weights this process never reads (layers another machine runs) |
+| `--cascade-net-f16 on\|off` | off | send stream rows as f16 (smaller, not bit-exact) |
+| `--cascade-net-window N` | 2 | network requests in flight per stage |
+| `--cascade-pipe-lead N` | 4 | prompt chunks a stage may run ahead of the next |
+| **Stage server** (`--cascade-stage`) | | |
+| `--cascade-stage-layers BEGIN,END` | | layers this machine runs |
+| `--cascade-stage-listen HOST:PORT` | 0.0.0.0:47500 | where it listens |
+| `--cascade-stage-rs N` | 2 | recurrent state slots |
+| `--cascade-stage-max-states N` | 64 | saved states kept |
+| **Speculative decoding** | | |
+| `--cascade-mtp N` | from `--spec-draft-n-max` | MTP draft tokens per step, 0 off |
+| `--cascade-load-mtp on\|off` | on | load the MTP head even when drafting is off |
+| `--cascade-mtp-ubatch N` | 64 | ubatch of the draft context |
+| `--cascade-draft-vocab N` | 65536 | vocabulary rows the draft head scores |
+| `--cascade-spec-min-p P` | 0 | stop a draft below this probability |
+| `--cascade-spec-sample on\|off` | on | sampled (not greedy) verification |
+| `--cascade-spec-cost on\|off` | off | size drafts by measured step cost |
+| **Sampling and cache** | | |
+| `--cascade-gpu-topk N` | 64 | candidates picked on the GPU; 0 copies all logits |
+| `--cascade-ckpt-every N` | 16384 | prompt tokens between state checkpoints |
+| `--cascade-ckpt-max N` | 16 | checkpoints kept |
+| `--cascade-kpool-gpu`, `--cascade-kpool-view` | on | index pool on the GPU |
+| `--cascade-warmup on\|off` | on | warm-up pass at start |
+| **Older cards** | | |
+| `--p100-kernels on\|off` | on | FP16 matvec kernels on the Tesla P100 (only that card) |
+| `--p100-norm-fusion on\|off` | on | P100 norm + matvec fusion |
+| `--p100-act-cache on\|off` | on | P100 activation reuse between matvecs |
+| `--cuda-graphs-pascal on\|off` | off | CUDA graphs on Pascal cards (P100, GTX 10) |
+| **Other CUDA** | | |
+| `--cuda-p2p on\|off` | | direct copies between cards |
+| `--cuda-li-dec on\|off` | on | indexer decode kernel |
+| `--cuda-compact-chunked on\|off` | on | chunked attention over the selected keys |
+| `--cascade-prof A:B`, `--cascade-host-prof on\|off` | off | profiling |
+
+The P100 flags only change what runs on a P100; every other card runs exactly what it ran before.
 
 ---
 
@@ -345,10 +472,15 @@ Mostly older gaming hardware in a home lab.
 - [x] Two-box stages, 18x faster prompt reading than stock RPC
 - [x] q4_0 KV cache on the sparse fast paths
 - [x] One binary: server, stage server, harness
-- [ ] Keep attention layers off the P100 (the current two-box bottleneck)
+- [x] GPU top-k: 91.8 t/s at 249K on one box
+- [x] Two-box layout fix: 30 -> 68 t/s at 30K
+- [x] P100 FP16 kernels (qr0n), gated to the P100
+- [x] Every setting as a command-line flag, `--cascade-gpu-layers` for per-card layout
+- [ ] Other models: stage support for other architectures, MTP models first
+- [ ] MoE expert kernels and prompt reading on the P100
 - [ ] 512K on one box with q4_0
 - [ ] Racetrack decode across boxes
-- [ ] A config file for per-GPU layout instead of environment variables
+- [ ] Windows build
 
 ---
 
@@ -365,6 +497,18 @@ for Qwen4 that Cascade extends comes from upstream pull request #33682.
 - Cascade's own code lives in [`cascade/`](cascade/README.md), apart from upstream, so it can keep rebasing on new
   llama.cpp releases. Kernel changes are kept small and inside the existing ggml-cuda files.
 - The original llama.cpp README is kept at [`docs/llama.cpp-README.md`](docs/llama.cpp-README.md).
+
+### Other people's work in Cascade
+
+| Work | Author | License | In Cascade |
+|:---|:---|:---|:---|
+| [GP100 FP16 matrix-vector kernels](https://github.com/qr0n/p100-llama-cpp) | qr0n | MIT | **Code**: `ggml/src/ggml-cuda/mmvq-gp100.cu`, `mmvq-gp100.cuh` and the hooks that call them, adapted to Cascade's tree and gated to the P100. The copyright notice is kept in both files. |
+| [Qwen3.6 P100 patches](https://github.com/Mrinohk/qwen36-p100-patches) | Mrinohk | MIT | Studied (staged Q8_0 / Q6_K loads, persistent MoE kernels); no code taken yet |
+| [llama.cpp P100 patches](https://github.com/shinbunbun/llama-cpp-p100-patches) | shinbunbun | MIT | Studied; no code taken yet |
+| [Pre-Volta long-context flash attention](https://github.com/Kmic-68/llama.cpp) | Kmic-68 | MIT | Studied; no code taken yet |
+| [P100 Q8 optimization](https://github.com/KaneQuah/p100-optimization-q8) | KaneQuah | MIT | Studied; no code taken yet |
+
+Anything taken from these later will be listed here with its notice kept in the files it lands in.
 
 <div align="center">
 <br>

@@ -7,6 +7,7 @@
 // One engine connection at a time; a new connection starts from an empty cache, and the engine's hello may resize
 // the window (the context is rebuilt, the model stays loaded).
 
+#include "cascade-args.h"
 #include "cascade-core.h"
 #include "cascade-net.h"
 
@@ -284,7 +285,8 @@ struct stage_host {
 int cascade_stage_main(int argc, char ** argv) {
     common_params params;
     common_init();
-    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
+    cascade_args cargs(argc, argv);
+    if (!cargs.ok || !common_params_parse(cargs.argc(), cargs.argv(), params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
     llama_backend_init();

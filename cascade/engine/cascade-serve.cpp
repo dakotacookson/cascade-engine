@@ -16,6 +16,7 @@
 // CASCADE_DRAFT_VOCAB (default 65536, 0 = full), CASCADE_SPEC_SAMPLE (default 1), CASCADE_GPU_TOPK (default 64,
 // 0 = copy the full logits), CASCADE_MTP.
 
+#include "cascade-args.h"
 #include "cascade-core.h"
 
 #include "build-info.h"
@@ -739,7 +740,8 @@ int main(int argc, char ** argv) {
     }
     common_params params;
     common_init();
-    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
+    cascade_args cargs(argc, argv);
+    if (!cargs.ok || !common_params_parse(cargs.argc(), cargs.argv(), params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
     llama_backend_init();
