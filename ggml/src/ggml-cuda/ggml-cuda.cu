@@ -1966,10 +1966,26 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
             s01 *= src0_bs;
             s02 *= src0_bs;
             s03 *= src0_bs;
-        } else {
-            const auto convert_func = traits::convert_nc(src0->type);
-            GGML_ASSERT(convert_func != nullptr);
+        } else if (const auto convert_func = traits::convert_nc(src0->type)) {
             convert_func(src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
+            s01 = ne00;
+            s02 = ne01*s01;
+            s03 = ne02*s02;
+            is_src0_cont_2 = true;
+        } else {
+            // no strided converter for this type (k-quants, i-quants): pack the rows into a contiguous copy, then convert
+            // that. Rows are whole blocks, so a row is a plain byte range; only the steps between rows and planes vary.
+            const auto convert_c = traits::convert(src0->type);
+            GGML_ASSERT(convert_c != nullptr);
+            const size_t row_bytes = ggml_row_size(src0->type, ne00);
+            ggml_cuda_pool_alloc<char> packed(ctx.pool(), row_bytes*ne01*ne02*ne03);
+            for (int64_t i03 = 0; i03 < ne03; ++i03) {
+                for (int64_t i02 = 0; i02 < ne02; ++i02) {
+                    CUDA_CHECK(cudaMemcpy2DAsync(packed.get() + (i03*ne02 + i02)*ne01*row_bytes, row_bytes,
+                        (const char *) src0->data + i02*nb02 + i03*nb03, nb01, row_bytes, ne01, cudaMemcpyDeviceToDevice, main_stream));
+                }
+            }
+            convert_c(packed.get(), src0_alloc.get(), ggml_nelements(src0), main_stream);
             s01 = ne00;
             s02 = ne01*s01;
             s03 = ne02*s02;

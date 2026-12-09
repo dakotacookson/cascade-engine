@@ -44,7 +44,13 @@
 // so the compiler masks every selector with 0x7777; the IQ4_XS lookup below never needs the mask.
 static __device__ __forceinline__ uint32_t gp100_prmt(const uint32_t a, const uint32_t b, const uint32_t c) {
     uint32_t r;
+#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+#else
+    // NVIDIA assembly: only the sm_60 code calls this; HIP and MUSA compilers reject PTX even in unused code
+    (void) a; (void) b; (void) c;
+    r = 0;
+#endif
     return r;
 }
 

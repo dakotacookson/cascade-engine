@@ -391,7 +391,10 @@ static __global__ void lightning_indexer_kernel_dec(
             const int ib = l / 8;
             const int o_d = 34*ib, o_q = 34*ib + 2 + 4*(l % 8);
             const uint32_t dw = kw[o_d/4] >> (8*(o_d % 4));
-            const float d = __half2float(__ushort_as_half((unsigned short) (dw & 0xffff)));
+            const unsigned short db = (unsigned short) (dw & 0xffff);
+            half dh;
+            memcpy(&dh, &db, sizeof(dh)); // portable bit cast: HIP and MUSA have no __ushort_as_half guarantee
+            const float d = __half2float(dh);
             // the 4 quants are byte-aligned only: assemble them from the two words they span
             const uint64_t two = ((uint64_t) kw[o_q/4 + 1 < 34 ? o_q/4 + 1 : o_q/4] << 32) | kw[o_q/4];
             const uint32_t q4 = (uint32_t) (two >> (8*(o_q % 4)));
