@@ -12,7 +12,7 @@
 //
 // Endpoints: /health, /v1/models, /models, /props, /v1/chat/completions, /chat/completions.
 // Settings by environment: CASCADE_SPLIT=15,28 (stage bounds, default: by device), CASCADE_TS=15,13,14 (tensor split
-// when -ts is not given, default for 3 GPUs), CASCADE_PLE_HOST (default 1), CASCADE_SPEC_MIN_P, CASCADE_SPEC_COST,
+// when -ts is not given, default for 3 GPUs: 15,13,14, or 17,13,12 with a q4_0 K/V cache), CASCADE_PLE_HOST (default 1), CASCADE_SPEC_MIN_P, CASCADE_SPEC_COST,
 // CASCADE_DRAFT_VOCAB (default 65536, 0 = full), CASCADE_SPEC_SAMPLE (default 1), CASCADE_GPU_TOPK, CASCADE_MTP.
 
 #include "cascade-core.h"
@@ -775,7 +775,9 @@ int main(int argc, char ** argv) {
                 n_gpu += d != nullptr;
             }
         }
-        std::string ts = getenv("CASCADE_TS") ? getenv("CASCADE_TS") : (n_gpu == 3 ? "15,13,14" : "");
+        // a q4_0 cache frees about 0.5 GB per card, enough for two more layers on the fastest card (CUDA0)
+        const bool kv_q4 = params.cache_type_k == GGML_TYPE_Q4_0 && params.cache_type_v == GGML_TYPE_Q4_0;
+        std::string ts = getenv("CASCADE_TS") ? getenv("CASCADE_TS") : (n_gpu == 3 ? (kv_q4 ? "17,13,12" : "15,13,14") : "");
         size_t i = 0, p = 0;
         while (p < ts.size() && i < 128) {
             size_t q = ts.find(',', p);
