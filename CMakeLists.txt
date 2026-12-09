@@ -249,8 +249,13 @@ endif()
 
 if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_EXAMPLES)
     add_subdirectory(examples)
-    add_subdirectory(cascade/engine)
     add_subdirectory(pocs)
+endif()
+
+# the cascade engine programs: on their own switch, so a build without the examples (the releases) still has them
+option(LLAMA_BUILD_CASCADE "llama: build the cascade engine programs" ${LLAMA_STANDALONE})
+if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_CASCADE AND LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER) # the server program links the server library
+    add_subdirectory(cascade/engine)
 endif()
 
 if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)

@@ -17,6 +17,72 @@
 #include <mutex>
 #include <thread>
 
+#ifdef _WIN32
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
+
+// run netsh with these arguments, no window; its exit code, -1 if it did not start
+static long run_netsh(const std::string & args) {
+    std::string cmd = "netsh " + args;
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (long) code;
+}
+
+// Windows Firewall blocks the engine's connection to a new listener: allow this program on this TCP port.
+// Elevated: netsh adds the rule. Not elevated: the Windows admin prompt asks; with no desktop to show it, the log
+// gives the command. CASCADE_STAGE_FIREWALL=0 leaves the firewall alone.
+static void stage_firewall(int port) {
+    const char * e = getenv("CASCADE_STAGE_FIREWALL");
+    if (e && atoi(e) == 0) {
+        return;
+    }
+    char exe[MAX_PATH];
+    const DWORD n = GetModuleFileNameA(nullptr, exe, sizeof(exe));
+    if (n == 0 || n >= sizeof(exe)) {
+        return;
+    }
+    const std::string name = "Cascade stage TCP " + std::to_string(port);
+    if (run_netsh("advfirewall firewall show rule name=\"" + name + "\"") == 0) {
+        return; // the rule is there
+    }
+    const std::string add = "advfirewall firewall add rule name=\"" + name + "\" dir=in action=allow protocol=TCP localport=" +
+                            std::to_string(port) + " program=\"" + exe + "\" profile=any enable=yes";
+    if (run_netsh(add) == 0) {
+        LOG_INF("cascade-stage: added the Windows Firewall rule \"%s\"\n", name.c_str());
+        return;
+    }
+    SHELLEXECUTEINFOA sei = {};
+    sei.cbSize       = sizeof(sei);
+    sei.fMask        = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb       = "runas";
+    sei.lpFile       = "netsh";
+    sei.lpParameters = add.c_str();
+    sei.nShow        = SW_HIDE;
+    if (ShellExecuteExA(&sei) && sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(sei.hProcess, &code);
+        CloseHandle(sei.hProcess);
+        if (code == 0) {
+            LOG_INF("cascade-stage: added the Windows Firewall rule \"%s\"\n", name.c_str());
+            return;
+        }
+    }
+    LOG_WRN("cascade-stage: could not add a Windows Firewall rule; the engine may not reach this machine. "
+            "As an administrator run:\n  netsh %s\n", add.c_str());
+}
+#endif
+
 static int env_i(const char * name, int def) {
     const char * e = getenv(name);
     return e ? atoi(e) : def;
@@ -294,7 +360,7 @@ int cascade_stage_main(int argc, char ** argv) {
     params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
     params.load_mtp = env_i("CASCADE_LOAD_MTP", 1) != 0;
     if (!getenv("CASCADE_PLE_HOST")) {
-        setenv("CASCADE_PLE_HOST", "1", 1);
+        cascade_setenv("CASCADE_PLE_HOST", "1");
     }
 
     stage_host sh;
@@ -339,16 +405,20 @@ int cascade_stage_main(int argc, char ** argv) {
         LOG_ERR("cascade-stage: bad listen address %s\n", listen_on.c_str());
         return 1;
     }
-    const int ls = ::socket(AF_INET, SOCK_STREAM, 0);
+    cnet::net_init();
+#ifdef _WIN32
+    stage_firewall(ntohs(addr.sin_port));
+#endif
+    const int ls = (int) ::socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof(one));
     if (ls < 0 || ::bind(ls, (sockaddr *) &addr, sizeof(addr)) != 0 || ::listen(ls, 1) != 0) {
         LOG_ERR("cascade-stage: cannot listen on %s\n", listen_on.c_str());
         return 1;
     }
     LOG_INF("cascade-stage: READY, listening on %s\n", listen_on.c_str());
     for (;;) {
-        const int fd = ::accept(ls, nullptr, nullptr);
+        const int fd = (int) ::accept(ls, nullptr, nullptr);
         if (fd < 0) {
             continue;
         }
@@ -358,7 +428,7 @@ int cascade_stage_main(int argc, char ** argv) {
         LOG_INF("cascade-stage: engine connected\n");
         sh.sticky = 0;
         sh.serve(fd);
-        ::close(fd);
+        cnet::close_socket(fd);
         LOG_INF("cascade-stage: engine disconnected\n");
     }
 }

@@ -5,6 +5,25 @@
 // previous one travels back (send_decode / recv_decode, at most `window` chunks in flight).
 #pragma once
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+#include <BaseTsd.h>
+typedef SSIZE_T ssize_t;
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#ifndef SHUT_RDWR
+#define SHUT_RDWR SD_BOTH
+#endif
+#else
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -12,10 +31,15 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0 // macOS: SIGPIPE is ignored by the caller
+#endif
+#endif
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -25,6 +49,21 @@
 #include <vector>
 
 namespace cnet {
+
+// sockets are ints here; on Windows a SOCKET handle fits one, and INVALID_SOCKET becomes -1
+#ifdef _WIN32
+static void net_init() {
+    static const bool ok = [] {
+        WSADATA w;
+        return WSAStartup(MAKEWORD(2, 2), &w) == 0;
+    }();
+    (void) ok;
+}
+static void close_socket(int fd) { ::closesocket((SOCKET) fd); }
+#else
+static void net_init() {}
+static void close_socket(int fd) { ::close(fd); }
+#endif
 
 enum op : uint32_t {
     OP_HELLO     = 1, // a = wanted n_ctx (0 = keep; the stage rebuilds its context to fit); reply: i32 n_hc, i32 il_begin, i32 il_end, u32 n_ctx
@@ -63,7 +102,7 @@ struct rep_hdr {
 static bool send_all(int fd, const void * p, size_t n) {
     const char * c = (const char *) p;
     while (n > 0) {
-        const ssize_t k = ::send(fd, c, n, MSG_NOSIGNAL);
+        const ssize_t k = ::send(fd, c, (int) std::min(n, (size_t) 1 << 30), MSG_NOSIGNAL);
         if (k < 0 && errno == EINTR) {
             continue;
         }
@@ -78,6 +117,20 @@ static bool send_all(int fd, const void * p, size_t n) {
 
 // header and payloads in one call, so a small message goes out as one packet
 static bool send_v(int fd, const void * p0, size_t n0, const void * p1 = nullptr, size_t n1 = 0, const void * p2 = nullptr, size_t n2 = 0) {
+#ifdef _WIN32
+    // WSASend sends every buffer before it returns on a blocking socket
+    WSABUF v[3];
+    DWORD cnt = 0;
+    for (const auto & [p, n] : { std::pair<const void *, size_t>{ p0, n0 }, { p1, n1 }, { p2, n2 } }) {
+        if (n > 0) {
+            v[cnt].buf = (CHAR *) p;
+            v[cnt].len = (ULONG) n;
+            cnt++;
+        }
+    }
+    DWORD sent = 0;
+    return cnt == 0 || (WSASend((SOCKET) fd, v, cnt, &sent, 0, nullptr, nullptr) == 0 && sent == (DWORD) (n0 + n1 + n2));
+#else
     iovec v[3] = { { (void *) p0, n0 }, { (void *) p1, n1 }, { (void *) p2, n2 } };
     int i = 0;
     const int cnt = 3;
@@ -107,12 +160,13 @@ static bool send_v(int fd, const void * p0, size_t n0, const void * p1 = nullptr
         }
     }
     return true;
+#endif
 }
 
 static bool recv_all(int fd, void * p, size_t n) {
     char * c = (char *) p;
     while (n > 0) {
-        const ssize_t k = ::recv(fd, c, n, 0);
+        const ssize_t k = ::recv(fd, c, (int) std::min(n, (size_t) 1 << 30), 0);
         if (k < 0 && errno == EINTR) {
             continue;
         }
@@ -127,10 +181,10 @@ static bool recv_all(int fd, void * p, size_t n) {
 
 static void tune(int fd) {
     int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof(one));
     int buf = 16 << 20;
-    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *) &buf, sizeof(buf));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char *) &buf, sizeof(buf));
 }
 
 // "host:port" -> connected socket, -1 on failure
@@ -140,6 +194,7 @@ static int dial(const std::string & addr) {
         return -1;
     }
     const std::string host = addr.substr(0, c), port = addr.substr(c + 1);
+    net_init();
     addrinfo hints{}, * res = nullptr;
     hints.ai_family   = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -148,14 +203,14 @@ static int dial(const std::string & addr) {
     }
     int fd = -1;
     for (addrinfo * r = res; r; r = r->ai_next) {
-        fd = ::socket(r->ai_family, r->ai_socktype, r->ai_protocol);
+        fd = (int) ::socket(r->ai_family, r->ai_socktype, r->ai_protocol);
         if (fd < 0) {
             continue;
         }
-        if (::connect(fd, r->ai_addr, r->ai_addrlen) == 0) {
+        if (::connect(fd, r->ai_addr, (int) r->ai_addrlen) == 0) {
             break;
         }
-        ::close(fd);
+        close_socket(fd);
         fd = -1;
     }
     freeaddrinfo(res);
@@ -271,7 +326,7 @@ struct remote_stage {
         if (fd >= 0) {
             req_hdr h{OP_BYE, 0, 0, F_NOREPLY, 0};
             send_v(fd, &h, sizeof(h));
-            ::close(fd);
+            close_socket(fd);
         }
     }
 

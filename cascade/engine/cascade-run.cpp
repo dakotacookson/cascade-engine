@@ -13,7 +13,17 @@
 #include "cascade-core.h"
 
 #include <memory>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 struct test_cfg {
     std::string split = "14,28";
@@ -61,7 +71,18 @@ static void prof_tick(int step) {
         return;
     }
     using fn_t = int (*)();
-    auto fn = (fn_t) dlsym(RTLD_DEFAULT, step == a ? "cudaProfilerStart" : "cudaProfilerStop");
+    const char * name = step == a ? "cudaProfilerStart" : "cudaProfilerStop";
+#ifdef _WIN32
+    fn_t fn = nullptr;
+    for (const char * dll : { "cudart64_12.dll", "cudart64_13.dll", "cudart64_110.dll" }) {
+        if (HMODULE m = GetModuleHandleA(dll)) {
+            fn = (fn_t) GetProcAddress(m, name);
+            break;
+        }
+    }
+#else
+    auto fn = (fn_t) dlsym(RTLD_DEFAULT, name);
+#endif
     LOG("cascade: profiler %s at step %d%s\n", step == a ? "start" : "stop", step, fn ? "" : " (no CUDA runtime found)");
     if (fn) {
         fn();
@@ -90,7 +111,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
     const int32_t n_hc = llama_cascade_n_hc(model);
     const int n_layer = llama_model_n_layer(model);
     LOG("cascade: TEST %s: split %s, ctx %u, ref %d, pipe %d, early %d, ple_host %d, mtp %d, cascade %d, suffix %d, dvocab %d, temp %.2f top-k %d top-p %.2f seed %u, gpu_topk %d, min_p %.2f, cost %d, ssamp %d, n %d\n", cfg.name.c_str(), cfg.split.c_str(), cfg.n_ctx, cfg.ref, cfg.pipe, cfg.early, cfg.ple_host, cfg.mtp, cfg.cascade, cfg.suffix, cfg.draft_vocab, cfg.temp, cfg.top_k, cfg.top_p, cfg.seed, cfg.gpu_topk, cfg.spec_min_p, cfg.spec_cost, cfg.spec_sample, cfg.n_gen);
-    setenv("CASCADE_PLE_HOST", cfg.ple_host ? "1" : "0", 1);
+    cascade_setenv("CASCADE_PLE_HOST", cfg.ple_host ? "1" : "0");
 
     std::vector<int> bounds = {0};
     {
@@ -233,9 +254,9 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
             llama_context_params c = cp;
             c.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
             if (cfg.draft_vocab > 0) {
-                setenv("CASCADE_DRAFT_VOCAB", std::to_string(cfg.draft_vocab).c_str(), 1);
+                cascade_setenv("CASCADE_DRAFT_VOCAB", std::to_string(cfg.draft_vocab).c_str());
             } else {
-                unsetenv("CASCADE_DRAFT_VOCAB");
+                cascade_unsetenv("CASCADE_DRAFT_VOCAB");
             }
             c.n_rs_seq = 0;
             if (cfg.pgen && cfg.pbranch > 1) {

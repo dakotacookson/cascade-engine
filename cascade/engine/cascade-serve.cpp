@@ -214,8 +214,14 @@ struct engine {
             c.kv_unified = false;
             c.n_rs_seq   = 0;
             c.n_ubatch   = std::min<uint32_t>(c.n_ubatch, (uint32_t) env_int("CASCADE_MTP_UBATCH", 64)); // its compute buffer must fit next to the last stage at 262K
-            const int dv = env_int("CASCADE_DRAFT_VOCAB", 65536); // ids < 64K hold about 97.5% of real text, the draft head is half the cost
-            setenv("CASCADE_DRAFT_VOCAB", std::to_string(dv).c_str(), 1);
+            // Qwen's tokenizer gives common tokens low ids: ids < 64K hold about 97.5% of real text, so its draft head
+            // scores those only (half the cost). Other vocabularies are not ordered that way: full vocabulary there.
+            char arch[64] = {0};
+            llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+            const std::string a = arch;
+            const bool qwen_vocab = a == "qwen4exp" || a == "qwen35" || a == "qwen35moe";
+            const int dv = env_int("CASCADE_DRAFT_VOCAB", qwen_vocab ? 65536 : 0);
+            cascade_setenv("CASCADE_DRAFT_VOCAB", std::to_string(dv).c_str());
             m.ctx = llama_init_from_model(model, c);
             if (!m.ctx) {
                 LOG_ERR("cascade-serve: failed to create the MTP context\n");
@@ -728,15 +734,49 @@ static json usage_json(const gen_stats & gs) {
 
 int cascade_stage_main(int argc, char ** argv);
 int cascade_run_main(int argc, char ** argv);
+int cascade_probe_main(int argc, char ** argv);
+
+// the token that opens a chat turn in this model's template (<|im_start|>, <|start_header_id|>, <start_of_turn>, ...):
+// render a chat with and without one more user turn, the first control token of the added text opens it
+static llama_token chat_turn_token(const common_chat_templates * tmpls, const llama_vocab * vocab, bool jinja) {
+    common_chat_templates_inputs in;
+    in.use_jinja             = jinja;
+    in.add_generation_prompt = false;
+    common_chat_msg u1, a1, u2;
+    u1.role = "user";      u1.content = "Hello there";
+    a1.role = "assistant"; a1.content = "Hi, how can I help?";
+    u2.role = "user";      u2.content = "Tell me more";
+    try {
+        in.messages = { u1, a1 };
+        const std::string a = common_chat_templates_apply(tmpls, in).prompt.str();
+        in.messages.push_back(u2);
+        const std::string b = common_chat_templates_apply(tmpls, in).prompt.str();
+        if (b.size() <= a.size() || b.compare(0, a.size(), a) != 0) {
+            return LLAMA_TOKEN_NULL; // the template rewrites earlier turns: no stable cut point
+        }
+        for (llama_token t : common_tokenize(vocab, b.substr(a.size()), false, true)) {
+            if (llama_vocab_is_control(vocab, t)) {
+                return t;
+            }
+        }
+    } catch (const std::exception &) {
+    }
+    return LLAMA_TOKEN_NULL;
+}
 
 int main(int argc, char ** argv) {
-    // one binary: --cascade-stage runs the remote stage server, --cascade-run runs the test harness
-    if (argc > 1 && (strcmp(argv[1], "--cascade-stage") == 0 || strcmp(argv[1], "--cascade-run") == 0)) {
-        const bool stage = strcmp(argv[1], "--cascade-stage") == 0;
+    // one binary: --cascade-stage runs the remote stage server, --cascade-run the test harness, --cascade-probe the
+    // per-card layer timing for the layout planner
+    if (argc > 1 && (strcmp(argv[1], "--cascade-stage") == 0 || strcmp(argv[1], "--cascade-run") == 0 ||
+                     strcmp(argv[1], "--cascade-probe") == 0)) {
+        const std::string mode = argv[1];
         std::vector<char *> args(argv, argv + argc);
         args.erase(args.begin() + 1);
         args.push_back(nullptr);
-        return stage ? cascade_stage_main(argc - 1, args.data()) : cascade_run_main(argc - 1, args.data());
+        if (mode == "--cascade-stage") {
+            return cascade_stage_main(argc - 1, args.data());
+        }
+        return mode == "--cascade-probe" ? cascade_probe_main(argc - 1, args.data()) : cascade_run_main(argc - 1, args.data());
     }
     common_params params;
     common_init();
@@ -759,7 +799,7 @@ int main(int argc, char ** argv) {
     // always load the MTP weights: the stage graphs without them are untested (MTP off crashed on the first request)
     params.load_mtp = n_draft > 0 || env_int("CASCADE_LOAD_MTP", 1) != 0;
     if (!getenv("CASCADE_PLE_HOST")) {
-        setenv("CASCADE_PLE_HOST", "1", 1);
+        cascade_setenv("CASCADE_PLE_HOST", "1");
     }
 
     // stages follow the devices: without -ts use the layout proven on this box
@@ -839,6 +879,12 @@ int main(int argc, char ** argv) {
             chat_opt.prefill_assistant    = params.prefill_assistant;
             chat_opt.reasoning_format     = params.reasoning_format;
             chat_opt.chat_template_kwargs = params.default_template_kwargs;
+            const llama_token turn = chat_turn_token(tmpls.get(), e->vocab, params.use_jinja);
+            if (turn != LLAMA_TOKEN_NULL) {
+                e->tok_im_start = turn;
+            }
+            LOG_INF("cascade-serve: chat turn token %d (%s): the last turn of a prompt gets its own checkpoint\n", e->tok_im_start,
+                    e->tok_im_start == LLAMA_TOKEN_NULL ? "none found" : common_token_to_piece(e->vocab, e->tok_im_start, true).c_str());
             chat_opt.tmpls                = std::move(tmpls);
             chat_opt.allow_image = chat_opt.allow_audio = chat_opt.allow_video = false;
             chat_opt.enable_thinking      = params.enable_reasoning != 0 && thinking;

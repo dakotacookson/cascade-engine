@@ -4,8 +4,10 @@
 // --cascade-gpu-layers CUDA0=18-22,CUDA1=23-26,... places each card's weights (-ot) and its KV / recurrent state
 // (--tensor-split) from the same list, so the two can not disagree.
 
+#include "ggml-backend.h"
 #include "gguf.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +47,7 @@ static const cascade_flag cascade_flags[] = {
     { "--cascade-stage-listen",    "CASCADE_STAGE_LISTEN",     'v', "HOST:PORT  stage listen address (default 0.0.0.0:47500)" },
     { "--cascade-stage-max-states","CASCADE_STAGE_MAX_STATES", 'v', "N  saved states a stage keeps (default 64)" },
     { "--cascade-stage-rs",        "CASCADE_STAGE_RS",         'v', "N  recurrent state slots per stage (default 2)" },
+    { "--cascade-stage-firewall",  "CASCADE_STAGE_FIREWALL",   'b', "on|off  Windows: add a firewall rule for the stage port (default on)" },
     // speculative decoding
     { "--cascade-mtp",             "CASCADE_MTP",              'v', "N  MTP draft tokens per step (0 off; default from --spec-draft-n-max)" },
     { "--cascade-load-mtp",        "CASCADE_LOAD_MTP",         'b', "on|off  load the MTP head even when drafting is off (default on)" },
@@ -65,7 +68,10 @@ static const cascade_flag cascade_flags[] = {
     { "--cascade-nseq",            "CASCADE_NSEQ",             'v', "N  sequences (llama-cascade-run)" },
     { "--cascade-serve",           "CASCADE_SERVE",            'v', "MODE  llama-cascade-run serve mode" },
     { "--cascade-prof",            "CASCADE_PROF",             'v', "A:B  profile steps A to B" },
+    { "--cascade-probe-out",       "CASCADE_PROBE_OUT",        'v', "FILE  where --cascade-probe writes its JSON (default stdout)" },
+    { "--cascade-probe-text",      "CASCADE_PROBE_TEXT",       'v', "FILE  text the probe measures draft vocabulary coverage on (default: built-in sample)" },
     { "--cascade-host-prof",       "CASCADE_HOST_PROF",        'b', "on|off  host-side timing log (default off)" },
+    { "--cascade-input-net",       "CASCADE_INPUT_NET",        'b', "on|off  host memory for graph inputs a stage leaves unused, so filling them cannot crash (default on; the probe always on)" },
     // CUDA kernels added by cascade
     { "--cuda-graphs-pascal",      "GGML_CUDA_GRAPH_PASCAL",   'b', "on|off  CUDA graphs on Pascal cards (P100, GTX 10) (default off)" },
     { "--p100-kernels",            "GGML_CUDA_GP100_MMVQ_DISABLE", 'n', "on|off  FP16 matvec kernels on the P100 (default on)" },
@@ -97,7 +103,7 @@ static inline bool cascade_parse_onoff(const char * flag, const std::string & v,
 }
 
 // DEV=A-B list -> one -ot per card and a --tensor-split whose counts give each card exactly its layers' cache
-static inline bool cascade_gpu_layers(const std::string & spec, const std::string & model, std::vector<std::string> & out) {
+static inline bool cascade_gpu_layers(const std::string & spec, const std::string & model, const std::string & devices, std::vector<std::string> & out) {
     if (model.empty()) {
         fprintf(stderr, "error: --cascade-gpu-layers needs -m / --model\n");
         return false;
@@ -121,7 +127,17 @@ static inline bool cascade_gpu_layers(const std::string & spec, const std::strin
         fprintf(stderr, "error: --cascade-gpu-layers: no block_count in %s\n", model.c_str());
         return false;
     }
-    struct range { int dev, a, b; };
+    struct range { std::string dev; int a, b; }; // dev: the backend's device name (CUDA0, ROCm1, Vulkan0, MTL0, ...)
+    // -ot takes a buffer type name; it matches the device name on CUDA, ROCm and Vulkan, but ask the backend
+    auto buft_of = [](const std::string & dev_name) -> std::string {
+        ggml_backend_load_all();
+        if (ggml_backend_dev_t d = ggml_backend_dev_by_name(dev_name.c_str())) {
+            if (ggml_backend_buffer_type_t bt = ggml_backend_dev_buffer_type(d)) {
+                return ggml_backend_buft_name(bt);
+            }
+        }
+        return dev_name;
+    };
     std::vector<range> rs;
     size_t pos = 0;
     while (pos < spec.size()) {
@@ -129,46 +145,73 @@ static inline bool cascade_gpu_layers(const std::string & spec, const std::strin
         if (end == std::string::npos) end = spec.size();
         const std::string item = spec.substr(pos, end - pos);
         int dev, a, b;
-        char name[8] = {0};
-        if (sscanf(item.c_str(), "%7[A-Za-z]%d=%d-%d", name, &dev, &a, &b) != 4 || strcmp(name, "CUDA") != 0 || a > b || a < 0) {
-            fprintf(stderr, "error: --cascade-gpu-layers: '%s' is not CUDAn=A-B\n", item.c_str());
+        char name[32] = {0};
+        if (sscanf(item.c_str(), "%31[A-Za-z]%d=%d-%d", name, &dev, &a, &b) != 4 || a > b || a < 0) {
+            fprintf(stderr, "error: --cascade-gpu-layers: '%s' is not DEVICE=A-B (a device name as --list-devices shows it)\n", item.c_str());
             return false;
         }
-        rs.push_back({ dev, a, b });
+        rs.push_back({ std::string(name) + std::to_string(dev), a, b });
         pos = end + 1;
     }
     for (size_t i = 1; i < rs.size(); ++i) {
-        if (rs[i].dev <= rs[i - 1].dev || rs[i].a <= rs[i - 1].b) {
-            fprintf(stderr, "error: --cascade-gpu-layers: list cards in order with rising layers\n");
+        if (rs[i].a <= rs[i - 1].b) {
+            fprintf(stderr, "error: --cascade-gpu-layers: list the cards in layer order, each layer once\n");
             return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (rs[j].dev == rs[i].dev) {
+                fprintf(stderr, "error: --cascade-gpu-layers: %s listed twice\n", rs[i].dev.c_str());
+                return false;
+            }
         }
     }
     if (rs.back().b >= n_block) {
         fprintf(stderr, "error: --cascade-gpu-layers: the model has layers 0-%d\n", n_block - 1);
         return false;
     }
+    // llama.cpp hands out layers in --device order: the listed cards in layer order, then the other cards of the
+    // given --device list with no layers
+    std::vector<std::string> order;
+    for (const auto & r : rs) {
+        order.push_back(r.dev);
+    }
+    for (size_t p0 = 0; p0 < devices.size();) {
+        size_t p1 = devices.find(',', p0);
+        if (p1 == std::string::npos) p1 = devices.size();
+        const std::string d = devices.substr(p0, p1 - p0);
+        if (!d.empty() && std::find(order.begin(), order.end(), d) == order.end()) {
+            order.push_back(d);
+        }
+        p0 = p1 + 1;
+    }
     // llama.cpp gives card d the layers below its cumulative split share of n_block + 1 (the output head counts as
     // one), so card counts summing to n_block + 1 place every boundary exactly; a gap goes to the next card
-    std::vector<int> ts(rs.back().dev + 1, 0);
+    std::vector<int> ts(order.size(), 0);
     int prev = -1;
     for (size_t i = 0; i < rs.size(); ++i) {
         const int last = i + 1 < rs.size() ? rs[i].b : n_block;
-        ts[rs[i].dev] = last - prev;
+        ts[i] = last - prev;
         prev = last;
         std::string re = "blk\\.(";
         for (int il = rs[i].a; il <= rs[i].b; ++il) {
             re += (il > rs[i].a ? "|" : "") + std::to_string(il);
         }
         out.push_back("-ot");
-        out.push_back(re + ")\\.=CUDA" + std::to_string(rs[i].dev));
+        out.push_back(re + ")\\.=" + buft_of(rs[i].dev));
     }
     std::string s;
     for (size_t d = 0; d < ts.size(); ++d) {
         s += (d ? "," : "") + std::to_string(ts[d]);
     }
+    std::string dl;
+    for (const auto & d : order) {
+        dl += (dl.empty() ? "" : ",") + d;
+    }
+    out.push_back("--device");
+    out.push_back(dl);
     out.push_back("--tensor-split");
     out.push_back(s);
-    fprintf(stderr, "cascade: --cascade-gpu-layers -> --tensor-split %s", s.c_str());
+    fprintf(stderr, "cascade: --cascade-gpu-layers -> --device %s --tensor-split %s", dl.c_str(), s.c_str());
     for (size_t i = 0; i + 1 < out.size(); i += 2) {
         if (out[i] == "-ot") fprintf(stderr, " -ot %s", out[i + 1].c_str());
     }
@@ -183,7 +226,7 @@ struct cascade_args {
     bool ok = true;
 
     cascade_args(int argc, char ** argv) {
-        std::string model, gpu_layers;
+        std::string model, gpu_layers, devices;
         bool has_ts = false;
         for (int i = 0; i < argc; ++i) {
             const std::string a = argv[i];
@@ -192,6 +235,9 @@ struct cascade_args {
             }
             if ((a == "-m" || a == "--model") && i + 1 < argc) model = argv[i + 1];
             if (a == "-ts" || a == "--tensor-split") has_ts = true;
+            if ((a == "-dev" || a == "--device") && i + 1 < argc) {
+                devices = argv[i + 1];
+            }
             const cascade_flag * f = nullptr;
             std::string val;
             bool inline_val = false;
@@ -233,8 +279,16 @@ struct cascade_args {
                 ok = false;
                 return;
             }
+            // --cascade-gpu-layers writes --device itself, in layer order
+            for (size_t k = 0; k + 1 < keep.size();) {
+                if (keep[k] == "-dev" || keep[k] == "--device") {
+                    keep.erase(keep.begin() + k, keep.begin() + k + 2);
+                } else {
+                    ++k;
+                }
+            }
             std::vector<std::string> extra;
-            if (!(ok = cascade_gpu_layers(gpu_layers, model, extra))) return;
+            if (!(ok = cascade_gpu_layers(gpu_layers, model, devices, extra))) return;
             keep.insert(keep.end(), extra.begin(), extra.end());
         }
         for (auto & s : keep) ptrs.push_back(s.data());
