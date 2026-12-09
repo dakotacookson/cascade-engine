@@ -8,6 +8,7 @@
 #include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
+#include "mmvq-gp100.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
@@ -2527,7 +2528,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        bool mm_reads = false; // the normed rows feed a matmul (which then takes its activations from the GP100 cache)
+        for (int j = i + 2; j < std::min(cgraph->n_nodes, i + 16) && !mm_reads; ++j) {
+            mm_reads = cgraph->nodes[j]->op == GGML_OP_MUL_MAT && cgraph->nodes[j]->src[1] == cgraph->nodes[i + 1];
+        }
+        if (!ggml_cuda_gp100_rms_norm_mul(*cuda_ctx, node, cgraph->nodes[i + 1], mm_reads)) {
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        }
         return 1;
     }
 

@@ -19,5 +19,19 @@ given), `CASCADE_REMOTE` (`stage=host:port` for a remote stage), `CASCADE_REMOTE
 `CASCADE_PIPE_LEAD`, `CASCADE_NET_WINDOW`, `CASCADE_GPU_TOPK` (default 64: the last card sends only the top
 64 candidates per token to the CPU, not the full logits; 0 turns it off). The stage server reads `CASCADE_STAGE_LAYERS` and `CASCADE_STAGE_LISTEN`.
 
+Every setting is also a command-line flag (`--help` lists them, with the variable each one sets; a flag wins over
+the variable). Examples:
+
+```
+--cascade-split 18,33 --cascade-remote 1=10.0.0.36:47500     # engine: layers 18-32 run on another machine
+--cascade-stage-layers 18,33 --cascade-stage-listen 0.0.0.0:47500   # that machine's stage server
+--cascade-gpu-layers CUDA0=18-22,CUDA1=23-26,CUDA2=27-32     # layers per card: writes -ot and --tensor-split
+--cascade-mtp 2 --cascade-gpu-topk 64                         # draft tokens per step, GPU top-k
+--p100-kernels on --cuda-graphs-pascal on                     # P100 FP16 matvec kernels, CUDA graphs on Pascal
+```
+
+`--cascade-gpu-layers` puts each card's weights and its KV / recurrent state on the same card; setting `-ot` and
+`--tensor-split` by hand so they disagree splits the graph at every layer and can cost 2-4x in decode speed.
+
 Branches: work lands on `staging`; `main` only moves when a phase passes its exit check. Upstream llama.cpp is the
 `upstream` remote.

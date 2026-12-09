@@ -1,0 +1,245 @@
+#pragma once
+// command-line flags for every cascade setting. Each flag sets the environment variable the code already reads, so
+// the old variables keep working and a flag wins over one. Taken out of argv before common_params_parse.
+// --cascade-gpu-layers CUDA0=18-22,CUDA1=23-26,... places each card's weights (-ot) and its KV / recurrent state
+// (--tensor-split) from the same list, so the two can not disagree.
+
+#include "gguf.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+static inline void cascade_setenv(const char * k, const char * v) { _putenv_s(k, v); }
+static inline void cascade_unsetenv(const char * k) { _putenv_s(k, ""); }
+#else
+static inline void cascade_setenv(const char * k, const char * v) { setenv(k, v, 1); }
+static inline void cascade_unsetenv(const char * k) { unsetenv(k); }
+#endif
+
+struct cascade_flag {
+    const char * flag;
+    const char * env;
+    char kind;          // 'v' value, 'b' on/off written as 1/0, 'p' on/off as set/unset, 'n' on/off as unset/set
+    const char * help;
+};
+
+static const cascade_flag cascade_flags[] = {
+    // cascade layout and network
+    { "--cascade-split",           "CASCADE_SPLIT",            'v', "B1,B2,...  stage boundaries in layers (stage i runs [B(i-1), B(i)))" },
+    { "--cascade-remote",          "CASCADE_REMOTE",           'v', "I=HOST:PORT,...  stages run by llama-cascade-stage on other machines" },
+    { "--cascade-remote-wait",     "CASCADE_REMOTE_WAIT",      'v', "SEC  how long to wait for remote stages to come up (default 900)" },
+    { "--cascade-ts",              "CASCADE_TS",               'v', "A,B,C  default tensor split when --tensor-split is not given" },
+    { "--cascade-gpu-layers",      nullptr,                    'v', "DEV=A-B,...  layers per card: writes the matching -ot and --tensor-split" },
+    { "--cascade-skip-tensors",    "CASCADE_SKIP_TENSORS",     'v', "REGEX  host tensors left unread (layers another machine runs)" },
+    { "--cascade-net-f16",         "CASCADE_NET_F16",          'b', "on|off  send stream rows as f16 (not bit-exact, default off)" },
+    { "--cascade-net-window",      "CASCADE_NET_WINDOW",       'v', "N  network requests in flight per stage (default 2)" },
+    { "--cascade-pipe-lead",       "CASCADE_PIPE_LEAD",        'v', "N  prompt chunks a stage may run ahead of the next (default 4)" },
+    { "--cascade-pp",              "CASCADE_PP",               'b', "on|off  allow pipeline parallelism with tensor overrides" },
+    { "--cascade-ple-host",        "CASCADE_PLE_HOST",         'b', "on|off  keep the per-layer token table in host memory (default on)" },
+    // stage server
+    { "--cascade-stage-layers",    "CASCADE_STAGE_LAYERS",     'v', "BEGIN,END  layers this stage runs (END -1 for the last)" },
+    { "--cascade-stage-listen",    "CASCADE_STAGE_LISTEN",     'v', "HOST:PORT  stage listen address (default 0.0.0.0:47500)" },
+    { "--cascade-stage-max-states","CASCADE_STAGE_MAX_STATES", 'v', "N  saved states a stage keeps (default 64)" },
+    { "--cascade-stage-rs",        "CASCADE_STAGE_RS",         'v', "N  recurrent state slots per stage (default 2)" },
+    // speculative decoding
+    { "--cascade-mtp",             "CASCADE_MTP",              'v', "N  MTP draft tokens per step (0 off; default from --spec-draft-n-max)" },
+    { "--cascade-load-mtp",        "CASCADE_LOAD_MTP",         'b', "on|off  load the MTP head even when drafting is off (default on)" },
+    { "--cascade-mtp-ubatch",      "CASCADE_MTP_UBATCH",       'v', "N  ubatch of the MTP draft context (default 64)" },
+    { "--cascade-mtp-rank",        "CASCADE_MTP_RANK",         'b', "on|off  log the rank of each drafted token (default off)" },
+    { "--cascade-draft-vocab",     "CASCADE_DRAFT_VOCAB",      'v', "N  vocabulary rows the draft head scores (default 65536)" },
+    { "--cascade-spec-min-p",      "CASCADE_SPEC_MIN_P",       'v', "P  stop drafting below this draft probability (default 0)" },
+    { "--cascade-spec-cost",       "CASCADE_SPEC_COST",        'b', "on|off  size drafts by the measured step cost (default off)" },
+    { "--cascade-spec-sample",     "CASCADE_SPEC_SAMPLE",      'b', "on|off  sampled (not greedy) verification (default on)" },
+    // sampling, cache and start-up
+    { "--cascade-gpu-topk",        "CASCADE_GPU_TOPK",         'v', "N  candidates picked on the GPU, 0 copies all logits (default 64)" },
+    { "--cascade-ckpt-every",      "CASCADE_CKPT_EVERY",       'v', "N  prompt tokens between state checkpoints (default 16384)" },
+    { "--cascade-ckpt-max",        "CASCADE_CKPT_MAX",         'v', "N  checkpoints kept per sequence (default 16)" },
+    { "--cascade-kpool-gpu",       "CASCADE_KPOOL_GPU",        'b', "on|off  build the index pool tables on the GPU (default on)" },
+    { "--cascade-kpool-view",      "CASCADE_KPOOL_VIEW",       'b', "on|off  linear index pool view (default on)" },
+    { "--cascade-early",           "CASCADE_EARLY",            'b', "on|off  early-exit guess from each stage (default off)" },
+    { "--cascade-warmup",          "CASCADE_WARMUP",           'b', "on|off  warm-up pass at start (default on)" },
+    { "--cascade-nseq",            "CASCADE_NSEQ",             'v', "N  sequences (llama-cascade-run)" },
+    { "--cascade-serve",           "CASCADE_SERVE",            'v', "MODE  llama-cascade-run serve mode" },
+    { "--cascade-prof",            "CASCADE_PROF",             'v', "A:B  profile steps A to B" },
+    { "--cascade-host-prof",       "CASCADE_HOST_PROF",        'b', "on|off  host-side timing log (default off)" },
+    // CUDA kernels added by cascade
+    { "--cuda-graphs-pascal",      "GGML_CUDA_GRAPH_PASCAL",   'b', "on|off  CUDA graphs on Pascal cards (P100, GTX 10) (default off)" },
+    { "--p100-kernels",            "GGML_CUDA_GP100_MMVQ_DISABLE", 'n', "on|off  FP16 matvec kernels on the P100 (default on)" },
+    { "--p100-norm-fusion",        "GGML_CUDA_GP100_NO_NORM_FUSION", 'n', "on|off  P100 norm+matvec fusion (default on)" },
+    { "--p100-act-cache",          "GGML_CUDA_GP100_NO_ACT_CACHE",   'n', "on|off  P100 activation reuse between matvecs (default on)" },
+    { "--cuda-cascade-fusion",     "GGML_CUDA_CASCADE_FUSION", 'p', "on|off  extra cascade op fusion (default off)" },
+    { "--cuda-compact-chunked",    "GGML_CUDA_COMPACT_CHUNKED",'b', "on|off  chunked attention over the selected keys (default on)" },
+    { "--cuda-li-dec",             "GGML_CUDA_LI_DEC",         'b', "on|off  indexer decode kernel (default on)" },
+    { "--cuda-get-rows-full-block","GGML_CUDA_GET_ROWS_FULL_BLOCK", 'p', "on|off  256-thread get_rows blocks (default off)" },
+    { "--cuda-p2p",                "GGML_CUDA_P2P",            'b', "on|off  peer copies between cards" },
+};
+
+static inline void cascade_print_flags() {
+    printf("\n----- cascade -----\n\n");
+    for (const auto & f : cascade_flags) {
+        printf("%-28s %s%s%s\n", f.flag, f.help, f.env ? "\n                             (env: " : "", f.env ? f.env : "");
+        if (f.env) {
+            printf(")\n");
+        }
+    }
+    printf("\n");
+}
+
+static inline bool cascade_parse_onoff(const char * flag, const std::string & v, bool & on) {
+    if (v == "on" || v == "1" || v == "true" || v == "yes") { on = true;  return true; }
+    if (v == "off" || v == "0" || v == "false" || v == "no") { on = false; return true; }
+    fprintf(stderr, "error: %s takes on or off, got '%s'\n", flag, v.c_str());
+    return false;
+}
+
+// DEV=A-B list -> one -ot per card and a --tensor-split whose counts give each card exactly its layers' cache
+static inline bool cascade_gpu_layers(const std::string & spec, const std::string & model, std::vector<std::string> & out) {
+    if (model.empty()) {
+        fprintf(stderr, "error: --cascade-gpu-layers needs -m / --model\n");
+        return false;
+    }
+    gguf_init_params gp = { /*no_alloc*/ true, /*ctx*/ nullptr };
+    gguf_context * g = gguf_init_from_file(model.c_str(), gp);
+    if (!g) {
+        fprintf(stderr, "error: --cascade-gpu-layers: can not read %s\n", model.c_str());
+        return false;
+    }
+    int n_block = -1;
+    const int64_t ka = gguf_find_key(g, "general.architecture");
+    if (ka >= 0) {
+        const int64_t kb = gguf_find_key(g, (std::string(gguf_get_val_str(g, ka)) + ".block_count").c_str());
+        if (kb >= 0) {
+            n_block = (int) gguf_get_val_u32(g, kb);
+        }
+    }
+    gguf_free(g);
+    if (n_block <= 0) {
+        fprintf(stderr, "error: --cascade-gpu-layers: no block_count in %s\n", model.c_str());
+        return false;
+    }
+    struct range { int dev, a, b; };
+    std::vector<range> rs;
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        size_t end = spec.find(',', pos);
+        if (end == std::string::npos) end = spec.size();
+        const std::string item = spec.substr(pos, end - pos);
+        int dev, a, b;
+        char name[8] = {0};
+        if (sscanf(item.c_str(), "%7[A-Za-z]%d=%d-%d", name, &dev, &a, &b) != 4 || strcmp(name, "CUDA") != 0 || a > b || a < 0) {
+            fprintf(stderr, "error: --cascade-gpu-layers: '%s' is not CUDAn=A-B\n", item.c_str());
+            return false;
+        }
+        rs.push_back({ dev, a, b });
+        pos = end + 1;
+    }
+    for (size_t i = 1; i < rs.size(); ++i) {
+        if (rs[i].dev <= rs[i - 1].dev || rs[i].a <= rs[i - 1].b) {
+            fprintf(stderr, "error: --cascade-gpu-layers: list cards in order with rising layers\n");
+            return false;
+        }
+    }
+    if (rs.back().b >= n_block) {
+        fprintf(stderr, "error: --cascade-gpu-layers: the model has layers 0-%d\n", n_block - 1);
+        return false;
+    }
+    // llama.cpp gives card d the layers below its cumulative split share of n_block + 1 (the output head counts as
+    // one), so card counts summing to n_block + 1 place every boundary exactly; a gap goes to the next card
+    std::vector<int> ts(rs.back().dev + 1, 0);
+    int prev = -1;
+    for (size_t i = 0; i < rs.size(); ++i) {
+        const int last = i + 1 < rs.size() ? rs[i].b : n_block;
+        ts[rs[i].dev] = last - prev;
+        prev = last;
+        std::string re = "blk\\.(";
+        for (int il = rs[i].a; il <= rs[i].b; ++il) {
+            re += (il > rs[i].a ? "|" : "") + std::to_string(il);
+        }
+        out.push_back("-ot");
+        out.push_back(re + ")\\.=CUDA" + std::to_string(rs[i].dev));
+    }
+    std::string s;
+    for (size_t d = 0; d < ts.size(); ++d) {
+        s += (d ? "," : "") + std::to_string(ts[d]);
+    }
+    out.push_back("--tensor-split");
+    out.push_back(s);
+    fprintf(stderr, "cascade: --cascade-gpu-layers -> --tensor-split %s", s.c_str());
+    for (size_t i = 0; i + 1 < out.size(); i += 2) {
+        if (out[i] == "-ot") fprintf(stderr, " -ot %s", out[i + 1].c_str());
+    }
+    fprintf(stderr, "\n");
+    return true;
+}
+
+// strips the cascade flags from argv (setting their variables) and returns the rest for common_params_parse
+struct cascade_args {
+    std::vector<std::string> keep;
+    std::vector<char *> ptrs;
+    bool ok = true;
+
+    cascade_args(int argc, char ** argv) {
+        std::string model, gpu_layers;
+        bool has_ts = false;
+        for (int i = 0; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "-h" || a == "--help" || a == "--usage") {
+                cascade_print_flags();
+            }
+            if ((a == "-m" || a == "--model") && i + 1 < argc) model = argv[i + 1];
+            if (a == "-ts" || a == "--tensor-split") has_ts = true;
+            const cascade_flag * f = nullptr;
+            std::string val;
+            bool inline_val = false;
+            for (const auto & c : cascade_flags) {
+                const size_t n = strlen(c.flag);
+                if (a == c.flag || (a.size() > n && a.compare(0, n, c.flag) == 0 && a[n] == '=')) {
+                    f = &c;
+                    if (a.size() > n) { val = a.substr(n + 1); inline_val = true; }
+                    break;
+                }
+            }
+            if (!f) {
+                keep.push_back(a);
+                continue;
+            }
+            if (!inline_val) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "error: %s needs a value\n", f->flag);
+                    ok = false;
+                    return;
+                }
+                val = argv[++i];
+            }
+            if (!f->env) {
+                gpu_layers = val;
+                continue;
+            }
+            bool on = false;
+            switch (f->kind) {
+                case 'v': cascade_setenv(f->env, val.c_str()); break;
+                case 'b': if (!(ok = cascade_parse_onoff(f->flag, val, on))) return; cascade_setenv(f->env, on ? "1" : "0"); break;
+                case 'p': if (!(ok = cascade_parse_onoff(f->flag, val, on))) return; if (on) cascade_setenv(f->env, "1"); else cascade_unsetenv(f->env); break;
+                case 'n': if (!(ok = cascade_parse_onoff(f->flag, val, on))) return; if (on) cascade_unsetenv(f->env); else cascade_setenv(f->env, "1"); break;
+            }
+        }
+        if (!gpu_layers.empty()) {
+            if (has_ts) {
+                fprintf(stderr, "error: --cascade-gpu-layers writes --tensor-split itself, drop one of them\n");
+                ok = false;
+                return;
+            }
+            std::vector<std::string> extra;
+            if (!(ok = cascade_gpu_layers(gpu_layers, model, extra))) return;
+            keep.insert(keep.end(), extra.begin(), extra.end());
+        }
+        for (auto & s : keep) ptrs.push_back(s.data());
+        ptrs.push_back(nullptr);
+    }
+    int argc() const { return (int) ptrs.size() - 1; }
+    char ** argv() { return ptrs.data(); }
+};
