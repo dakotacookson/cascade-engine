@@ -807,7 +807,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         GGML_ABORT("fatal error");
     } else if (n_embd == 128 && n_head == 4 && n_batch <= 4 && ggml_cuda_lightning_indexer_dec_enabled() &&
                ((k->type == GGML_TYPE_Q8_0 && (uintptr_t) k_d % 8 == 0 && nbk2 % 8 == 0 && nbk3 % 8 == 0) ||
-                k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32)) {
+                k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32)) {
         constexpr int threads = 128;
         dim3 block(threads, 1, 1);
         dim3 grid((n_kv + threads - 1) / threads, 1, n_stream);
@@ -816,7 +816,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             lightning_indexer_kernel_dec<NT, TK><<<grid, block, 0, ctx.stream()>>>(                             \
                 q_d, k_d, w_d, m_d, dst_d, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3); \
         } else
-#define LI_DEC_TYPES(NT) LI_DEC_CASE(NT, GGML_TYPE_Q8_0) LI_DEC_CASE(NT, GGML_TYPE_F16) LI_DEC_CASE(NT, GGML_TYPE_F32)
+#define LI_DEC_TYPES(NT) LI_DEC_CASE(NT, GGML_TYPE_Q8_0) LI_DEC_CASE(NT, GGML_TYPE_Q4_0) LI_DEC_CASE(NT, GGML_TYPE_F16) LI_DEC_CASE(NT, GGML_TYPE_F32)
         LI_DEC_TYPES(1) LI_DEC_TYPES(2) LI_DEC_TYPES(3) LI_DEC_TYPES(4)
         GGML_ABORT("fatal error");
 #undef LI_DEC_TYPES
