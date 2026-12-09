@@ -112,6 +112,7 @@ jobs:
       - name: Pack
         run: |
           cp LICENSE ./build/bin/
+          cp cascade/tools/cascade-plan.py ./build/bin/
           tar -czvf ${NAME}.tar.gz --transform "s,^\.,${NAME}," -C ./build/bin .
 
       - name: Upload
@@ -165,6 +166,7 @@ jobs:
       - name: Pack
         run: |
           cp LICENSE ./build/bin/
+          cp cascade/tools/cascade-plan.py ./build/bin/
           tar -czvf ${NAME}.tar.gz --transform "s,^\.,${NAME}," -C ./build/bin .
 
       - name: Upload
@@ -218,6 +220,9 @@ jobs:
 
       - name: Smoke test
         run: .\build\bin\Release\llama-cascade-server.exe --version
+
+      - name: Add the layout planner
+        run: Copy-Item cascade\tools\cascade-plan.py .\build\bin\Release\
 
       - name: Upload
         uses: actions/upload-artifact@v7
@@ -340,4 +345,4 @@ jobs:
           ls -la dist
           gh release create "$TAG" dist/cascade-*.tar.gz dist/cascade-*.zip \
             --repo "$GITHUB_REPOSITORY" --title "Cascade $TAG" \
-            --notes "Drop-in binaries. CUDA builds include the CUDA 12.8 runtime: only an NVIDIA driver for CUDA 12.8 or newer is needed. Linux: unpack and run ./llama-cascade-server. Windows: unzip and run llama-cascade-server.exe."
+            --notes "Drop-in binaries. CUDA builds include the CUDA 12.8 runtime: only an NVIDIA driver for CUDA 12.8 or newer is needed. Linux: unpack and run ./llama-cascade-server. Windows: unzip and run llama-cascade-server.exe. To tune a layout: run llama-cascade-server --cascade-probe <your usual flags> --cascade-probe-out report.json on each machine, then python3 cascade-plan.py report.json [remote.json=HOST:PORT ...] --scripts out (Python 3, no packages needed)."

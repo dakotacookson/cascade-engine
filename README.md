@@ -8,7 +8,7 @@ Created by **Dakota Cookson**
 
 [![Fork of llama.cpp](https://img.shields.io/badge/fork%20of-llama.cpp-1f6feb?style=for-the-badge&logo=github)](https://github.com/ggml-org/llama.cpp)
 [![License: MIT](https://img.shields.io/badge/license-MIT-555555?style=for-the-badge)](LICENSE)
-[![CUDA](https://img.shields.io/badge/CUDA-RTX%2030%20%7C%2020%20%7C%20P100-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](#the-rig)
+[![CUDA](https://img.shields.io/badge/CUDA-RTX%2040%20%7C%2030%20%7C%2020%20%7C%20P100-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](#the-rig)
 
 [![Decode](https://img.shields.io/badge/decode%20%40%20249K%20context-91.8%20t%2Fs-2ea043?style=flat-square)](#one-box-256k-window)
 [![Prompt reading](https://img.shields.io/badge/prompt%20reading-2%2C388%20t%2Fs-2ea043?style=flat-square)](#one-box-256k-window)
@@ -199,6 +199,35 @@ aibox1 alone (91.8 t/s at 249K) beats any two-box layout (51.1 t/s). Two boxes a
 
 </details>
 
+### Any model: the probe and the tuner
+
+Cascade no longer needs a hand-made layout. `--cascade-probe` measures the model on each machine (every layer
+boundary, each card's time per layer, the output head), and `cascade/tools/cascade-plan.py` turns those reports into
+a layout and ready-to-run launch scripts. It works from the model's own layers, so it is not tied to Qwen4: it has
+been run on Qwen4-35B-A3B, Qwen3.5-4B, LFM3-2B and Gemma 2 2B. Same 30K-token prompt, 128 tokens out:
+
+| Qwen4-35B-A3B, 30K prompt | Decode | Prompt reading |
+|:---|---:|---:|
+| aibox1, hand-made layout | 94.5 t/s | 2,655 t/s |
+| **aibox1, tuner's layout** | **98.1 t/s** | 2,551 t/s |
+| Two boxes, hand-made layout (layers 18-32 on aibox3) | 68.3 t/s | 997 t/s |
+| **Two boxes, tuner's layout** (layers 31-35 on aibox3) | **78.9 t/s** | **1,895 t/s** |
+
+Given both machines, the tuner picks aibox1 alone for Qwen4 (two boxes are for capacity, see above); the two-box
+rows use `--use-all`, which makes it give every machine layers.
+
+| LFM3-2B, 30K prompt | stock llama.cpp | **Cascade, tuner's layout** | gain |
+|:---|---:|---:|:---:|
+| aibox1: decode | 179.1 t/s | **332.0 t/s** | **1.85x** |
+| aibox1: prompt reading | 8,059 t/s | **14,922 t/s** | **1.85x** |
+| Winbox (Windows 11): decode | 143.2 t/s <sup>4</sup> | **259.0 t/s** | **1.81x** |
+| Winbox (Windows 11): prompt reading | 10,633 t/s <sup>4</sup> | **13,337 t/s** | 1.25x |
+
+<sup>4</sup> On Winbox the baseline is the plain `llama-server` from the same build, not a separate upstream build.
+
+For a small model the tuner puts every layer on the fastest card: stock spreads it over all cards and pays a handoff
+at each boundary. Stock runs the same flags in every row.
+
 ### Older cards: the Tesla P100
 
 The second box has a Tesla P100 (Pascal, sm_60, 2016). It has no int8 dot-product instruction, which llama.cpp's
@@ -308,6 +337,13 @@ flowchart LR
 
 ### 1. Build
 
+Release archives for Linux and Windows (CUDA 12.8, or CPU only) are built by
+[`cascade-release.yml`](.github/workflows/cascade-release.yml) for every `v*` tag. Each holds `llama-cascade-server`,
+the stage server, the stock llama.cpp tools and the tuner (`cascade-plan.py`); the CUDA archives cover every card from
+the P100 to the RTX 50 series, and the CPU code picks the best variant for the processor at start.
+
+To build it yourself:
+
 ```bash
 git clone git@github.com:dakotacookson/cascade-engine.git
 cd cascade-engine
@@ -322,6 +358,9 @@ cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="60;61;75;86;89;120" -D
   -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN'
 cmake --build build --target llama-cascade-server -j
 ```
+
+On Windows, from a Visual Studio 2022 developer prompt with the CUDA toolkit installed, the same `cmake` lines work
+with `-G Ninja`. The Cascade programs build whenever the server does (`-DLLAMA_BUILD_CASCADE=OFF` leaves them out).
 
 ### 2. Run on one box
 
@@ -340,6 +379,30 @@ build/bin/llama-cascade-server \
 
 On three GPUs the layer split is chosen for you (15,13,14 with q8_0; 17,13,12 with q4_0). `-ts`, `--cascade-ts`
 or `--cascade-gpu-layers` overrides it. Every cascade setting is a flag like the ones above: see [Settings](#settings).
+
+### 2b. Let the tuner pick the layout
+
+Run the probe on each machine with the flags you serve with; it adds nothing of its own and writes one report:
+
+```bash
+llama-cascade-server --cascade-probe <your usual flags> --cascade-probe-out main.json      # the main machine
+llama-cascade-server --cascade-probe <its flags> --cascade-probe-out box2.json             # each other machine
+```
+
+Then plan. The first report is the main machine; each other one is `REPORT=HOST:PORT`, the address its stage server
+will listen on:
+
+```bash
+python3 cascade/tools/cascade-plan.py main.json box2.json=10.0.0.36:47500 --scripts plan/
+```
+
+It prints the layout, the flags, its next best layouts and the draft vocabulary, and writes `plan/main.sh` and one
+stage script per machine (`.cmd` for a Windows machine) with your flags and the planned layout. Start the stage
+scripts, then `main.sh`. If the best layout uses only some machines, it says so and writes only their scripts.
+
+The probe takes from under a minute (2B models) to about 7 minutes (Qwen4-35B, 40 layers). If a step crashes, the
+probe runs again without it and the report lists it under `skipped`; the tuner plans around missing data and says
+where it estimated.
 
 ### 3. Drop it into llama-swap or the Llama RPC Farm
 
@@ -404,7 +467,7 @@ On/off flags take `on` or `off`.
 | Flag | Default | What it does |
 |:---|:---|:---|
 | **Layout** | | |
-| `--cascade-gpu-layers CUDA0=A-B,...` | | layers per card; writes the matching `-ot` and `--tensor-split` |
+| `--cascade-gpu-layers DEV=A-B,...` | | layers per card (`CUDA0`, `ROCm1`, `Vulkan0`, ... as `--list-devices` shows them), any card order; writes the matching `--device`, `-ot` and `--tensor-split` |
 | `--cascade-ts A,B,C` | 15,13,14 on Qwen4 with 3 cards | tensor split when `-ts` is not given |
 | `--cascade-split B1,B2,...` | | stage boundaries in layers |
 | `--cascade-remote I=HOST:PORT,...` | | stages run by another machine |
@@ -413,11 +476,15 @@ On/off flags take `on` or `off`.
 | `--cascade-net-f16 on\|off` | off | send stream rows as f16 (smaller, not bit-exact) |
 | `--cascade-net-window N` | 2 | network requests in flight per stage |
 | `--cascade-pipe-lead N` | 4 | prompt chunks a stage may run ahead of the next |
+| `--cascade-pp on\|off` | | allow pipeline parallelism with tensor overrides |
+| `--cascade-ple-host on\|off` | on | keep the per-layer token table in host memory |
+| `--cascade-input-net on\|off` | on | host memory for graph inputs a stage leaves unused, so filling them cannot crash (the probe always on) |
 | **Stage server** (`--cascade-stage`) | | |
 | `--cascade-stage-layers BEGIN,END` | | layers this machine runs |
 | `--cascade-stage-listen HOST:PORT` | 0.0.0.0:47500 | where it listens |
 | `--cascade-stage-rs N` | 2 | recurrent state slots |
 | `--cascade-stage-max-states N` | 64 | saved states kept |
+| `--cascade-stage-firewall on\|off` | on | Windows: add a firewall rule for this program and port (asks for admin rights if needed) |
 | **Speculative decoding** | | |
 | `--cascade-mtp N` | from `--spec-draft-n-max` | MTP draft tokens per step, 0 off |
 | `--cascade-load-mtp on\|off` | on | load the MTP head even when drafting is off |
@@ -426,12 +493,17 @@ On/off flags take `on` or `off`.
 | `--cascade-spec-min-p P` | 0 | stop a draft below this probability |
 | `--cascade-spec-sample on\|off` | on | sampled (not greedy) verification |
 | `--cascade-spec-cost on\|off` | off | size drafts by measured step cost |
+| `--cascade-mtp-rank on\|off` | off | log the rank of each drafted token |
 | **Sampling and cache** | | |
 | `--cascade-gpu-topk N` | 64 | candidates picked on the GPU; 0 copies all logits |
 | `--cascade-ckpt-every N` | 16384 | prompt tokens between state checkpoints |
 | `--cascade-ckpt-max N` | 16 | checkpoints kept |
 | `--cascade-kpool-gpu`, `--cascade-kpool-view` | on | index pool on the GPU |
 | `--cascade-warmup on\|off` | on | warm-up pass at start |
+| `--cascade-early on\|off` | off | early-exit guess from each stage |
+| **Probe** (`--cascade-probe`) | | |
+| `--cascade-probe-out FILE` | stdout | where the report goes (a crash list goes to `FILE.skip`) |
+| `--cascade-probe-text FILE` | built-in sample | text the draft vocabulary coverage is measured on |
 | **Older cards** | | |
 | `--p100-kernels on\|off` | on | FP16 matvec kernels on the Tesla P100 (only that card) |
 | `--p100-norm-fusion on\|off` | on | P100 norm + matvec fusion |
@@ -441,9 +513,39 @@ On/off flags take `on` or `off`.
 | `--cuda-p2p on\|off` | | direct copies between cards |
 | `--cuda-li-dec on\|off` | on | indexer decode kernel |
 | `--cuda-compact-chunked on\|off` | on | chunked attention over the selected keys |
-| `--cascade-prof A:B`, `--cascade-host-prof on\|off` | off | profiling |
+| `--cuda-cascade-fusion on\|off` | off | extra op fusion (sigmoid-mul-add, scale-silu) |
+| `--cuda-get-rows-full-block on\|off` | off | 256-thread `get_rows` blocks |
+| **Profiling and the harness** | | |
+| `--cascade-prof A:B` | | CUDA profiler from step A to step B |
+| `--cascade-host-prof on\|off` | off | host-side timing log |
+| `CASCADE_TRACE=FILE` (variable only) | | per-split timings as JSON lines; serializes the cards, so slower |
+| `--cascade-nseq N`, `--cascade-serve MODE` | | `llama-cascade-run` only |
 
-The P100 flags only change what runs on a P100; every other card runs exactly what it ran before.
+The P100 flags only change what runs on a P100; every other card runs exactly what it ran before. The `--cuda-*`
+and `--p100-*` flags do nothing on other backends.
+
+**Modes.** The first argument picks what `llama-cascade-server` runs; the rest are the usual flags:
+
+| Mode | What it runs |
+|:---|:---|
+| (none) | the OpenAI-compatible server |
+| `--cascade-stage` | a stage server for another machine's engine (same as `llama-cascade-stage`) |
+| `--cascade-probe` | the probe: measures this machine and writes a report for the tuner |
+| `--cascade-run` | the test harness (same as `llama-cascade-run`) |
+
+**Tuner** (`cascade-plan.py MAIN.json [REPORT=HOST:PORT ...]`):
+
+| Option | Default | What it does |
+|:---|:---|:---|
+| `--at N` | the probe's `--ctx-size` | cache fill to plan for |
+| `--draft N` | 2 (0 when the model has no MTP head) | draft tokens per step |
+| `--reserve-gb G` | 0.5 | memory left free on every card |
+| `--net-ms MS` | 2.1 | network round trip per remote stage per step |
+| `--accept P` | 0.75 | draft acceptance assumed when choosing the draft vocabulary |
+| `--use-all` | | only layouts that give layers to every listed machine |
+| `--scripts DIR` | | write `main.sh` (or `.cmd`) and one stage script per machine |
+| `--bin PATH` | the probed binary | engine binary the scripts run |
+| `--json` | | also print the plan as JSON |
 
 ---
 
@@ -455,13 +557,14 @@ Mostly older gaming hardware in a home lab.
 |:---|:---|:---:|:---|
 | **aibox1** | RTX 3080 Ti 12 GB, 2x RTX 3060 12 GB | 36 GB | main server: the whole model, alone, at 256K |
 | **aibox3** | RTX 2060 SUPER 8 GB, Tesla P100 16 GB, RTX 2060 12 GB | 36 GB | second box for two-box mode |
+| **Winbox** | RTX 4080 16 GB, RTX 3050 6 GB | 22 GB | Windows 11 test box (also a desktop) |
 
 | | |
 |:---|:---|
 | **CPU and RAM (aibox1)** | Ryzen 5 3600, 24 GB |
 | **Model** | Qwen4-35B-A3B, abliterated, Mix-33G GGUF: mixture of experts with 3B active, sparse attention with a learned indexer, built-in MTP draft head |
 | **Serving stack** | Llama RPC Farm: llama-swap behind an API gateway. Cascade replaces the farm's `llama-server` for this model |
-| **Speed tests** | temperature 1, top-p 0.95, top-k 20, MTP with 2 drafts |
+| **Speed tests** | temperature 1, top-p 0.95, top-k 20, MTP with 2 drafts on models that have an MTP head |
 | **Exactness tests** | temperature 0 |
 
 ---
