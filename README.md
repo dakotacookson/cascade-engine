@@ -1,3 +1,7 @@
+> **This is Cascade Engine**, a llama.cpp fork that serves Qwen4-35B-A3B at a near-full 256K context at 84 t/s on
+> three 12 GB gaming GPUs (1.7x decode, 2.6x prompt reading vs stock), and 5-18x faster than stock RPC across two
+> boxes. Setup, numbers and how it works: [cascade/README.md](cascade/README.md). The upstream llama.cpp README follows.
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
