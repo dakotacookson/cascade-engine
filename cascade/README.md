@@ -50,17 +50,46 @@ The stock baseline is not plain upstream: it is the farm's own build with the up
 Live through the farm's gateway (key auth, llama-swap, generated start script) the same prompt runs at
 **83.1 t/s decode and 2,195 t/s prompt reading**, and 84.8 t/s on the next turn.
 
-### Two boxes (aibox1 + aibox3 over the LAN), 32K window
+### Two boxes (aibox1 + aibox3 over the LAN), 32K window: Cascade vs stock RPC
 
-| Test | stock llama.cpp RPC | **Cascade stages** | |
+Same model, same two machines, same 32K window. Stock llama.cpp splits the model with `ggml-rpc`; Cascade runs layers
+18-27 as a remote stage on aibox3 (`--cascade-stage`) and the rest on aibox1.
+
+| Test | stock llama.cpp RPC | **Cascade stages** | gain |
 |---|---|---|---|
-| 30K prompt: prompt reading | 41 t/s (12 minutes) | **754 t/s (40 seconds)** | **18x** |
-| 30K prompt: decode | 11.7 t/s | **60.5 t/s** | **5x** |
-| Short prompt, code | 69.9 t/s | 72.4 t/s | |
-| Short prompt, prose | 19.8 t/s | **61.4 t/s** | **3x** |
+| 30K prompt: prompt reading | 41 t/s (12 min 12 s) | **754 t/s (40 s)** | **18x** |
+| 30K prompt: decode | 11.7 t/s | **60.5 t/s** | **5.2x** |
+| Next turn on the 30K chat | 48.5 t/s | **63.0 t/s** | 1.3x |
+| Short prompt, code | 69.9 t/s | **72.4 t/s** | 1.04x |
+| Short prompt, prose | 19.8 t/s | **61.4 t/s** | **3.1x** |
+| Short prompt: prompt reading | 10 t/s | **135 t/s** | 13x |
 
-Stock RPC ships tensors between machines op by op. Cascade sends one 32 KB hidden state per token per stage
-boundary, so the network costs about 2 ms per step.
+**Why stock RPC is slow:** it ships work between machines op by op, with a network round trip for many of them, and it
+reads the prompt in small serial pieces. **Why Cascade is not:** each machine owns whole layers and its own KV cache,
+the only traffic is one 32 KB hidden state per token per boundary (about 2.1 ms per step, flat at any context), and
+prompt chunks stream through both boxes as a pipeline.
+
+### The P100 problem: where a two-box decode step goes
+
+Measured per generated token with 15 layers (18-32) on aibox3, short context:
+
+| Part of the step | Hardware | Layers | Time |
+|---|---|---|---|
+| Stage 0 | aibox1: 3080 Ti + 3060 | 0-17 | 7.0 ms |
+| Network, there and back | LAN (TCP) | | 2.1 ms |
+| **Stage 1** | **aibox3: 2060 SUPER + P100 + 2060** | **18-32** | **19.8 ms** |
+| Stage 2 + output + MTP | aibox1: 3060 | 33-39 | 6.7 ms |
+| Draft and sampling | aibox1 | | 3.8 ms |
+
+Per layer, aibox3 takes about **1.3 ms against about 0.4 ms on aibox1: 3.4x slower**. The network is not the
+bottleneck; aibox3's cards are. The Tesla P100 (Pascal, sm_60) has no fast int8 dot-product instruction, which the
+quantized matrix kernels rely on, and the 2060s are a generation behind the 3060s. On its own, aibox3 also decodes a
+30K prompt at 55 t/s where aibox1 alone (stock) does 72.5 t/s.
+
+So today **two boxes are for capacity, not speed**: aibox1 alone at 256K (84 t/s) beats any two-box layout, and two
+boxes are how the model reaches 512K. The fix in progress is to keep attention layers off the P100, give aibox3 fewer
+layers, and use the memory q4_0 frees on aibox1 to take them back. (The two-box runs past 30K were measured before
+the q4_0 fix and are being redone, so they are left out here.)
 
 ## How it gets there
 
