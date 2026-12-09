@@ -28,6 +28,10 @@
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <regex>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -1444,9 +1448,68 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
     return buft_list;
 }
 
+// CASCADE_SKIP_TENSORS: place the matching tensors of a host context in a MAP_NORESERVE range (Linux, macOS);
+// the loader leaves them unread. Returns the buffer that holds them, nullptr when nothing was placed.
+static ggml_backend_buffer_t alloc_skipped_tensors(ggml_context * ctx, ggml_backend_buffer_type_t buft,
+                                                   std::vector<std::pair<void *, size_t>> & maps) {
+#ifdef _WIN32
+    (void) ctx; (void) buft; (void) maps;
+    return nullptr;
+#else
+    static const char * skip_env = getenv("CASCADE_SKIP_TENSORS");
+    if (!skip_env || !*skip_env || !ggml_backend_buft_is_host(buft)) {
+        return nullptr;
+    }
+    static const std::regex skip_re(skip_env);
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    std::vector<std::pair<ggml_tensor *, size_t>> placed;
+    size_t total = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->data == nullptr && t->view_src == nullptr && std::regex_search(ggml_get_name(t), skip_re)) {
+            placed.emplace_back(t, total);
+            total += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
+        }
+    }
+    if (placed.empty()) {
+        return nullptr;
+    }
+    total += align;
+    void * p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) {
+        return nullptr; // the normal allocation takes them
+    }
+    maps.emplace_back(p, total);
+    char * base = (char *) GGML_PAD((uintptr_t) p, align);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_buffer_t buf = cpu ? ggml_backend_dev_buffer_from_host_ptr(cpu, base, total - align, total - align) : nullptr;
+    if (!buf) {
+        munmap(p, total);
+        maps.pop_back();
+        return nullptr;
+    }
+    for (const auto & [t, off] : placed) {
+        if (ggml_backend_tensor_alloc(buf, t, base + off) != GGML_STATUS_SUCCESS) {
+            GGML_ABORT("cannot place skipped tensor %s", ggml_get_name(t));
+        }
+    }
+    LLAMA_LOG_INFO("%s: CASCADE_SKIP_TENSORS: %zu %s tensors (%.2f GiB) in reserved address space\n", __func__,
+                   placed.size(), ggml_backend_buft_name(buft), total/1073741824.0);
+    return buf;
+#endif
+}
+
 struct llama_model::impl {
     impl() = default;
-    ~impl() = default;
+    ~impl() {
+#ifndef _WIN32
+        for (const auto & [p, n] : skip_maps) {
+            munmap(p, n);
+        }
+#endif
+    }
+
+    // address ranges for host tensors left unread (CASCADE_SKIP_TENSORS): reserved, never touched, not charged
+    std::vector<std::pair<void *, size_t>> skip_maps;
 
     uint64_t n_elements = 0;
 
@@ -2072,7 +2135,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
+                // a cascade stage leaves the tensors of the layers other machines run unread: give them address space
+                // that is not charged against the machine's memory, so a stage with few layers loads on a small machine
+                ggml_backend_buffer_t skip_buf = ctx_key.lazy ? nullptr : alloc_skipped_tensors(ctx, buft, pimpl->skip_maps);
+                if (skip_buf) {
+                    bufs.emplace_back(skip_buf);
+                }
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                if (buf == nullptr && skip_buf) {
+                    buf = ggml_backend_buft_alloc_buffer(buft, 0); // every tensor was skipped
+                }
             }
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
@@ -3398,7 +3470,17 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 const bool mtp_on_hybrid_nemotron =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
 
+                // a cascade stage runs layers [cascade_il_begin, cascade_il_end) and keeps the memory of those only
+                const bool stage_part = params.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
+                    (cparams.cascade_il_begin > 0 || (cparams.cascade_il_end >= 0 && cparams.cascade_il_end < (int32_t) hparams.n_layer()));
+                const uint32_t stage_b = std::max(0, cparams.cascade_il_begin);
+                const uint32_t stage_e = cparams.cascade_il_end < 0 ? hparams.n_layer() : (uint32_t) cparams.cascade_il_end;
+
                 if (llm_arch_is_recurrent(arch)) {
+                    llama_memory_recurrent::layer_filter_cb filter_stage = nullptr;
+                    if (stage_part) {
+                        filter_stage = [stage_b, stage_e](uint32_t il) { return il >= stage_b && il < stage_e; };
+                    }
                     res = new llama_memory_recurrent(
                             *this,
                             params.no_alloc,
@@ -3409,7 +3491,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             cparams.n_seq_max,
                             cparams.n_rs_seq,
                             false,
-                            nullptr);
+                            filter_stage);
                 } else if (llm_arch_is_hybrid(arch) && !mtp_on_hybrid_qwen && !mtp_on_hybrid_nemotron) {
                     // The main difference between hybrid architectures is the
                     // layer filters, so pick the right one here
@@ -3481,6 +3563,20 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             filter_recr = in_stage(filter_recr);
                             filter_idx  = in_stage(filter_idx);
                         }
+                    }
+
+                    // a cascade stage of a hybrid arch: its own layers only
+                    if (stage_part && arch != LLM_ARCH_QWEN4EXP && !llama_cascade_arch_generic(arch)) {
+                        const uint32_t b = stage_b;
+                        const uint32_t e = stage_e;
+                        auto in_stage = [&, b, e](llama_memory_hybrid::layer_filter_cb f, bool recr) -> llama_memory_hybrid::layer_filter_cb {
+                            if (f) {
+                                return [f, b, e](uint32_t il) { return il >= b && il < e && f(il); };
+                            }
+                            return [&, b, e, recr](uint32_t il) { return il >= b && il < e && il < hparams.n_layer() && hparams.is_recr(il) == recr; };
+                        };
+                        filter_attn = in_stage(filter_attn, false);
+                        filter_recr = in_stage(filter_recr, true);
                     }
 
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
@@ -3572,10 +3668,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
 
                     // a cascade stage keeps the cache of its own layers only
-                    if (llama_cascade_arch_generic(arch) && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
-                        (cparams.cascade_il_begin > 0 || cparams.cascade_il_end < (int32_t) hparams.n_layer())) {
-                        const uint32_t b = cparams.cascade_il_begin;
-                        const uint32_t e = cparams.cascade_il_end;
+                    if (stage_part) {
+                        const uint32_t b = stage_b;
+                        const uint32_t e = stage_e;
                         filter = [f = filter, b, e](uint32_t il) { return il >= b && il < e && (!f || f(il)); };
                     }
 
@@ -3666,6 +3761,12 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // add the LM head (if the context outputs logits)
     llm->build_logits();
 
+    // GPU top-k of the last cascade stage, for models with no stage code of their own (the others build it themselves)
+    if (arch != LLM_ARCH_QWEN4EXP && !llama_cascade_arch_generic(arch) && llm->res->t_logits && params.cparams.cascade_out_topk > 0) {
+        llm->res->t_logits = llm->build_cascade_topk(llm->res->t_logits);
+        ggml_build_forward_expand(llm->res->get_gf(), llm->res->t_logits);
+    }
+
     // add backend sampling layers (if any)
     llm->build_sampling();
 
@@ -3678,6 +3779,11 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     llm->build_layer_inp_dev();
 
     llm->build_h_nextn_dev();
+
+    // a cascade stage of a model with no stage code of its own: cut the whole-model graph at the layer boundaries
+    if (arch != LLM_ARCH_QWEN4EXP && !llama_cascade_arch_generic(arch) && !llm->build_cascade_cut()) {
+        return nullptr;
+    }
 
     llm->res->set_outputs(params);
 

@@ -637,7 +637,7 @@ void llm_graph_input_gemma4_prune::set_input(const llama_ubatch * ubatch) {
     }
 
     auto copy_mask = [&](const ggml_tensor * full, ggml_tensor * out) {
-        if (take.empty() || !out->buffer) {
+        if (take.empty() || !llm_input_live(out)) {
             return;
         }
 

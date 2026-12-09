@@ -427,10 +427,10 @@ void llm_graph_input_hy_v4_flash::set_input(const llama_ubatch * ubatch) {
         llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
     }
     for (size_t e = 0; e < engram_ids.size(); ++e) {
-        if (engram_ids[e]->buffer) {
+        if (llm_input_live(engram_ids[e])) {
             ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
         }
-        if (engram_valid[e]->buffer) {
+        if (llm_input_live(engram_valid[e])) {
             ggml_backend_tensor_set(engram_valid[e], valid[e].data(), 0, valid[e].size()*sizeof(float));
         }
     }

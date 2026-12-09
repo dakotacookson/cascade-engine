@@ -318,14 +318,14 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
         }
         for (size_t e = 0; e < engram_ids.size(); ++e) {
-            if (engram_ids[e]->buffer) {
+            if (llm_input_live(engram_ids[e])) {
                 ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
             }
         }
     }
 
     // embedding (image) tokens are hashed DEAD and get no Engram contribution (gate 0)
-    if (engram_keep && engram_keep->buffer) {
+    if (llm_input_live(engram_keep)) {
         std::vector<float> keep(ubatch->n_tokens);
         for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
             const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[i]);
@@ -334,7 +334,7 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(engram_keep, keep.data(), 0, keep.size()*sizeof(float));
     }
 
-    if (cand_pin && cand_pin->buffer) {
+    if (llm_input_live(cand_pin)) {
         const auto & plan = cand_plan(*ubatch);
         const int64_t n_blk = cand_pin->ne[0];
         const int64_t bs    = model.hparams.dsv41_cand_block_size;

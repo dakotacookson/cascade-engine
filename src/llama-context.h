@@ -155,6 +155,9 @@ struct llama_context {
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
     // returns nullptr only if ret != GGML_STATUS_SUCCESS
+    bool alloc_unused_inputs(llm_graph_result * res);
+    bool input_net = true; // CASCADE_INPUT_NET
+
     llm_graph_result * process_ubatch(
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,

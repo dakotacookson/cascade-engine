@@ -892,6 +892,14 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// inputs no node reads get host memory (llama_context::alloc_unused_inputs) so that filling them cannot crash; they
+// are tagged, and an input is worth filling only when it is live
+inline const char llm_unused_input_tag = 0;
+
+inline bool llm_input_live(const ggml_tensor * t) {
+    return t && t->buffer && t->extra != &llm_unused_input_tag;
+}
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -1100,6 +1108,9 @@ public:
     std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> hdmd_inputs;
 
     ggml_context_ptr ctx_compute;
+
+    // host memory for inputs no node reads (e.g. attention inputs of a cascade stage with no attention layer)
+    ggml_backend_buffer_ptr buf_unused_inputs;
 
     // memory buffers used to evaluate the model
     std::unique_ptr<uint8_t[]> buf_compute_meta;
@@ -1376,6 +1387,12 @@ struct llm_graph_context {
     ggml_tensor * build_cascade_inp() const;
     bool          build_cascade_out(ggml_tensor * cur, ggml_tensor * inp_pos, ggml_tensor * inp_out_ids) const;
     ggml_tensor * build_cascade_topk(ggml_tensor * logits) const;
+    // the output head an MTP draft scores with: the first CASCADE_DRAFT_VOCAB rows of w (a view, no copy) when set
+    ggml_tensor * build_cascade_draft_head(ggml_tensor * w) const;
+    // any model: keep only layers [cascade_il_begin, cascade_il_end) of the built graph. The output of the layer before
+    // becomes the stage input and the output of the last layer the stage output (both the tensors the model names
+    // l_out). False if the model cannot be cut there: its stage output needs something another stage computes.
+    bool build_cascade_cut() const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;

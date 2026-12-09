@@ -81,7 +81,7 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
                const char * name_tag,
                      bool   is_indexer) :
-    model(model), hparams(hparams), v_trans(v_trans),
+    model(model), hparams(hparams), v_trans(v_trans), type_k_cfg(type_k), type_v_cfg(type_v),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
@@ -1277,11 +1277,11 @@ bool llama_kv_cache::get_has_shift() const {
 }
 
 ggml_type llama_kv_cache::type_k() const {
-    return layers[0].k->type;
+    return type_k_cfg;
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return type_v_cfg;
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
@@ -1422,7 +1422,17 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
 
+// a layer another cascade stage holds: a placeholder of the right shape that the stage graph cut removes
+static ggml_tensor * cascade_skip(ggml_context * ctx, int64_t a, int64_t b = 1, int64_t c = 1, int64_t d = 1) {
+    ggml_tensor * t = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, a, b, c, d);
+    ggml_set_name(t, "cascade_skip");
+    return t;
+}
+
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    if (map_layer_ids.find(il) == map_layer_ids.end()) {
+        return cascade_skip(ctx, hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, sinfo.s1 - sinfo.s0 + 1);
+    }
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * k = layers[ikv].k;
@@ -1443,6 +1453,11 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    if (map_layer_ids.find(il) == map_layer_ids.end()) {
+        const int64_t ns = sinfo.s1 - sinfo.s0 + 1;
+        return v_trans ? cascade_skip(ctx, n_kv, hparams.n_head_kv(il), hparams.n_embd_head_v(il), ns)
+                       : cascade_skip(ctx, hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, ns);
+    }
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
@@ -1475,7 +1490,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
-    if (!ggml_needs_scale(type_k())) {
+    if (!ggml_needs_scale(type_k()) || map_layer_ids.find(il) == map_layer_ids.end()) {
         return nullptr;
     }
 
@@ -1485,7 +1500,7 @@ ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
 }
 
 ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
-    if (!ggml_needs_scale(type_v())) {
+    if (!ggml_needs_scale(type_v()) || map_layer_ids.find(il) == map_layer_ids.end()) {
         return nullptr;
     }
 
@@ -1497,6 +1512,9 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
+    if (map_layer_ids.find(il) == map_layer_ids.end()) {
+        return cascade_skip(ctx, 1);
+    }
     const int32_t ikv = map_layer_ids.at(il);
 
     ggml_tensor * k = layers[ikv].k;
@@ -1532,6 +1550,9 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
+    if (map_layer_ids.find(il) == map_layer_ids.end()) {
+        return cascade_skip(ctx, 1);
+    }
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
@@ -1630,6 +1651,11 @@ std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
 }
 
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    // unallocated when the graph has no layer that writes this cache (a cascade stage of other layer kinds only)
+    if (!llm_input_live(dst)) {
+        return;
+    }
+
     const uint32_t n_tokens = ubatch->n_tokens;
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
@@ -1646,6 +1672,11 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
 }
 
 void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    // unallocated when the graph has no layer that writes this cache (a cascade stage of other layer kinds only)
+    if (!llm_input_live(dst)) {
+        return;
+    }
+
     const uint32_t n_tokens = ubatch->n_tokens;
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
@@ -1921,7 +1952,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
-    if (attn_mask.rows && attn_mask.rows->buffer) {
+    if (llm_input_live(attn_mask.rows)) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
         GGML_ASSERT(n_stream == 1);
 
@@ -1935,9 +1966,9 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
-    if (attn_mask.raw && attn_mask.raw->buffer) {
+    if (llm_input_live(attn_mask.raw)) {
         ggml_tensor * dst = attn_mask.raw;
-        const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
+        const int32_t * rows = llm_input_live(attn_mask.rows) ? (const int32_t *) attn_mask.rows->data : nullptr;
 
         const uint32_t n_tokens = ubatch->n_tokens;
 
@@ -2328,7 +2359,7 @@ public:
 void llm_graph_input_k_shift::set_input(const llama_ubatch * ubatch) {
     GGML_UNUSED(ubatch);
 
-    if (k_shift && k_shift->buffer) {
+    if (llm_input_live(k_shift)) {
         kv_self->set_input_k_shift(k_shift);
     }
 }

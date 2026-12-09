@@ -131,6 +131,10 @@ public:
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
 
+    // placeholders for the layers the filter leaves out (another cascade stage holds them): never allocated
+    ggml_context_ptr ctx_skip;
+    std::vector<ggml_tensor *> r_skip, s_skip, p_skip, spk_skip, spv_skip, spgb_skip;
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;

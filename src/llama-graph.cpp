@@ -1,4 +1,6 @@
 #include "llama-graph.h"
+#include <unordered_map>
+#include <functional>
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -566,7 +568,7 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_n_rs();
 
-    if (s_copy) {
+    if (llm_input_live(s_copy)) {
         GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
         int32_t * data = (int32_t *) s_copy->data;
 
@@ -580,8 +582,8 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
-    if (!has_rep) {
-        return;
+    if (!has_rep || !llm_input_live(rep_n)) {
+        return; // no recurrent layer in this graph
     }
 
     const int64_t n_seqs = ubatch->n_seqs;
@@ -743,16 +745,16 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
 
 void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     // the idxs are left unallocated when the KV cache is bypassed during training
-    if (self_k_idxs && self_k_idxs->buffer) {
+    if (llm_input_live(self_k_idxs)) {
         mctx->set_input_k_idxs(self_k_idxs, ubatch);
     }
-    if (self_v_idxs && self_v_idxs->buffer) {
+    if (llm_input_live(self_v_idxs)) {
         mctx->set_input_v_idxs(self_v_idxs, ubatch);
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
     // (e.g. DFlash's KV-injection pass)
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    if (llm_input_live(self_attn_mask.raw)) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
 }
@@ -832,7 +834,7 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
     mctx->get_mla()->set_input_k_idxs(self_k_idxs_mla, ubatch);
 
     // leave unallocated when the top-k layers use the indexer mask
-    if (self_attn_mask_mla.raw->buffer) {
+    if (llm_input_live(self_attn_mask_mla.raw)) {
         mctx->get_mla()->set_input_attn_mask(self_attn_mask_mla, ubatch, cparams.causal_attn);
     }
 
@@ -880,7 +882,7 @@ bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params)
 
 void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
-    if (self_k_idxs && self_k_idxs->buffer) {
+    if (llm_input_live(self_k_idxs)) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
         if (self_v_idxs) {
             mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
@@ -891,7 +893,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
 
     // swa tensors may not be allocated if there are no SWA attention layers
-    if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
+    if (llm_input_live(self_k_idxs_swa)) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
         if (self_v_idxs_swa) {
             mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
@@ -909,22 +911,22 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     // base tensors may not be allocated if there are no non-SWA attention layers
-    if (self_k_idxs && self_k_idxs->buffer) {
+    if (llm_input_live(self_k_idxs)) {
         res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
       //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
 
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    if (llm_input_live(self_attn_mask.raw)) {
         res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
-    if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
+    if (llm_input_live(self_k_idxs_swa)) {
         res &= self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
       //res &= self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
 
-    if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
+    if (llm_input_live(self_attn_mask_swa.raw)) {
         res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
     }
 
@@ -933,7 +935,7 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
 void llm_graph_input_attn_k_iswa::set_input(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
-    if (self_k_idxs && self_k_idxs->buffer) {
+    if (llm_input_live(self_k_idxs)) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
     }
 
@@ -941,7 +943,7 @@ void llm_graph_input_attn_k_iswa::set_input(const llama_ubatch * ubatch) {
     mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
 
     // swa tensors may not be allocated if there are no SWA attention layers
-    if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
+    if (llm_input_live(self_k_idxs_swa)) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
     }
 
@@ -956,20 +958,20 @@ bool llm_graph_input_attn_k_iswa::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     // base tensors may not be allocated if there are no non-SWA attention layers
-    if (self_k_idxs && self_k_idxs->buffer) {
+    if (llm_input_live(self_k_idxs)) {
         res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
     }
 
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    if (llm_input_live(self_attn_mask.raw)) {
         res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
-    if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
+    if (llm_input_live(self_k_idxs_swa)) {
         res &= self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
     }
 
-    if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
+    if (llm_input_live(self_attn_mask_swa.raw)) {
         res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
     }
 
@@ -977,7 +979,7 @@ bool llm_graph_input_attn_k_iswa::can_reuse(const llm_graph_params & params) {
 }
 
 static void dsv4_set_i64(ggml_tensor * dst, const std::vector<int64_t> & src) {
-    if (!dst || !dst->buffer) {
+    if (!llm_input_live(dst)) {
         return;
     }
 
@@ -986,7 +988,7 @@ static void dsv4_set_i64(ggml_tensor * dst, const std::vector<int64_t> & src) {
 }
 
 static void dsv4_set_i32(ggml_tensor * dst, const std::vector<int32_t> & src) {
-    if (!dst || !dst->buffer) {
+    if (!llm_input_live(dst)) {
         return;
     }
 
@@ -999,7 +1001,7 @@ static void dsv4_set_kq_mask(
         const llama_kv_cache_dsv4_context::comp_plan & plan,
         uint32_t n_tokens,
         int64_t n_stream) {
-    if (!dst || !dst->buffer) {
+    if (!llm_input_live(dst)) {
         return;
     }
 
@@ -1218,11 +1220,11 @@ static void dsv4_build_comp_inputs(
 }
 
 void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch) {
-    if (self_k_idxs && self_k_idxs->buffer) {
+    if (llm_input_live(self_k_idxs)) {
         mctx->set_input_k_idxs(self_k_idxs);
     }
 
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    if (llm_input_live(self_attn_mask.raw)) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
 }
@@ -1257,10 +1259,10 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
     const auto * raw_ctx = mctx->get_raw();
     inp_raw->mctx = raw_ctx;
 
-    if (inp_raw->self_k_idxs && inp_raw->self_k_idxs->buffer) {
+    if (llm_input_live(inp_raw->self_k_idxs)) {
         res &= inp_raw->self_k_idxs->ne[0] == raw_ctx->get_n_write();
     }
-    if (inp_raw->self_attn_mask.raw && inp_raw->self_attn_mask.raw->buffer) {
+    if (llm_input_live(inp_raw->self_attn_mask.raw)) {
         res &= dsv4_can_reuse_raw_kq_mask(inp_raw->self_attn_mask.raw, raw_ctx, params.ubatch, n_stream);
     }
 
@@ -1316,7 +1318,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    if (llm_input_live(inp_rs->s_copy)) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1359,13 +1361,13 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
     mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
 
     // leave the mask unallocated if all attention layers have their own (e.g. glm5-next DSA)
-    if (inp_attn->self_attn_mask.raw->buffer) {
+    if (llm_input_live(inp_attn->self_attn_mask.raw)) {
         mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    if (llm_input_live(inp_rs->s_copy)) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1404,28 +1406,28 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
 
     // base tensors may not be allocated if there are no non-SWA attention layers
-    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+    if (llm_input_live(inp_attn->self_k_idxs)) {
         attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
         attn_ctx->get_base()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
     }
 
-    if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
+    if (llm_input_live(inp_attn->self_attn_mask.raw)) {
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
-    if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
+    if (llm_input_live(inp_attn->self_k_idxs_swa)) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
         attn_ctx->get_swa()->set_input_v_idxs(inp_attn->self_v_idxs_swa, ubatch);
     }
 
-    if (inp_attn->self_attn_mask_swa.raw && inp_attn->self_attn_mask_swa.raw->buffer) {
+    if (llm_input_live(inp_attn->self_attn_mask_swa.raw)) {
         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    if (llm_input_live(inp_rs->s_copy)) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1448,7 +1450,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     const auto * attn_ctx = mctx->get_attn();
 
     // base tensors may not be allocated if there are no non-SWA attention layers
-    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+    if (llm_input_live(inp_attn->self_k_idxs)) {
         res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
       //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
@@ -1456,7 +1458,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, attn_ctx->get_base(), params.ubatch, params.cparams);
 
     // swa tensors may not be allocated if there are no SWA attention layers
-    if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
+    if (llm_input_live(inp_attn->self_k_idxs_swa)) {
         res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
       //res &= inp_attn->self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
@@ -1478,36 +1480,36 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     const auto * attn_ctx = mctx->get_attn();
 
     // base tensors may not be allocated if there are no non-SWA attention layers
-    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+    if (llm_input_live(inp_attn->self_k_idxs)) {
         attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
         attn_ctx->get_base()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
     }
 
-    if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
+    if (llm_input_live(inp_attn->self_attn_mask.raw)) {
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
-    if (self_rel_pos->buffer) {
+    if (llm_input_live(self_rel_pos)) {
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
-    if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
+    if (llm_input_live(inp_attn->self_k_idxs_swa)) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
         attn_ctx->get_swa()->set_input_v_idxs(inp_attn->self_v_idxs_swa, ubatch);
     }
 
-    if (inp_attn->self_attn_mask_swa.raw && inp_attn->self_attn_mask_swa.raw->buffer) {
+    if (llm_input_live(inp_attn->self_attn_mask_swa.raw)) {
         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
     }
 
-    if (self_rel_pos_swa->buffer) {
+    if (llm_input_live(self_rel_pos_swa)) {
         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    if (llm_input_live(inp_rs->s_copy)) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1532,7 +1534,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     // the masks are always dense, see build_inp_mem_hybrid_iswa_rel()
 
     // base tensors may not be allocated if there are no non-SWA attention layers
-    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+    if (llm_input_live(inp_attn->self_k_idxs)) {
         res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
     }
 
@@ -1542,7 +1544,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
 
     // swa tensors may not be allocated if there are no SWA attention layers
-    if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
+    if (llm_input_live(inp_attn->self_k_idxs_swa)) {
         res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
     }
 
@@ -3115,6 +3117,180 @@ ggml_tensor * llm_graph_context::build_cascade_topk(ggml_tensor * logits) const 
     ggml_tensor * cur = ggml_concat(ctx0, val, ggml_cast(ctx0, idx, GGML_TYPE_F32), 0);
     cb(cur, "result_topk", -1);
     return cur;
+}
+
+bool llm_graph_context::build_cascade_cut() const {
+    const int b = cascade_il_begin();
+    const int e = cascade_il_end();
+    if (b == 0 && e >= (int) n_layer) {
+        return true;
+    }
+    std::vector<ggml_tensor *> nodes(ggml_graph_n_nodes(gf));
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        nodes[i] = ggml_graph_node(gf, (int) i);
+    }
+    auto l_out = [&](int il) -> ggml_tensor * {
+        char name[32];
+        snprintf(name, sizeof(name), "l_out-%d", il);
+        ggml_tensor * t = nullptr;
+        for (auto * n : nodes) {
+            if (strcmp(n->name, name) == 0) {
+                t = n; // the last one: some models name a layer's output more than once
+            }
+        }
+        return t;
+    };
+    ggml_tensor * t_in  = b > 0 ? l_out(b - 1) : nullptr;
+    ggml_tensor * t_out = e < (int) n_layer ? l_out(e - 1) : nullptr;
+    if ((b > 0 && !t_in) || (e < (int) n_layer && !t_out)) {
+        LLAMA_LOG_ERROR("%s: cascade stage [%d, %d): the model does not name its layer outputs l_out, it cannot be split\n", __func__, b, e);
+        return false;
+    }
+    for (ggml_tensor * t : { t_in, t_out }) {
+        if (t && (t->type != GGML_TYPE_F32 || ggml_nelements(t) != n_embd*n_tokens)) {
+            LLAMA_LOG_ERROR("%s: cascade stage [%d, %d): %s is not [n_embd, n_tokens] F32, the model cannot be split there\n",
+                    __func__, b, e, t->name);
+            return false;
+        }
+    }
+
+    // the output of layer b-1 becomes an input: nothing before it is computed
+    if (t_in) {
+        t_in->op = GGML_OP_NONE;
+        memset(t_in->op_params, 0, sizeof(t_in->op_params));
+        memset(t_in->src, 0, sizeof(t_in->src));
+        t_in->view_src  = nullptr;
+        t_in->view_offs = 0;
+        t_in->flags    &= ~GGML_TENSOR_FLAG_COMPUTE;
+        t_in->nb[0] = ggml_type_size(t_in->type);
+        for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+            t_in->nb[i] = t_in->nb[i - 1]*t_in->ne[i - 1];
+        }
+        ggml_set_input(t_in);
+        ggml_set_name(t_in, "cascade_in");
+        auto inp = std::make_unique<llm_graph_input_cascade>(cparams);
+        inp->h = t_in;
+        res->add_input(std::move(inp));
+    }
+
+    // an operation belongs to another stage if it reads, directly or not, a weight of a layer outside [b, e) or a
+    // memory placeholder of one
+    // walked with an explicit stack, so that no graph depth overflows it; a tensor met again while its own sources
+    // are still being walked (a cycle, e.g. a state written back in place) counts as this stage's
+    std::unordered_map<const ggml_tensor *, int8_t> other; // 0 walking, 1 this stage, 2 another stage
+    int n_cycles = 0;
+    auto is_other = [&](const ggml_tensor * root) -> bool {
+        if (!root) {
+            return false;
+        }
+        std::vector<std::pair<const ggml_tensor *, int>> st;
+        auto visit = [&](const ggml_tensor * t) {
+            if (!t) {
+                return;
+            }
+            const auto it = other.find(t);
+            if (it == other.end()) {
+                other[t] = 0;
+                st.push_back({ t, 0 });
+            } else if (it->second == 0) {
+                n_cycles++;
+            }
+        };
+        visit(root);
+        while (!st.empty()) {
+            auto & [t, i] = st.back();
+            if (t->op == GGML_OP_NONE && !t->view_src) {
+                int il = -1;
+                const bool r = strncmp(t->name, "cascade_skip", 12) == 0 ||
+                    (sscanf(t->name, "blk.%d.", &il) == 1 && (il < b || (il >= e && il < (int) n_layer)));
+                other[t] = r ? 2 : 1;
+                st.pop_back();
+                continue;
+            }
+            if (i <= GGML_MAX_SRC) {
+                const ggml_tensor * next = i < GGML_MAX_SRC ? t->src[i] : t->view_src;
+                ++i;
+                visit(next);
+                continue;
+            }
+            bool r = false;
+            for (int k = 0; k <= GGML_MAX_SRC && !r; ++k) {
+                const ggml_tensor * x = k < GGML_MAX_SRC ? t->src[k] : t->view_src;
+                if (x) {
+                    const auto it = other.find(x);
+                    r = it != other.end() && it->second == 2;
+                }
+            }
+            other[t] = r ? 2 : 1;
+            st.pop_back();
+        }
+        return other[root] == 2;
+    };
+    for (auto * n : nodes) {
+        is_other(n); // in graph order: every source is known before its users
+    }
+    if (n_cycles > 0) {
+        LLAMA_LOG_INFO("%s: cascade stage [%d, %d): %d tensors reach themselves through their sources\n", __func__, b, e, n_cycles);
+    }
+    if (t_out && is_other(t_out)) {
+        LLAMA_LOG_ERROR("%s: cascade stage [%d, %d): the output of layer %d needs layers outside the stage, the model cannot be split there\n",
+                __func__, b, e, e - 1);
+        return false;
+    }
+
+    // every input stays in the graph, so that each is allocated and can be filled, even one no kept layer reads
+    std::vector<ggml_tensor *> inputs;
+    for (auto * n : nodes) {
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            ggml_tensor * t = n->src[i];
+            if (t && (t->flags & GGML_TENSOR_FLAG_INPUT) && std::find(inputs.begin(), inputs.end(), t) == inputs.end()) {
+                inputs.push_back(t);
+            }
+        }
+    }
+
+    ggml_graph_clear(gf);
+    for (auto * n : nodes) {
+        if (!is_other(n)) {
+            ggml_build_forward_expand(gf, n);
+        }
+    }
+    for (auto * t : inputs) {
+        ggml_build_forward_expand(gf, t);
+    }
+    if (t_out) {
+        res->t_cascade_hc = ggml_is_contiguous(t_out) ? t_out : ggml_cont(ctx0, t_out);
+        ggml_set_output(res->t_cascade_hc); // a layer output inside the graph: read after compute, so not to be reused
+        ggml_build_forward_expand(gf, res->t_cascade_hc);
+    }
+
+    auto drop = [&](ggml_tensor *& t) {
+        if (t && is_other(t)) {
+            t = nullptr;
+        }
+    };
+    drop(res->t_logits);
+    drop(res->t_embd);
+    drop(res->t_embd_pooled);
+    drop(res->t_embd_span);
+    drop(res->t_h_nextn);
+    for (auto * v : { &res->t_layer_inp, &res->t_sampled, &res->t_sampled_probs, &res->t_sampled_logits, &res->t_candidates, &res->t_sampling_all }) {
+        for (auto & t : *v) {
+            drop(t);
+        }
+    }
+    return true;
+}
+
+ggml_tensor * llm_graph_context::build_cascade_draft_head(ggml_tensor * w) const {
+    // drafts only guess and the target model checks them: fewer rows change how often a guess is right, not the output
+    if (const char * dv = getenv("CASCADE_DRAFT_VOCAB")) {
+        const int64_t k = atoll(dv);
+        if (k > 0 && k < w->ne[1]) {
+            return ggml_view_2d(ctx0, w, w->ne[0], k, w->nb[1], 0);
+        }
+    }
+    return w;
 }
 
 ggml_tensor * llm_graph_context::build_inp_out_ids() const {

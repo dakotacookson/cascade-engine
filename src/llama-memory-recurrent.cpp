@@ -79,29 +79,34 @@ llama_memory_recurrent::llama_memory_recurrent(
     spk_l.resize(n_layer);
     spv_l.resize(n_layer);
     spgb_l.resize(n_layer);
+    for (auto * v : { &r_skip, &s_skip, &p_skip, &spk_skip, &spv_skip, &spgb_skip }) {
+        v->resize(n_layer, nullptr);
+    }
+    ctx_skip.reset(ggml_init({ ggml_tensor_overhead()*(size_t) n_layer*6 + 1024, nullptr, true }));
 
     for (int i = 0; i < n_layer; i++) {
-        if (filter && !filter(i)) {
+        const bool skip = filter && !filter(i);
+        ggml_context * ctx = ctx_skip.get();
+        if (skip) {
             LLAMA_LOG_DEBUG("%s: layer %3d: skipped\n", __func__, i);
-            continue;
-        }
+        } else {
+            const char * dev_name = "CPU";
 
-        const char * dev_name = "CPU";
+            ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
-        ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+            if (offload) {
+                auto * dev = model.dev_layer(i);
+                buft = ggml_backend_dev_buffer_type(dev);
 
-        if (offload) {
-            auto * dev = model.dev_layer(i);
-            buft = ggml_backend_dev_buffer_type(dev);
+                dev_name = ggml_backend_dev_name(dev);
+            }
 
-            dev_name = ggml_backend_dev_name(dev);
-        }
+            LLAMA_LOG_DEBUG("%s, layer %3d: dev = %s\n", __func__, i, dev_name);
 
-        LLAMA_LOG_DEBUG("%s, layer %3d: dev = %s\n", __func__, i, dev_name);
-
-        ggml_context * ctx = ctx_for_buft(buft);
-        if (!ctx) {
-            throw std::runtime_error("failed to create ggml context for rs cache");
+            ctx = ctx_for_buft(buft);
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for rs cache");
+            }
         }
 
         // rs_replay: r is the conv history [channels, d_conv - 1 + n_pend], the window then the pending columns,
@@ -113,10 +118,10 @@ llama_memory_recurrent::llama_memory_recurrent(
         const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
         ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
-        ggml_format_name(r, "cache_r_l%d", i);
-        ggml_format_name(s, "cache_s_l%d", i);
-        r_l[i] = r;
-        s_l[i] = s;
+        ggml_format_name(r, skip ? "cascade_skip_r_l%d" : "cache_r_l%d", i);
+        ggml_format_name(s, skip ? "cascade_skip_s_l%d" : "cache_s_l%d", i);
+        (skip ? r_skip : r_l)[i] = r;
+        (skip ? s_skip : s_l)[i] = s;
 
         if (this->rs_replay) {
             // k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend]: separate rows, so that a split by heads
@@ -128,12 +133,12 @@ llama_memory_recurrent::llama_memory_recurrent(
             ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_pend, mem_size);
             ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_v*n_pend, mem_size);
             ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s, n_gb*2*n_pend, mem_size);
-            ggml_format_name(spk,  "cache_spk_l%d",  i);
-            ggml_format_name(spv,  "cache_spv_l%d",  i);
-            ggml_format_name(spgb, "cache_spgb_l%d", i);
-            spk_l[i]  = spk;
-            spv_l[i]  = spv;
-            spgb_l[i] = spgb;
+            ggml_format_name(spk,  skip ? "cascade_skip_spk_l%d"  : "cache_spk_l%d",  i);
+            ggml_format_name(spv,  skip ? "cascade_skip_spv_l%d"  : "cache_spv_l%d",  i);
+            ggml_format_name(spgb, skip ? "cascade_skip_spgb_l%d" : "cache_spgb_l%d", i);
+            (skip ? spk_skip  : spk_l)[i]  = spk;
+            (skip ? spv_skip  : spv_l)[i]  = spv;
+            (skip ? spgb_skip : spgb_l)[i] = spgb;
         }
 
         // the PLE history needs its own row: Meta must mirror it while the delta-net conv state next door stays split
@@ -143,8 +148,8 @@ llama_memory_recurrent::llama_memory_recurrent(
             const int64_t n_embd_p = this->rs_replay ? hparams.ple_conv_state()/n_win_p*(n_win_p + n_pend) : hparams.ple_conv_state();
 
             ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r, n_embd_p, n_rows);
-            ggml_format_name(p, "cache_ple_r_l%d", i);
-            p_l[i] = p;
+            ggml_format_name(p, skip ? "cascade_skip_ple_r_l%d" : "cache_ple_r_l%d", i);
+            (skip ? p_skip : p_l)[i] = p;
         }
     }
 
@@ -1482,27 +1487,27 @@ uint32_t llama_memory_recurrent_context::get_size() const {
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_r_l(int32_t il) const {
-    return mem->r_l[il];
+    return mem->r_l[il] ? mem->r_l[il] : mem->r_skip[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
-    return mem->s_l[il];
+    return mem->s_l[il] ? mem->s_l[il] : mem->s_skip[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
-    return mem->p_l[il];
+    return mem->p_l[il] ? mem->p_l[il] : mem->p_skip[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_spk_l(int32_t il) const {
-    return mem->spk_l[il];
+    return mem->spk_l[il] ? mem->spk_l[il] : mem->spk_skip[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_spv_l(int32_t il) const {
-    return mem->spv_l[il];
+    return mem->spv_l[il] ? mem->spv_l[il] : mem->spv_skip[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_spgb_l(int32_t il) const {
-    return mem->spgb_l[il];
+    return mem->spgb_l[il] ? mem->spgb_l[il] : mem->spgb_skip[il];
 }
 
 bool llama_memory_recurrent_context::get_rs_replay() const {

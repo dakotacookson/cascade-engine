@@ -8,6 +8,7 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kv-cache.h"
@@ -391,6 +392,7 @@ llama_context::llama_context(
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
         hprof.on = getenv("CASCADE_HOST_PROF") && atoi(getenv("CASCADE_HOST_PROF")) != 0;
+        input_net = !getenv("CASCADE_INPUT_NET") || atoi(getenv("CASCADE_INPUT_NET")) != 0;
 
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
@@ -1844,6 +1846,39 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// inputs that no node of the graph reads are not allocated by the scheduler, but the input objects still fill them:
+// give them host memory, so that a graph may leave any input unused (a cascade stage without a given layer kind)
+bool llama_context::alloc_unused_inputs(llm_graph_result * res) {
+    std::vector<ggml_tensor *> unused;
+    size_t size = 0;
+    const size_t align = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
+    for (ggml_tensor * t = ggml_get_first_tensor(res->get_ctx()); t; t = ggml_get_next_tensor(res->get_ctx(), t)) {
+        if ((t->flags & GGML_TENSOR_FLAG_INPUT) && !t->buffer && !t->data && !t->view_src) {
+            unused.push_back(t);
+            size += GGML_PAD(ggml_nbytes(t), align);
+        }
+    }
+    if (unused.empty()) {
+        return true;
+    }
+    // kept across rebuilds, grown when a graph needs more
+    if (!res->buf_unused_inputs || ggml_backend_buffer_get_size(res->buf_unused_inputs.get()) < size) {
+        res->buf_unused_inputs.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size));
+    }
+    if (!res->buf_unused_inputs) {
+        LLAMA_LOG_ERROR("%s: failed to allocate %zu bytes for unused graph inputs\n", __func__, size);
+        return false;
+    }
+    ggml_tallocr talloc = ggml_tallocr_new(res->buf_unused_inputs.get());
+    for (ggml_tensor * t : unused) {
+        if (ggml_tallocr_alloc(&talloc, t) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        t->extra = const_cast<char *>(&llm_unused_input_tag); // filling skips it (llm_input_live)
+    }
+    return true;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     const int64_t hp_t0 = hprof.on ? ggml_time_us() : 0;
     if (mctx && !mctx->apply()) {
@@ -1889,6 +1924,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (input_net && !alloc_unused_inputs(res)) {
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
+        }
+
         gf_res_prev_active = res;
         hprof.n_built++;
     }
@@ -1898,7 +1938,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     {
         //const auto t_start_us = ggml_time_us();
 
-        // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
@@ -4768,13 +4807,34 @@ int32_t llama_cascade_layer_dev(const llama_model * model, int32_t il) {
     return -1;
 }
 
+int32_t llama_cascade_layer_kind(const llama_model * model, int32_t il) {
+    if (il < 0 || il >= (int32_t) model->hparams.n_layer()) {
+        return -1;
+    }
+    const auto & l = model->layers[il];
+    return (model->hparams.is_recr(il) ? 1 : 0) | (l.ffn_gate_exps || l.ffn_up_exps ? 2 : 0) | (model->hparams.is_swa(il) ? 4 : 0);
+}
+
+bool llama_cascade_dev_info(const llama_model * model, int32_t i, char * name, size_t name_size, char * desc, size_t desc_size,
+                            size_t * free, size_t * total) {
+    if (i < 0 || (size_t) i >= model->devices.size()) {
+        return false;
+    }
+    ggml_backend_dev_t dev = model->devices[i].dev;
+    snprintf(name, name_size, "%s", ggml_backend_dev_name(dev));
+    snprintf(desc, desc_size, "%s", ggml_backend_dev_description(dev));
+    ggml_backend_dev_memory(dev, free, total);
+    return true;
+}
+
 int32_t llama_cascade_n_hc(const llama_model * model) {
     const auto & hp = model->hparams;
     if (hp.dsv4_hc_mult > 1) {
         return (int32_t) (hp.dsv4_hc_mult*hp.n_embd);
     }
-    // 0 = this architecture has no stage code: the engine runs it as one stage
-    return llama_cascade_arch_generic(model->arch) ? (int32_t) hp.n_embd : 0;
+    // the stream between layers: models with stage code build it, any other is cut from its whole graph
+    // (llm_graph_context::build_cascade_cut), which refuses the layer boundaries the model cannot be split at
+    return (int32_t) hp.n_embd;
 }
 
 void llama_cascade_set_hc(llama_context * ctx, const float * data, int32_t n_tokens) {
@@ -4782,6 +4842,16 @@ void llama_cascade_set_hc(llama_context * ctx, const float * data, int32_t n_tok
 }
 
 bool llama_cascade_rs_save(llama_context * ctx, llama_seq_id seq_src, llama_seq_id seq_dst) {
+    if (auto * rec = dynamic_cast<llama_memory_recurrent *>(ctx->get_memory())) {
+        rec->seq_rm(seq_dst, -1, -1);
+        rec->seq_cp(seq_src, seq_dst, -1, -1);
+        return true;
+    }
+    if (auto * hsw = dynamic_cast<llama_memory_hybrid_iswa *>(ctx->get_memory())) {
+        hsw->get_mem_recr()->seq_rm(seq_dst, -1, -1);
+        hsw->get_mem_recr()->seq_cp(seq_src, seq_dst, -1, -1);
+        return true;
+    }
     auto * hyb = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
     if (!hyb) {
         return true; // attention only: no recurrent state to save
@@ -4793,6 +4863,14 @@ bool llama_cascade_rs_save(llama_context * ctx, llama_seq_id seq_src, llama_seq_
 }
 
 bool llama_cascade_kv_rm(llama_context * ctx, llama_seq_id seq, llama_pos p0) {
+    if (dynamic_cast<llama_memory_recurrent *>(ctx->get_memory())) {
+        GGML_UNUSED(seq);
+        GGML_UNUSED(p0);
+        return true; // no attention cache: the recurrent state is restored by llama_cascade_rs_restore
+    }
+    if (auto * hsw = dynamic_cast<llama_memory_hybrid_iswa *>(ctx->get_memory())) {
+        return hsw->get_mem_attn()->seq_rm(seq, p0, -1);
+    }
     auto * hyb = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
     if (!hyb) {
         return ctx->get_memory()->seq_rm(seq, p0, -1);
@@ -4804,6 +4882,18 @@ bool llama_cascade_kv_rm(llama_context * ctx, llama_seq_id seq, llama_pos p0) {
 }
 
 bool llama_cascade_rs_restore(llama_context * ctx, llama_seq_id seq, llama_seq_id seq_saved, llama_pos p0) {
+    if (auto * rec = dynamic_cast<llama_memory_recurrent *>(ctx->get_memory())) {
+        GGML_UNUSED(p0);
+        rec->seq_rm(seq, -1, -1);
+        rec->seq_cp(seq_saved, seq, -1, -1);
+        return true;
+    }
+    if (auto * hsw = dynamic_cast<llama_memory_hybrid_iswa *>(ctx->get_memory())) {
+        const bool ok = hsw->get_mem_attn()->seq_rm(seq, p0, -1);
+        hsw->get_mem_recr()->seq_rm(seq, -1, -1);
+        hsw->get_mem_recr()->seq_cp(seq_saved, seq, -1, -1);
+        return ok;
+    }
     auto * hyb = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
     if (!hyb) {
         return ctx->get_memory()->seq_rm(seq, p0, -1); // attention only: dropping the rejected cells is the rollback

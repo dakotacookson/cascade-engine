@@ -295,6 +295,10 @@ private:
 
     bool v_trans = true;  // the value tensor is transposed
 
+    // the cache types as configured: a cache may hold no layer (a cascade stage without its layer kind)
+    ggml_type type_k_cfg = GGML_TYPE_F16;
+    ggml_type type_v_cfg = GGML_TYPE_F16;
+
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
 
