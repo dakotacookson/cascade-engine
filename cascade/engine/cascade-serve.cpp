@@ -13,7 +13,8 @@
 // Endpoints: /health, /v1/models, /models, /props, /v1/chat/completions, /chat/completions.
 // Settings by environment: CASCADE_SPLIT=15,28 (stage bounds, default: by device), CASCADE_TS=15,13,14 (tensor split
 // when -ts is not given, default for 3 GPUs: 15,13,14, or 17,13,12 with a q4_0 K/V cache), CASCADE_PLE_HOST (default 1), CASCADE_SPEC_MIN_P, CASCADE_SPEC_COST,
-// CASCADE_DRAFT_VOCAB (default 65536, 0 = full), CASCADE_SPEC_SAMPLE (default 1), CASCADE_GPU_TOPK, CASCADE_MTP.
+// CASCADE_DRAFT_VOCAB (default 65536, 0 = full), CASCADE_SPEC_SAMPLE (default 1), CASCADE_GPU_TOPK (default 64,
+// 0 = copy the full logits), CASCADE_MTP.
 
 #include "cascade-core.h"
 
@@ -110,7 +111,7 @@ struct engine {
         spec_min_p = env_float("CASCADE_SPEC_MIN_P", 0.0f);
         spec_cost  = env_int("CASCADE_SPEC_COST", 0) != 0;
         spec_sample = env_int("CASCADE_SPEC_SAMPLE", 1) != 0;
-        out_k      = env_int("CASCADE_GPU_TOPK", 0);
+        out_k      = env_int("CASCADE_GPU_TOPK", 64); // candidates picked on the GPU, a request top_k above this is capped
 
         std::vector<int> bounds = {0};
         if (const char * sp = getenv("CASCADE_SPLIT")) {
