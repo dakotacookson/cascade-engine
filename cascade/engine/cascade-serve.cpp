@@ -780,7 +780,15 @@ int main(int argc, char ** argv) {
         }
         // a q4_0 cache frees about 0.5 GB per card, enough for two more layers on the fastest card (CUDA0)
         const bool kv_q4 = params.cache_type_k == GGML_TYPE_Q4_0 && params.cache_type_v == GGML_TYPE_Q4_0;
-        std::string ts = getenv("CASCADE_TS") ? getenv("CASCADE_TS") : (n_gpu == 3 ? (kv_q4 ? "17,13,12" : "15,13,14") : "");
+        // the 3-card default was measured on Qwen4-35B-A3B; other models start from llama.cpp's free-memory split
+        std::string arch;
+        if (gguf_context * g = gguf_init_from_file(params.model.path.c_str(), { /*no_alloc*/ true, /*ctx*/ nullptr })) {
+            const int64_t k = gguf_find_key(g, "general.architecture");
+            arch = k >= 0 ? gguf_get_val_str(g, k) : "";
+            gguf_free(g);
+        }
+        std::string ts = getenv("CASCADE_TS") ? getenv("CASCADE_TS") :
+            (n_gpu == 3 && arch == "qwen4exp" ? (kv_q4 ? "17,13,12" : "15,13,14") : "");
         size_t i = 0, p = 0;
         while (p < ts.size() && i < 128) {
             size_t q = ts.find(',', p);

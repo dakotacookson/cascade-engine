@@ -153,7 +153,10 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = build_cascade_inp();
+    if (!inpL) {
+        inpL = build_inp_embd(model.tok_embd);
+    }
 
     cb(inpL, "model.input_embed", -1);
 
@@ -163,7 +166,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cascade_il_begin(); il < cascade_il_end(); ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -212,6 +215,9 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         // Input for next layer
         inpL = cur;
     }
+    if (build_cascade_out(inpL, inp_pos, inp_out_ids)) {
+        return; // a cascade stage that is not the last: no head
+    }
     cur = inpL;
 
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
@@ -240,7 +246,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     cur = build_lora_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    res->t_logits = build_cascade_topk(cur);
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(

@@ -1492,6 +1492,17 @@ bool llm_arch_is_recurrent(const llm_arch & arch) {
     }
 }
 
+bool llama_cascade_arch_generic(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_QWEN3:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool llm_arch_is_hybrid(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_JAMBA:

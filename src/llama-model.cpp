@@ -3467,7 +3467,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
 
                         // a cascade stage keeps the cache of its own layers only
-                        if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
+                        if ((arch == LLM_ARCH_QWEN4EXP || llama_cascade_arch_generic(arch)) && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
                             (cparams.cascade_il_begin > 0 || cparams.cascade_il_end < (int32_t) hparams.n_layer())) {
                             const uint32_t b = cparams.cascade_il_begin;
                             const uint32_t e = cparams.cascade_il_end;
@@ -3569,6 +3569,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         } else {
                             filter = [&](uint32_t il) { return il <  hparams.n_layer(); };
                         }
+                    }
+
+                    // a cascade stage keeps the cache of its own layers only
+                    if (llama_cascade_arch_generic(arch) && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
+                        (cparams.cascade_il_begin > 0 || cparams.cascade_il_end < (int32_t) hparams.n_layer())) {
+                        const uint32_t b = cparams.cascade_il_begin;
+                        const uint32_t e = cparams.cascade_il_end;
+                        filter = [f = filter, b, e](uint32_t il) { return il >= b && il < e && (!f || f(il)); };
                     }
 
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
