@@ -16,7 +16,8 @@ measured numbers and the quick start are in the [main README](../README.md).
 
 Environment settings read by the server: `CASCADE_SPLIT` (stage bounds), `CASCADE_TS` (tensor split when `-ts` is not
 given), `CASCADE_REMOTE` (`stage=host:port` for a remote stage), `CASCADE_REMOTE_WAIT`, `CASCADE_SKIP_TENSORS`,
-`CASCADE_PIPE_LEAD`, `CASCADE_NET_WINDOW`. The stage server reads `CASCADE_STAGE_LAYERS` and `CASCADE_STAGE_LISTEN`.
+`CASCADE_PIPE_LEAD`, `CASCADE_NET_WINDOW`, `CASCADE_GPU_TOPK` (default 64: the last card sends only the top
+64 candidates per token to the CPU, not the full logits; 0 turns it off). The stage server reads `CASCADE_STAGE_LAYERS` and `CASCADE_STAGE_LISTEN`.
 
 Branches: work lands on `staging`; `main` only moves when a phase passes its exit check. Upstream llama.cpp is the
 `upstream` remote.
