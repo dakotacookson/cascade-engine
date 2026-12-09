@@ -4,6 +4,8 @@
 
 **A near-full 256K context at 84 tokens/s, on three 12 GB gaming GPUs.**
 
+Created by **Dakota Cookson**
+
 [![Fork of llama.cpp](https://img.shields.io/badge/fork%20of-llama.cpp-1f6feb?style=for-the-badge&logo=github)](https://github.com/ggml-org/llama.cpp)
 [![License: MIT](https://img.shields.io/badge/license-MIT-555555?style=for-the-badge)](LICENSE)
 [![CUDA](https://img.shields.io/badge/CUDA-RTX%2030%20%7C%2020%20%7C%20P100-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](#the-rig)
@@ -13,7 +15,7 @@
 [![vs stock](https://img.shields.io/badge/vs%20stock-1.7x%20decode%20%7C%202.6x%20prompt-8957e5?style=flat-square)](#one-box-256k-window)
 [![Two boxes](https://img.shields.io/badge/two%20boxes%20vs%20stock%20RPC-18x%20prompt%20%7C%205x%20decode-8957e5?style=flat-square)](#two-boxes-32k-window)
 
-<sub>Cascade Engine is a fork of <a href="https://github.com/ggml-org/llama.cpp"><b>llama.cpp</b></a> by Georgi Gerganov and the ggml-org contributors.<br>Everything here stands on their work; see <a href="#built-on-llamacpp">Built on llama.cpp</a>.</sub>
+<sub>Cascade Engine, by Dakota Cookson, is a fork of <a href="https://github.com/ggml-org/llama.cpp"><b>llama.cpp</b></a> by Georgi Gerganov and the ggml-org contributors.<br>Everything here stands on their work; see <a href="#built-on-llamacpp">Built on llama.cpp</a>.</sub>
 
 <br>
 
@@ -352,7 +354,8 @@ Mostly older gaming hardware in a home lab.
 
 ## Built on llama.cpp
 
-Cascade Engine is a fork of **[llama.cpp](https://github.com/ggml-org/llama.cpp)** and would not exist without it.
+Cascade Engine is created by **Dakota Cookson** as a fork of **[llama.cpp](https://github.com/ggml-org/llama.cpp)**, and
+it would not exist without llama.cpp.
 The model loader, the GGUF format, the ggml tensor library, the CUDA kernels, the sampling stack, the chat templates
 and the HTTP server code Cascade builds on are all the work of Georgi Gerganov and the hundreds of
 [ggml-org contributors](https://github.com/ggml-org/llama.cpp/graphs/contributors). The sparse long-context path
