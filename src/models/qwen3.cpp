@@ -56,12 +56,15 @@ std::unique_ptr<llm_graph_context> llama_model_qwen3::build_arch_graph(const llm
 
 llama_model_qwen3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_backbone();
+    if (!cur) {
+        return; // a cascade stage that is not the last: no head
+    }
 
     // lm_head
     cur = build_lora_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    res->t_logits = build_cascade_topk(cur);
 }
 
 ggml_tensor * llama_model_qwen3::graph::build_backbone() {
@@ -73,7 +76,10 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    inpL = build_cascade_inp();
+    if (!inpL) {
+        inpL = build_inp_embd(model.tok_embd);
+    }
 
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
@@ -82,7 +88,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cascade_il_begin(); il < cascade_il_end(); ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -145,6 +151,9 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
 
         // input for next layer
         inpL = cur;
+    }
+    if (build_cascade_out(inpL, inp_pos, inp_out_ids)) {
+        return nullptr;
     }
     cur = inpL;
 

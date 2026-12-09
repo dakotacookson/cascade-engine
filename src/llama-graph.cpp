@@ -3044,6 +3044,79 @@ ggml_tensor * llm_graph_context::build_inp_attn_scale() const {
     return cur;
 }
 
+void llm_graph_input_cascade::take(const llama_cparams & cp) {
+    h_in   = cp.cascade_hc_in;
+    h_in_n = cp.cascade_hc_in_n;
+}
+
+void llm_graph_input_cascade::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(h_in && "cascade stage: llama_cascade_set_hc() was not called before llama_decode()");
+    if (h_in_n != (int32_t) ubatch->n_tokens) {
+        GGML_ABORT("cascade stage: %d input rows but the ubatch has %u tokens", h_in_n, ubatch->n_tokens);
+    }
+    ggml_backend_tensor_set(h, h_in, 0, ggml_nbytes(h));
+}
+
+bool llm_graph_input_cascade::can_reuse(const llm_graph_params & params) {
+    if (h->ne[1] != (int64_t) params.ubatch.n_tokens) {
+        return false;
+    }
+    take(params.cparams);
+    return true;
+}
+
+int llm_graph_context::cascade_il_begin() const {
+    return std::max(0, cparams.cascade_il_begin);
+}
+
+int llm_graph_context::cascade_il_end() const {
+    return cparams.cascade_il_end < 0 ? (int) n_layer : std::min<int>(cparams.cascade_il_end, n_layer);
+}
+
+ggml_tensor * llm_graph_context::build_cascade_inp() const {
+    if (cascade_il_begin() == 0) {
+        return nullptr;
+    }
+    auto inp = std::make_unique<llm_graph_input_cascade>(cparams);
+    inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_set_input(inp->h);
+    cb(inp->h, "cascade_in", -1);
+    ggml_tensor * cur = inp->h;
+    res->add_input(std::move(inp));
+    return cur;
+}
+
+bool llm_graph_context::build_cascade_out(ggml_tensor * cur, ggml_tensor * inp_pos, ggml_tensor * inp_out_ids) const {
+    if (cascade_il_end() >= (int) n_layer) {
+        return false;
+    }
+    res->t_cascade_hc = ggml_cont(ctx0, cur);
+    cb(res->t_cascade_hc, "cascade_out", -1);
+    ggml_build_forward_expand(gf, res->t_cascade_hc);
+    // keep the shared inputs in the graph even if no layer of this stage reads them
+    if (inp_pos) {
+        ggml_build_forward_expand(gf, inp_pos);
+    }
+    if (inp_out_ids) {
+        ggml_build_forward_expand(gf, inp_out_ids);
+    }
+    return true;
+}
+
+ggml_tensor * llm_graph_context::build_cascade_topk(ggml_tensor * logits) const {
+    if (cparams.cascade_out_topk <= 0) {
+        return logits;
+    }
+    // each row becomes k scores then their k ids as floats (exact below 2^24)
+    const int64_t k   = std::min<int64_t>(cparams.cascade_out_topk, logits->ne[0]);
+    ggml_tensor * idx = ggml_top_k(ctx0, logits, (int) k);
+    ggml_tensor * val = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], logits->ne[1]), idx);
+    val = ggml_reshape_2d(ctx0, val, k, logits->ne[1]);
+    ggml_tensor * cur = ggml_concat(ctx0, val, ggml_cast(ctx0, idx, GGML_TYPE_F32), 0);
+    cb(cur, "result_topk", -1);
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_inp_out_ids() const {
     // note: when all tokens are output, we could skip this optimization to spare the ggml_get_rows() calls,
     //       but this would make the graph topology depend on the number of output tokens, which can interfere with

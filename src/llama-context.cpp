@@ -4770,7 +4770,11 @@ int32_t llama_cascade_layer_dev(const llama_model * model, int32_t il) {
 
 int32_t llama_cascade_n_hc(const llama_model * model) {
     const auto & hp = model->hparams;
-    return hp.dsv4_hc_mult > 1 ? (int32_t) (hp.dsv4_hc_mult*hp.n_embd) : 0;
+    if (hp.dsv4_hc_mult > 1) {
+        return (int32_t) (hp.dsv4_hc_mult*hp.n_embd);
+    }
+    // 0 = this architecture has no stage code: the engine runs it as one stage
+    return llama_cascade_arch_generic(model->arch) ? (int32_t) hp.n_embd : 0;
 }
 
 void llama_cascade_set_hc(llama_context * ctx, const float * data, int32_t n_tokens) {
@@ -4780,8 +4784,7 @@ void llama_cascade_set_hc(llama_context * ctx, const float * data, int32_t n_tok
 bool llama_cascade_rs_save(llama_context * ctx, llama_seq_id seq_src, llama_seq_id seq_dst) {
     auto * hyb = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
     if (!hyb) {
-        LLAMA_LOG_ERROR("%s: the memory is not hybrid\n", __func__);
-        return false;
+        return true; // attention only: no recurrent state to save
     }
     auto * recr = hyb->get_mem_recr();
     recr->seq_rm(seq_dst, -1, -1);
@@ -4792,8 +4795,7 @@ bool llama_cascade_rs_save(llama_context * ctx, llama_seq_id seq_src, llama_seq_
 bool llama_cascade_kv_rm(llama_context * ctx, llama_seq_id seq, llama_pos p0) {
     auto * hyb = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
     if (!hyb) {
-        LLAMA_LOG_ERROR("%s: the memory is not hybrid\n", __func__);
-        return false;
+        return ctx->get_memory()->seq_rm(seq, p0, -1);
     }
     if (auto * hidx = dynamic_cast<llama_memory_hybrid_idx *>(hyb)) {
         return hidx->seq_rm_kv(seq, p0, -1);
@@ -4804,8 +4806,7 @@ bool llama_cascade_kv_rm(llama_context * ctx, llama_seq_id seq, llama_pos p0) {
 bool llama_cascade_rs_restore(llama_context * ctx, llama_seq_id seq, llama_seq_id seq_saved, llama_pos p0) {
     auto * hyb = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
     if (!hyb) {
-        LLAMA_LOG_ERROR("%s: the memory is not hybrid\n", __func__);
-        return false;
+        return ctx->get_memory()->seq_rm(seq, p0, -1); // attention only: dropping the rejected cells is the rollback
     }
     bool ok;
     if (auto * hidx = dynamic_cast<llama_memory_hybrid_idx *>(hyb)) {

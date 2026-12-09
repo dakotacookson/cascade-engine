@@ -248,6 +248,24 @@ public:
     const llama_kv_cache_context * mctx;
 };
 
+// cascade stage input of a model without hyper-connections: the hidden state [n_embd, n_tokens] that the previous
+// stage handed on (llama_cascade_set_hc). The values are copied: a reused graph keeps this object, not the params.
+class llm_graph_input_cascade : public llm_graph_input_i {
+public:
+    llm_graph_input_cascade(const llama_cparams & cparams) { take(cparams); }
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * h = nullptr; // F32 [n_embd, n_tokens]
+
+private:
+    void take(const llama_cparams & cp);
+
+    const float * h_in   = nullptr;
+    int32_t       h_in_n = 0;
+};
+
 class llm_graph_input_out_ids : public llm_graph_input_i {
 public:
     llm_graph_input_out_ids(
@@ -1348,6 +1366,16 @@ struct llm_graph_context {
     ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
+
+    // cascade stages for architectures without their own stage code (see llama_cascade_n_hc): a stage runs the layers
+    // [cascade_il_begin(), cascade_il_end()), starts from the previous stage's hidden state instead of the token
+    // embedding (build_cascade_inp returns nullptr on the first stage), hands its last hidden state on
+    // (build_cascade_out returns true: the caller stops there) and the last stage can pick the top k logits on the GPU
+    int           cascade_il_begin() const;
+    int           cascade_il_end() const;
+    ggml_tensor * build_cascade_inp() const;
+    bool          build_cascade_out(ggml_tensor * cur, ggml_tensor * inp_pos, ggml_tensor * inp_out_ids) const;
+    ggml_tensor * build_cascade_topk(ggml_tensor * logits) const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;
