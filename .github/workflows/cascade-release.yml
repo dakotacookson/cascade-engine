@@ -1,0 +1,343 @@
+# Cascade release: drop-in Linux and Windows binaries, CUDA 12.8 (runtime included) and CPU only.
+# A pushed tag v* builds and publishes a GitHub release; running it by hand builds the archives only (as artifacts).
+# Unlike release.yml (inherited from llama.cpp) it builds Linux and Windows x64 only, and lists the CUDA
+# architectures itself so that sm_60 (P100) code, which the cascade P100 kernels need, is in the binary.
+name: Cascade release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON"
+  # real code for every generation the cascade kernels are tuned or tested on, plus PTX for later cards:
+  # 60 P100, 61 GTX 10, 70 V100, 75 RTX 20 / T4, 80 A100, 86 RTX 30, 89 RTX 40, 120 RTX 50, 90 PTX (H100 and newer)
+  CUDA_ARCHS: "60-real;61-real;70-real;75-real;80-real;86-real;89-real;120a-real;90-virtual"
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      name: ${{ steps.v.outputs.name }}
+    steps:
+      - id: v
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+  ui-build:
+    needs: [version]
+    uses: ./.github/workflows/ui-build.yml
+    with:
+      ui_version: ${{ needs.version.outputs.name }}
+
+  linux-cuda:
+    needs: [version, ui-build]
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    env:
+      NAME: cascade-${{ needs.version.outputs.name }}-bin-linux-cuda-12.8-x64
+    steps:
+      - name: Install git
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git
+
+      - name: Clone
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Download UI build
+        uses: actions/download-artifact@v8
+        with:
+          name: llama-ui.zip
+          path: ui/apps/chat/dist
+
+      - name: Dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev jq python3-venv
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: cascade-release-linux-cuda-12.8
+          evict-old-files: 1d
+          max-size: "1G"
+
+      - name: Build
+        run: |
+          cmake -B build \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
+            ${CMAKE_ARGS}
+          cmake --build build --config Release -j $(nproc)
+
+      - name: Check the cascade programs were built
+        run: |
+          for p in llama-cascade-server llama-cascade-stage llama-cascade-run; do
+            test -x build/bin/$p || { echo "missing $p"; exit 1; }
+          done
+
+      # the CUDA runtime next to the binaries ($ORIGIN rpath): no CUDA install needed, only the NVIDIA driver
+      - name: Add CUDA runtime
+        run: |
+          cp -L /usr/local/cuda/lib64/libcudart.so.12 ./build/bin/
+          cp -L /usr/local/cuda/lib64/libcublas.so.12 ./build/bin/
+          cp -L /usr/local/cuda/lib64/libcublasLt.so.12 ./build/bin/
+
+      - name: Pack
+        run: |
+          cp LICENSE ./build/bin/
+          tar -czvf ${NAME}.tar.gz --transform "s,^\.,${NAME}," -C ./build/bin .
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.NAME }}.tar.gz
+          archive: false
+
+  linux-cpu:
+    needs: [version, ui-build]
+    runs-on: ubuntu-24.04
+    env:
+      NAME: cascade-${{ needs.version.outputs.name }}-bin-linux-cpu-x64
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download UI build
+        uses: actions/download-artifact@v8
+        with:
+          name: llama-ui.zip
+          path: ui/apps/chat/dist
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: cascade-release-linux-cpu
+          evict-old-files: 1d
+
+      - name: Build
+        run: |
+          cmake -B build \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            ${CMAKE_ARGS}
+          cmake --build build --config Release -j $(nproc)
+
+      - name: Smoke test
+        run: ./build/bin/llama-cascade-server --version
+
+      - name: Pack
+        run: |
+          cp LICENSE ./build/bin/
+          tar -czvf ${NAME}.tar.gz --transform "s,^\.,${NAME}," -C ./build/bin .
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.NAME }}.tar.gz
+          archive: false
+
+  # the programs and CPU backends: LLVM on the VS 2026 image, as release.yml does
+  windows-cpu:
+    needs: [version, ui-build]
+    runs-on: windows-2025-vs2026
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download UI build
+        uses: actions/download-artifact@v8
+        with:
+          name: llama-ui.zip
+          path: ui/apps/chat/dist
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: Install LLVM
+        run: |
+          choco install llvm --version=22.1.8
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: cascade-release-windows-cpu
+          evict-old-files: 1d
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_CPU_ALL_VARIANTS=ON ^
+            %CMAKE_ARGS%
+          cmake --build build --config Release
+
+      - name: Smoke test
+        run: .\build\bin\Release\llama-cascade-server.exe --version
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-cpu-bin
+          path: build/bin/Release/
+
+  # the CUDA backend only: CUDA 12.8 takes the VS 2022 compiler, not VS 2026
+  windows-cuda:
+    needs: [version]
+    runs-on: windows-2022
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+
+      - name: Install Cuda Toolkit
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '12.8'
+          cuda_arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: cascade-release-windows-cuda-12.8
+          evict-old-files: 1d
+          max-size: "1G"
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=OFF ^
+            -DGGML_CUDA=ON ^
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            "-DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCHS%" ^
+            -DLLAMA_BUILD_BORINGSSL=ON
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build --config Release -j %NINJA_JOBS% --target ggml-cuda
+
+      - name: Collect the CUDA backend and runtime
+        run: |
+          New-Item -ItemType Directory -Force -Path .\out | Out-Null
+          Copy-Item .\build\bin\Release\ggml-cuda.dll .\out\
+          robocopy "${{ env.CUDA_PATH }}\bin" .\out cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "${{ env.CUDA_PATH }}\bin\x64" .\out cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          if (-not (Test-Path .\out\cudart64_*.dll)) { throw "CUDA runtime not found" }
+          exit 0
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-cuda-dlls
+          path: out/
+
+  # one drop-in zip per Windows flavour: the programs, plus the CUDA backend and runtime for the CUDA one
+  windows-pack:
+    needs: [version, windows-cpu, windows-cuda]
+    runs-on: windows-2022
+    env:
+      CPU: cascade-${{ needs.version.outputs.name }}-bin-win-cpu-x64
+      CUDA: cascade-${{ needs.version.outputs.name }}-bin-win-cuda-12.8-x64
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: LICENSE
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-cpu-bin
+          path: cpu
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-cuda-dlls
+          path: cuda-dlls
+
+      - name: Pack
+        run: |
+          Copy-Item LICENSE .\cpu\
+          7z a -snl "$env:CPU.zip" .\cpu\*
+          New-Item -ItemType Directory -Force -Path .\cuda | Out-Null
+          Copy-Item .\cpu\* .\cuda\ -Recurse
+          Copy-Item .\cuda-dlls\* .\cuda\
+          7z a -snl "$env:CUDA.zip" .\cuda\*
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-zips
+          path: |
+            ${{ env.CPU }}.zip
+            ${{ env.CUDA }}.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, linux-cuda, linux-cpu, windows-pack]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.name }}
+        run: |
+          ls -la dist
+          gh release create "$TAG" dist/cascade-*.tar.gz dist/cascade-*.zip \
+            --repo "$GITHUB_REPOSITORY" --title "Cascade $TAG" \
+            --notes "Drop-in binaries. CUDA builds include the CUDA 12.8 runtime: only an NVIDIA driver for CUDA 12.8 or newer is needed. Linux: unpack and run ./llama-cascade-server. Windows: unzip and run llama-cascade-server.exe."
