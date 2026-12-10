@@ -89,7 +89,8 @@ static bool stage_remote_decode(stage & s, const llama_token * toks, llama_pos p
     return true;
 }
 
-// target token choice: greedy (temp <= 0) or top-k -> temperature -> top-p sampling with its own seeded generator.
+// target token choice: greedy (temp <= 0) or top-k -> top-p -> min-p -> temperature sampling (llama.cpp's default
+// order) with its own seeded generator.
 // One draw per output token, in order, so a speculative run and a one-token-per-step run with the same seed must
 // produce the same tokens (the same rule llama-server uses: sample the target, keep the draft only if they match).
 struct picker {
@@ -181,21 +182,22 @@ struct picker {
         return top;
     }
 
-    // (id, probability) after temperature, top-p and min-p, the same cuts as draw()
+    // (id, probability) of a top list sorted high to low, in llama.cpp's default sampler order: top-p and min-p cut on
+    // the untempered scores, then the temperature
     std::vector<std::pair<int, double>> probs(const std::vector<std::pair<float, int>> & top) const {
-        std::vector<double> p(top.size());
-        double sum = 0;
-        for (size_t i = 0; i < top.size(); ++i) {
-            p[i] = std::exp((double) (top[i].first - top[0].first)/temp);
-            sum += p[i];
-        }
         size_t keep = top.size();
-        double cum = 0;
-        for (size_t i = 0; i < top.size(); ++i) {
-            cum += p[i]/sum;
-            if (cum >= top_p) {
-                keep = i + 1;
-                break;
+        if (top_p < 1.0f) {
+            double sum = 0;
+            for (const auto & e : top) {
+                sum += std::exp((double) (e.first - top[0].first));
+            }
+            double cum = 0;
+            for (size_t i = 0; i < top.size(); ++i) {
+                cum += std::exp((double) (top[i].first - top[0].first))/sum;
+                if (cum >= top_p) {
+                    keep = i + 1;
+                    break;
+                }
             }
         }
         if (min_p > 0.0f) {
@@ -206,13 +208,14 @@ struct picker {
             }
             keep = n;
         }
+        std::vector<std::pair<int, double>> out(keep);
         double tot = 0;
         for (size_t i = 0; i < keep; ++i) {
-            tot += p[i];
+            out[i] = {top[i].second, std::exp((double) (top[i].first - top[0].first)/temp)};
+            tot += out[i].second;
         }
-        std::vector<std::pair<int, double>> out(keep);
-        for (size_t i = 0; i < keep; ++i) {
-            out[i] = {top[i].second, p[i]/tot};
+        for (auto & e : out) {
+            e.second /= tot;
         }
         return out;
     }
@@ -238,42 +241,7 @@ struct picker {
     }
 
     int draw(const std::vector<std::pair<float, int>> & top) {
-        std::vector<double> p(top.size());
-        double sum = 0;
-        for (size_t i = 0; i < top.size(); ++i) {
-            p[i] = std::exp((double) (top[i].first - top[0].first)/temp);
-            sum += p[i];
-        }
-        size_t keep = top.size();
-        double cum = 0;
-        for (size_t i = 0; i < top.size(); ++i) {
-            cum += p[i]/sum;
-            if (cum >= top_p) {
-                keep = i + 1;
-                break;
-            }
-        }
-        if (min_p > 0.0f) {
-            const float cut = top[0].first + std::log(min_p);
-            size_t n = 1;
-            while (n < keep && top[n].first >= cut) {
-                n++;
-            }
-            keep = n;
-        }
-        double tot = 0;
-        for (size_t i = 0; i < keep; ++i) {
-            tot += p[i];
-        }
-        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng)*tot;
-        double acc = 0;
-        for (size_t i = 0; i < keep; ++i) {
-            acc += p[i];
-            if (u < acc) {
-                return top[i].second;
-            }
-        }
-        return top[keep - 1].second;
+        return sample(probs(top));
     }
 };
 
