@@ -44,12 +44,13 @@ struct stage {
 };
 
 // a remote rollback does not wait for its reply: a failure comes back with the next reply
-static bool stage_seq_rm(stage & s, llama_pos p0) {
-    return s.rem ? s.rem->post(cnet::OP_SEQ_RM, p0) : llama_memory_seq_rm(llama_get_memory(s.ctx), 0, p0, -1);
+// a remote stage has one sequence: seq must be 0 for it
+static bool stage_seq_rm(stage & s, llama_pos p0, llama_seq_id seq = 0) {
+    return s.rem ? s.rem->post(cnet::OP_SEQ_RM, p0) : llama_memory_seq_rm(llama_get_memory(s.ctx), seq, p0, -1);
 }
 
-static bool stage_kv_rm(stage & s, llama_pos p0) {
-    return s.rem ? s.rem->post(cnet::OP_KV_RM, p0) : llama_cascade_kv_rm(s.ctx, 0, p0);
+static bool stage_kv_rm(stage & s, llama_pos p0, llama_seq_id seq = 0) {
+    return s.rem ? s.rem->post(cnet::OP_KV_RM, p0) : llama_cascade_kv_rm(s.ctx, seq, p0);
 }
 
 static void stage_clear(stage & s) {
@@ -61,20 +62,20 @@ static void stage_clear(stage & s) {
 }
 
 // partial sequence state; a remote stage keeps it and returns a handle
-static std::vector<uint8_t> stage_state_get(stage & s) {
+static std::vector<uint8_t> stage_state_get(stage & s, llama_seq_id seq = 0) {
     if (s.rem) {
         return s.rem->state_get();
     }
-    std::vector<uint8_t> b(llama_state_seq_get_size_ext(s.ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-    b.resize(llama_state_seq_get_data_ext(s.ctx, b.data(), b.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    std::vector<uint8_t> b(llama_state_seq_get_size_ext(s.ctx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    b.resize(llama_state_seq_get_data_ext(s.ctx, b.data(), b.size(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
     return b;
 }
 
-static bool stage_state_set(stage & s, const std::vector<uint8_t> & b) {
+static bool stage_state_set(stage & s, const std::vector<uint8_t> & b, llama_seq_id seq = 0) {
     if (s.rem) {
         return s.rem->state_set(b);
     }
-    return llama_state_seq_set_data_ext(s.ctx, b.data(), b.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == b.size();
+    return llama_state_seq_set_data_ext(s.ctx, b.data(), b.size(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == b.size();
 }
 
 // a middle stage on another machine: the input rows go out, its output rows come back
@@ -330,7 +331,8 @@ static bool stage_links(std::vector<stage> & st, bool on) {
 }
 
 // decode tokens [pos0, pos0 + n) through all stages, the last stage outputs logits of the last token
-static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token> & toks, llama_pos pos0, int n_ubatch, int32_t n_hc, bool all_out = false) {
+static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token> & toks, llama_pos pos0, int n_ubatch, int32_t n_hc, bool all_out = false,
+        llama_seq_id seq = 0) {
     g_stage_hc.assign(st.size(), {});
     std::vector<float> hc;
     // a decode step: local stages hand the stream on the device and the host waits once, at the last stage
@@ -353,7 +355,7 @@ static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token>
             }
             common_batch batch(st[s].ctx);
             for (int i = 0; i < n; ++i) {
-                batch.add(toks[off + i], pos0 + (llama_pos) (off + i), 0, (last_stage || g_early) && last_chunk && (i == n - 1 || (all_out && last_stage)));
+                batch.add(toks[off + i], pos0 + (llama_pos) (off + i), seq, (last_stage || g_early) && last_chunk && (i == n - 1 || (all_out && last_stage)));
             }
             if (s > 0 && !st[s - 1].linked) {
                 llama_cascade_set_hc(st[s].ctx, hc.data(), n);
@@ -392,7 +394,8 @@ static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token>
 static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> & toks, llama_pos pos0, int n_ubatch, int32_t n_hc,
         const std::function<bool(size_t off, int n)> & on_last = nullptr,
         const std::function<void(int s, size_t end)> & on_chunk = nullptr,
-        const std::function<bool(int s, size_t end)> & want_state = nullptr) {
+        const std::function<bool(int s, size_t end)> & want_state = nullptr,
+        llama_seq_id seq = 0) {
     stage_links(st, false);
     const int n_st = (int) st.size();
     const int n_chunks = (int) ((toks.size() + n_ubatch - 1)/n_ubatch);
@@ -520,7 +523,7 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
                 }
                 common_batch batch(st[s].ctx);
                 for (int i = 0; i < n; ++i) {
-                    batch.add(toks[off + i], pos0 + (llama_pos) (off + i), 0, last_stage && c == n_chunks - 1 && i == n - 1);
+                    batch.add(toks[off + i], pos0 + (llama_pos) (off + i), seq, last_stage && c == n_chunks - 1 && i == n - 1);
                 }
                 if (s > 0) {
                     llama_cascade_set_hc(st[s].ctx, out[s - 1][c].data(), n);
@@ -569,6 +572,47 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
     return !failed;
 }
 
+// one decode step of several sequences, one token each, through local stages; the last stage outputs logits for
+// every row (batch index i = row i). The rows must be in increasing sequence order: a multi-sequence ubatch keeps
+// the sequences in the order they first appear in the batch, and the stream rows follow the ubatch order.
+static bool chain_step(std::vector<stage> & st, const std::vector<llama_token> & toks, const std::vector<llama_pos> & pos,
+        const std::vector<llama_seq_id> & seqs, int32_t n_hc) {
+    const int n = (int) toks.size();
+    g_hc_dev_used = stage_links(st, n <= 64);
+    std::vector<float> hc;
+    for (size_t s = 0; s < st.size(); ++s) {
+        const bool last_stage = s + 1 == st.size();
+        if (st[s].rem) {
+            LOG_ERR("cascade: a remote stage takes one sequence only\n");
+            return false;
+        }
+        common_batch batch(st[s].ctx);
+        for (int i = 0; i < n; ++i) {
+            batch.add(toks[i], pos[i], seqs[i], last_stage);
+        }
+        if (s > 0 && !st[s - 1].linked) {
+            llama_cascade_set_hc(st[s].ctx, hc.data(), n);
+        }
+        const auto t0 = clk::now();
+        if (llama_process(st[s].ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            LOG_ERR("cascade: stage %zu decode of %d sequences failed\n", s, n);
+            return false;
+        }
+        if (last_stage) {
+            llama_synchronize(st[s].ctx);
+        } else if (!st[s].linked) {
+            int32_t n_out = 0;
+            const float * out = llama_cascade_get_hc(st[s].ctx, &n_out);
+            if (!out || n_out != n) {
+                LOG_ERR("cascade: stage %zu returned %d stream rows, expected %d\n", s, n_out, n);
+                return false;
+            }
+            hc.assign(out, out + (size_t) n*n_hc);
+        }
+        st[s].ms += ms_since(t0);
+    }
+    return true;
+}
 
 // MTP speculative generation on the stage chain (greedy). Each step: the MTP head drafts n_draft tokens,
 // the stages verify [x, d1..dn] in one pass, the accepted drafts and the bonus token are kept, the stages roll back

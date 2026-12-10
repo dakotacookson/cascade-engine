@@ -1,34 +1,47 @@
-// llama-cascade-server: a drop-in for llama-server (one request at a time) on the cascade stage engine.
+// llama-cascade-server: a drop-in for llama-server on the cascade stage engine.
 //
 // Takes llama-server's command line. The model is split into one stage context per device, along the layers each
 // device holds; prompts run pipelined through the stages, generation can use the model's MTP head (--spec-type
 // draft-mtp, --spec-draft-n-max N). Requests are parsed and the output is parsed back into messages by llama-server's
-// own code (server-context), so templates, reasoning and tool calls behave the same.
+// own code (server-context), so templates, reasoning and tool calls behave the same. A model that cannot be split at
+// the device boundaries runs as one stage (llama.cpp's own layer split).
 //
-// Prompt cache: the stage memory keeps the last request's tokens. A new request reuses the longest common prefix:
-// directly when it extends everything in memory, otherwise from a saved recurrent state checkpoint (the DeltaNet state
-// cannot be rolled back far). Checkpoints are saved at the start of the last assistant turn and before the last prompt
-// token, which covers regenerate and the next turn of a chat.
+// Sampling: the last stage returns the top CASCADE_GPU_TOPK candidates of each row and the picker samples them in
+// llama.cpp's default order (top-k, top-p, min-p, temperature). A request that needs more (grammar, json_schema,
+// response_format, tool call grammars, penalties, logit_bias, DRY, XTC, typical-p, mirostat, top-n-sigma, top-k above
+// the GPU top-k or off, ...) gets the full logits rows and llama.cpp's own sampler, with no drafts.
+//
+// Slots: --parallel N serves N requests together (one sequence each in a shared context, one decode batch for all
+// generating slots, prompt chunks between the decode steps). MTP drafting works with --parallel 1 only.
+//
+// Prompt cache: the stage memory keeps each slot's last request's tokens. A new request reuses the longest common
+// prefix: directly when it extends everything in memory, otherwise from a saved recurrent state checkpoint (the
+// DeltaNet state cannot be rolled back far). Checkpoints are saved at the start of the last assistant turn and before
+// the last prompt token, which covers regenerate and the next turn of a chat.
 //
 // Endpoints: /health, /v1/models, /models, /props, /v1/chat/completions, /chat/completions.
 // Settings by environment: CASCADE_SPLIT=15,28 (stage bounds, default: by device), CASCADE_TS=15,13,14 (tensor split
-// when -ts is not given, default for 3 GPUs: 15,13,14, or 17,13,12 with a q4_0 K/V cache), CASCADE_PLE_HOST (default 1), CASCADE_SPEC_MIN_P, CASCADE_SPEC_COST,
-// CASCADE_DRAFT_VOCAB (default 65536, 0 = full), CASCADE_SPEC_SAMPLE (default 1), CASCADE_GPU_TOPK (default 64,
-// 0 = copy the full logits), CASCADE_MTP.
+// when -ts is not given, default for 3 GPUs: 15,13,14, or 17,13,12 with a q4_0 K/V cache), CASCADE_PLE_HOST (default 1), CASCADE_SPEC_MIN_P, CASCADE_SPEC_COST, CASCADE_DRAFT_VOCAB (default 65536,
+// 0 = full), CASCADE_SPEC_SAMPLE (default 1), CASCADE_GPU_TOPK (default 64, 0 = copy the full logits), CASCADE_MTP,
+// CASCADE_PROMPT_SPAN (prompt chunks per step when no slot is generating, default 8).
 
 #include "cascade-args.h"
 #include "cascade-core.h"
 
 #include "build-info.h"
 #include "chat.h"
+#include "sampling.h"
 #include "server-common.h"
 #include "server-chat.h"
+#include "server-schema.h"
+#include "server-task.h"
 
 #include <cpp-httplib/httplib.h>
 
 #include <csignal>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <memory>
 #include <map>
 #include <set>
@@ -59,12 +72,46 @@ struct gen_stats {
     std::string timing; // where the generation time went, per step
 };
 
+// recurrent state checkpoint of one sequence
+struct ckpt {
+    llama_pos    pos = -1; // recurrent state after tokens [0, pos), -1 = empty
+    std::vector<float> h;  // hidden row of token pos - 1
+    std::vector<std::vector<uint8_t>> rs; // recurrent state of each stage, in host memory
+};
+
+// prompt cache of one sequence
+struct seq_cache {
+    std::vector<llama_token> mem;    // tokens in the stage memory, by position
+    std::vector<float>       h_last; // target hidden row of mem.back(), for the next MTP entry
+    std::vector<ckpt>        ck;     // the turn checkpoints and one every ck_every prompt tokens, at most ck_max + 2
+};
+
+// one request for the batched engine loop (--parallel > 1): the loop fills out, the request's thread reads it
+struct job {
+    std::vector<llama_token> prompt;
+    picker pk;
+    std::shared_ptr<common_sampler> smpl;
+    int n_max = -1;
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<llama_token> out;
+    bool done = false;
+    bool ok   = true;
+    std::string err;
+    gen_stats gs;
+    std::atomic<bool> cancel{false};
+
+    explicit job(const picker & p) : pk(p) {}
+};
+
 struct engine {
     common_params & params;
     llama_model * model = nullptr;
     const llama_vocab * vocab = nullptr;
     int n_vocab = 0, n_hc = 0, n_layer = 0, n_ubatch = 0;
     uint32_t n_ctx = 0;
+    int n_par = 1; // slots: sequences in every stage context
 
     std::vector<stage> st;
     llama_context * last = nullptr;
@@ -75,24 +122,19 @@ struct engine {
     bool  spec_sample = false; // speculative sampling instead of draft == sampled target token
     int   n_vd       = 0;
     int   out_k      = 0;
+    int   cur_k      = 0; // GPU top-k the last stage uses now: out_k, or 0 (full logits) for llama.cpp's sampler
     int   draft_k    = 0; // GPU top-k of the draft head, 0 for its whole row
     llama_token tok_im_start = LLAMA_TOKEN_NULL;
 
-    // prompt cache
-    std::vector<llama_token> mem;    // tokens in the stage memory (seq 0), by position
-    std::vector<float>       h_last; // target hidden row of mem.back(), for the next MTP entry
-    struct ckpt {
-        llama_pos    pos = -1; // recurrent state after tokens [0, pos), -1 = empty
-        std::vector<float> h;  // hidden row of token pos - 1
-        std::vector<std::vector<uint8_t>> rs; // recurrent state of each stage, in host memory
-    };
-    std::vector<ckpt> ck; // the turn checkpoints and one every ck_every prompt tokens, at most ck_max + 2
+    // prompt cache, one per sequence
+    std::vector<seq_cache> sc;
     int ck_every = 16384;
     int ck_max   = 16;
 
     explicit engine(common_params & p) : params(p) {}
 
     ~engine() {
+        stop_loop();
         for (auto & s : st) {
             if (s.ctx) {
                 llama_free(s.ctx);
@@ -103,26 +145,37 @@ struct engine {
         }
     }
 
-    bool init(llama_model * mdl, int draft) {
+    bool init(llama_model * mdl, int draft, int n_parallel) {
         model   = mdl;
         vocab   = llama_model_get_vocab(model);
         n_vocab = llama_vocab_n_tokens(vocab);
         n_hc    = llama_cascade_n_hc(model);
         n_layer = llama_model_n_layer(model);
         n_draft = draft;
+        n_par   = std::max(1, n_parallel);
         if (n_draft > 0 && llama_model_n_layer_nextn(model) <= 0) {
             // the flags ask for MTP drafts (e.g. --spec-type draft-mtp) but this model has no MTP head: one token per step
             LOG_WRN("cascade-serve: the model has no MTP head, drafting off\n");
             n_draft = 0;
         }
+        if (n_draft > 0 && n_hc <= 0) {
+            LOG_WRN("cascade-serve: the model has no stage stream for the MTP head, drafting off\n");
+            n_draft = 0;
+        }
+        if (n_draft > 0 && n_par > 1) {
+            LOG_WRN("cascade-serve: MTP drafting works with --parallel 1 only, drafting off for %d slots\n", n_par);
+            n_draft = 0;
+        }
         spec_min_p = env_float("CASCADE_SPEC_MIN_P", 0.0f);
         spec_cost  = env_int("CASCADE_SPEC_COST", 0) != 0;
         spec_sample = env_int("CASCADE_SPEC_SAMPLE", 1) != 0;
-        out_k      = env_int("CASCADE_GPU_TOPK", 64); // candidates picked on the GPU, a request top_k above this is capped
+        out_k      = env_int("CASCADE_GPU_TOPK", 64); // candidates picked on the GPU; a request that needs more uses llama.cpp's sampler
+        cur_k      = out_k;
 
         std::vector<int> bounds = {0};
-        if (const char * sp = getenv("CASCADE_SPLIT")) {
-            std::string s = sp;
+        const bool split_set = getenv("CASCADE_SPLIT") != nullptr;
+        if (split_set) {
+            std::string s = getenv("CASCADE_SPLIT");
             size_t p = 0;
             while (p < s.size()) {
                 size_t q = s.find(',', p);
@@ -143,8 +196,12 @@ struct engine {
         }
 
         llama_context_params cp = common_context_params_to_llama(params);
-        // one sequence: checkpoints go to host memory, extra sequences would double the compute buffers at 262K
-        cp.n_seq_max  = 1;
+        // one sequence per slot; checkpoints go to host memory, extra sequences would double the compute buffers at 262K.
+        // Several slots share one K/V cache of n_ctx cells, as llama-server's unified cache.
+        cp.n_seq_max = n_par;
+        if (n_par > 1) {
+            cp.kv_unified = true;
+        }
         n_ctx    = cp.n_ctx;
         n_ubatch = (int) cp.n_ubatch;
 
@@ -164,53 +221,83 @@ struct engine {
                 p = q == std::string::npos ? rs.size() : q + 1;
             }
         }
+        if (n_par > n_ubatch) {
+            LOG_ERR("cascade-serve: --parallel %d is more than the ubatch size %d\n", n_par, n_ubatch);
+            return false;
+        }
+        if (!remote.empty() && n_par > 1) {
+            LOG_ERR("cascade-serve: remote stages (CASCADE_REMOTE) serve one sequence only, use --parallel 1\n");
+            return false;
+        }
         const bool rows_f16 = env_int("CASCADE_NET_F16", 0) != 0;
 
-        for (size_t i = 0; i + 1 < bounds.size(); ++i) {
-            stage s;
-            s.il_begin = bounds[i];
-            s.il_end   = bounds[i + 1];
-            if (remote.count((int) i)) {
-                if (i == 0 || i + 2 == bounds.size()) {
-                    LOG_ERR("cascade-serve: stage %zu cannot be remote, only a middle stage can\n", i);
-                    return false;
+        for (;;) {
+            bool retry_one = false;
+            for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+                stage s;
+                s.il_begin = bounds[i];
+                s.il_end   = bounds[i + 1];
+                if (remote.count((int) i)) {
+                    if (i == 0 || i + 2 == bounds.size()) {
+                        LOG_ERR("cascade-serve: stage %zu cannot be remote, only a middle stage can\n", i);
+                        return false;
+                    }
+                    s.rem = std::make_shared<cnet::remote_stage>();
+                    s.rem->f16 = rows_f16;
+                    // the stage server may still be loading (CASCADE_REMOTE_WAIT seconds); it resizes its window to ours
+                    if (!s.rem->connect(remote[(int) i], cp.n_ctx, env_int("CASCADE_REMOTE_WAIT", 900))) {
+                        LOG_ERR("cascade-serve: cannot reach the stage server at %s\n", remote[(int) i].c_str());
+                        return false;
+                    }
+                    if (s.rem->n_hc != n_hc || s.rem->il_begin != s.il_begin || s.rem->il_end != s.il_end || s.rem->n_ctx < cp.n_ctx) {
+                        LOG_ERR("cascade-serve: the stage server at %s has layers [%d, %d), n_hc %d, n_ctx %u; this stage needs [%d, %d), n_hc %d, n_ctx %u\n",
+                                remote[(int) i].c_str(), s.rem->il_begin, s.rem->il_end, s.rem->n_hc, s.rem->n_ctx, s.il_begin, s.il_end, n_hc, cp.n_ctx);
+                        return false;
+                    }
+                    st.push_back(s);
+                    LOG_INF("cascade-serve: stage %zu = layers [%d, %d) on %s%s\n", i, s.il_begin, s.il_end, remote[(int) i].c_str(),
+                            rows_f16 ? " (f16 rows)" : "");
+                    continue;
                 }
-                s.rem = std::make_shared<cnet::remote_stage>();
-                s.rem->f16 = rows_f16;
-                // the stage server may still be loading (CASCADE_REMOTE_WAIT seconds); it resizes its window to ours
-                if (!s.rem->connect(remote[(int) i], cp.n_ctx, env_int("CASCADE_REMOTE_WAIT", 900))) {
-                    LOG_ERR("cascade-serve: cannot reach the stage server at %s\n", remote[(int) i].c_str());
-                    return false;
-                }
-                if (s.rem->n_hc != n_hc || s.rem->il_begin != s.il_begin || s.rem->il_end != s.il_end || s.rem->n_ctx < cp.n_ctx) {
-                    LOG_ERR("cascade-serve: the stage server at %s has layers [%d, %d), n_hc %d, n_ctx %u; this stage needs [%d, %d), n_hc %d, n_ctx %u\n",
-                            remote[(int) i].c_str(), s.rem->il_begin, s.rem->il_end, s.rem->n_hc, s.rem->n_ctx, s.il_begin, s.il_end, n_hc, cp.n_ctx);
+                llama_context_params c = cp;
+                c.cascade_il_begin = s.il_begin;
+                c.cascade_il_end   = s.il_end;
+                c.cascade_out_topk = i + 2 == bounds.size() ? out_k : 0;
+                // n_rs_seq 0 crashed on the first request (the batch reached a stage in a different split); every
+                // tested configuration has at least 2
+                c.n_rs_seq = std::max(n_draft, 2);
+                s.ctx = llama_init_from_model(model, c);
+                if (!s.ctx) {
+                    if (bounds.size() > 2 && remote.empty()) {
+                        retry_one = true;
+                        break;
+                    }
+                    LOG_ERR("cascade-serve: failed to create stage [%d, %d)\n", s.il_begin, s.il_end);
                     return false;
                 }
                 st.push_back(s);
-                LOG_INF("cascade-serve: stage %zu = layers [%d, %d) on %s%s\n", i, s.il_begin, s.il_end, remote[(int) i].c_str(),
-                        rows_f16 ? " (f16 rows)" : "");
-                continue;
+                LOG_INF("cascade-serve: stage %zu = layers [%d, %d)\n", i, s.il_begin, s.il_end < 0 ? n_layer : s.il_end);
             }
-            llama_context_params c = cp;
-            c.cascade_il_begin = s.il_begin;
-            c.cascade_il_end   = s.il_end;
-            c.cascade_out_topk = i + 2 == bounds.size() ? out_k : 0;
-            // n_rs_seq 0 crashed on the first request (the batch reached a stage in a different split); every
-            // tested configuration has at least 2
-            c.n_rs_seq = std::max(n_draft, 2);
-            s.ctx = llama_init_from_model(model, c);
-            if (!s.ctx) {
-                LOG_ERR("cascade-serve: failed to create stage [%d, %d)\n", s.il_begin, s.il_end);
-                return false;
+            if (!retry_one) {
+                break;
             }
-            st.push_back(s);
-            LOG_INF("cascade-serve: stage %zu = layers [%d, %d)\n", i, s.il_begin, s.il_end < 0 ? n_layer : s.il_end);
+            // e.g. llm_graph_context::build_cascade_cut refuses these layer boundaries for this model
+            LOG_WRN("cascade-serve: the model cannot run as %zu stages at layers %s; running it as ONE stage on the same devices "
+                    "(llama.cpp's own layer split, no stage pipelining)\n", bounds.size() - 1,
+                    [&] { std::string b; for (size_t i = 1; i + 1 < bounds.size(); ++i) b += (b.empty() ? "" : ",") + std::to_string(bounds[i]); return b; }().c_str());
+            for (auto & s : st) {
+                if (s.ctx) {
+                    llama_free(s.ctx);
+                }
+            }
+            st.clear();
+            bounds = {0, -1};
         }
         last = st.back().ctx;
         n_ctx = llama_n_ctx(last);
         ck_every = std::max(n_ubatch, env_int("CASCADE_CKPT_EVERY", 16384));
         ck_max   = std::max(0, env_int("CASCADE_CKPT_MAX", 16));
+        sc.assign(n_par, {});
 
         if (n_draft > 0) {
             llama_set_embeddings_nextn(last, true, /*masked*/ false);
@@ -245,9 +332,17 @@ struct engine {
         if (im.size() == 1) {
             tok_im_start = im[0];
         }
-        LOG_INF("cascade-serve: n_ctx %u, n_ubatch %d, MTP drafts %d (min_p %.2f, cost-aware %d, draft vocab %d, speculative sampling %d), gpu top-k %d\n",
-                n_ctx, n_ubatch, n_draft, spec_min_p, spec_cost, n_vd, spec_sample, out_k);
+        LOG_INF("cascade-serve: n_ctx %u, n_ubatch %d, slots %d, MTP drafts %d (min_p %.2f, cost-aware %d, draft vocab %d, speculative sampling %d), gpu top-k %d\n",
+                n_ctx, n_ubatch, n_par, n_draft, spec_min_p, spec_cost, n_vd, spec_sample, out_k);
         return true;
+    }
+
+    // GPU top-k of the last stage for the next decodes: out_k, or 0 for full logits rows (llama.cpp's sampler)
+    void set_topk(int k) {
+        if (k != cur_k) {
+            llama_cascade_set_out_topk(last, k);
+            cur_k = k;
+        }
     }
 
     void clear() {
@@ -257,54 +352,68 @@ struct engine {
         if (m.ctx) {
             llama_memory_clear(llama_get_memory(m.ctx), true);
         }
-        mem.clear();
-        h_last.clear();
-        ck.clear();
+        for (auto & c : sc) {
+            c = {};
+        }
     }
 
-    // put the memory at the longest usable prefix of prompt, return its length
-    size_t prepare(const std::vector<llama_token> & prompt) {
+    // drop one sequence from every stage
+    void clear_seq(llama_seq_id seq) {
+        if (n_par == 1) {
+            clear();
+            return;
+        }
+        for (auto & s : st) {
+            llama_memory_seq_rm(llama_get_memory(s.ctx), seq, -1, -1);
+        }
+        sc[seq] = {};
+    }
+
+    // put the memory of seq at the longest usable prefix of prompt, return its length
+    size_t prepare(const std::vector<llama_token> & prompt, llama_seq_id seq = 0) {
+        seq_cache & c = sc[seq];
         const size_t L = prompt.size();
         size_t lcp = 0;
-        while (lcp < mem.size() && lcp < L && mem[lcp] == prompt[lcp]) {
+        while (lcp < c.mem.size() && lcp < L && c.mem[lcp] == prompt[lcp]) {
             lcp++;
         }
-        if (lcp > 0 && lcp == mem.size() && lcp < L) {
+        if (lcp > 0 && lcp == c.mem.size() && lcp < L) {
             return lcp;
         }
         int best = -1;
-        for (int i = 0; i < (int) ck.size(); ++i) {
-            if (ck[i].pos > 0 && (size_t) ck[i].pos <= std::min(lcp, L - 1) && (best < 0 || ck[i].pos > ck[best].pos)) {
+        for (int i = 0; i < (int) c.ck.size(); ++i) {
+            if (c.ck[i].pos > 0 && (size_t) c.ck[i].pos <= std::min(lcp, L - 1) && (best < 0 || c.ck[i].pos > c.ck[best].pos)) {
                 best = i;
             }
         }
         if (best >= 0) {
-            const llama_pos p0 = ck[best].pos;
+            const llama_pos p0 = c.ck[best].pos;
             bool ok = true;
             for (size_t i = 0; i < st.size() && ok; ++i) {
-                const auto & b = ck[best].rs[i];
-                ok = stage_kv_rm(st[i], p0) && stage_state_set(st[i], b);
+                const auto & b = c.ck[best].rs[i];
+                ok = stage_kv_rm(st[i], p0, seq) && stage_state_set(st[i], b, seq);
             }
             if (ok && m.ctx) {
                 ok = llama_memory_seq_rm(llama_get_memory(m.ctx), 0, p0, -1);
             }
             if (ok) {
-                mem.resize(p0);
-                h_last = ck[best].h;
-                ck.erase(std::remove_if(ck.begin(), ck.end(), [&](const ckpt & c) { return c.pos > p0; }), ck.end());
-                LOG_INF("cascade-serve: prompt cache: restored the checkpoint at %d of %zu common tokens\n", p0, lcp);
+                c.mem.resize(p0);
+                c.h_last = c.ck[best].h;
+                c.ck.erase(std::remove_if(c.ck.begin(), c.ck.end(), [&](const ckpt & k) { return k.pos > p0; }), c.ck.end());
+                LOG_INF("cascade-serve: prompt cache: restored the checkpoint at %d of %zu common tokens (slot %d)\n", p0, lcp, seq);
                 return p0;
             }
-            LOG_WRN("cascade-serve: checkpoint restore at %d failed, clearing the cache\n", p0);
+            LOG_WRN("cascade-serve: checkpoint restore at %d failed, clearing the cache (slot %d)\n", p0, seq);
         }
-        clear();
+        clear_seq(seq);
         return 0;
     }
 
     // keep the newest checkpoint and, when full, drop the one whose loss leaves the smallest gap
-    void add_ckpt(ckpt && c) {
-        ck.erase(std::remove_if(ck.begin(), ck.end(), [&](const ckpt & o) { return o.pos == c.pos; }), ck.end());
-        ck.push_back(std::move(c));
+    void add_ckpt(ckpt && k, llama_seq_id seq = 0) {
+        auto & ck = sc[seq].ck;
+        ck.erase(std::remove_if(ck.begin(), ck.end(), [&](const ckpt & o) { return o.pos == k.pos; }), ck.end());
+        ck.push_back(std::move(k));
         std::sort(ck.begin(), ck.end(), [](const ckpt & a, const ckpt & b) { return a.pos < b.pos; });
         while (ck.size() > (size_t) ck_max + 2) {
             size_t drop = 0;
@@ -320,18 +429,18 @@ struct engine {
         }
     }
 
-    void save_ckpt(llama_pos pos, const std::vector<float> & h) {
-        ckpt c;
-        c.pos = pos;
-        c.h   = h;
+    void save_ckpt(llama_pos pos, const std::vector<float> & h, llama_seq_id seq = 0) {
+        ckpt k;
+        k.pos = pos;
+        k.h   = h;
         for (auto & s : st) {
-            c.rs.push_back(stage_state_get(s));
+            k.rs.push_back(stage_state_get(s, seq));
         }
-        add_ckpt(std::move(c));
+        add_ckpt(std::move(k), seq);
     }
 
-    // run prompt[a, L) through the stages (pipelined) and the MTP head, saving checkpoints on the way
-    bool prefill(const std::vector<llama_token> & prompt, size_t a) {
+    // where a prompt [a, L) gets checkpoints: the start of its last turn and its last token
+    std::vector<size_t> prompt_cuts(const std::vector<llama_token> & prompt, size_t a) const {
         const size_t L = prompt.size();
         std::vector<size_t> cuts;
         if (tok_im_start != LLAMA_TOKEN_NULL) {
@@ -348,8 +457,16 @@ struct engine {
             cuts.push_back(L - 1);
         }
         cuts.push_back(L);
+        return cuts;
+    }
 
-        std::vector<float> h_prev = a > 0 && !h_last.empty() ? h_last : m.zero;
+    // run prompt[a, L) through the stages (pipelined) and the MTP head, saving checkpoints on the way (slot 0)
+    bool prefill(const std::vector<llama_token> & prompt, size_t a) {
+        seq_cache & sq = sc[0];
+        const size_t L = prompt.size();
+        const std::vector<size_t> cuts = prompt_cuts(prompt, a);
+
+        std::vector<float> h_prev = a > 0 && !sq.h_last.empty() ? sq.h_last : m.zero;
         size_t from = a;
         for (size_t c : cuts) {
             if (c <= from) {
@@ -422,14 +539,25 @@ struct engine {
                 save_ckpt((llama_pos) c, h_prev);
             }
         }
-        mem = prompt;
-        h_last = h_prev;
+        sq.mem = prompt;
+        sq.h_last = h_prev;
         return true;
     }
 
-    // one request: on_tok gets each new token in order and returns false to stop
+    // one request on slot 0 (--parallel 1): on_tok gets each new token in order and returns false to stop.
+    // smpl: the request needs llama.cpp's own sampler (grammar, penalties, ...): the last stage returns full logits rows
+    // for it and there are no drafts.
     bool generate(const std::vector<llama_token> & prompt, picker & pick, int n_max,
-            const std::function<bool(llama_token)> & on_tok, gen_stats & gs) {
+            const std::function<bool(llama_token)> & on_tok, gen_stats & gs, common_sampler * smpl = nullptr) {
+        struct topk_guard {
+            engine & e;
+            ~topk_guard() { e.set_topk(e.out_k); }
+        } tg_guard{*this};
+        set_topk(smpl ? 0 : out_k);
+        const int k_out = cur_k;
+        const int n_draft_req = smpl ? 0 : n_draft;
+        seq_cache & sq = sc[0];
+
         const auto t0 = clk::now();
         const size_t L = prompt.size();
         const size_t a = prepare(prompt);
@@ -441,9 +569,14 @@ struct engine {
         }
         gs.ms_prompt = ms_since(t0);
 
-        auto pick_row = [&](int i) {
+        auto pick_row = [&](int i) -> llama_token {
+            if (smpl) {
+                const llama_token t = common_sampler_sample(smpl, last, i);
+                common_sampler_accept(smpl, t, true);
+                return t;
+            }
             const float * row = llama_get_logits_ith(last, i);
-            return out_k > 0 ? pick.from_topk(row, out_k) : pick(row, n_vocab);
+            return k_out > 0 ? pick.from_topk(row, k_out) : pick(row, n_vocab);
         };
         std::vector<llama_token> seq = prompt; // prompt and generated tokens, index = position
         bool go = true;
@@ -491,20 +624,55 @@ struct engine {
         seq.push_back(x);
         emit(x);
 
-        if (n_draft == 0) {
+        if (n_draft_req == 0) {
+            // with an MTP head but no drafts for this request: keep the head's entries in step with the stages
+            const bool feed_mtp = m.ctx != nullptr;
+            std::vector<llama_token> mt = {x};
+            std::vector<std::vector<float>> mh = {sq.h_last};
             while (go && p + 1 < (llama_pos) n_ctx) {
                 if (!chain_decode(st, {x}, p, n_ubatch, n_hc)) {
                     clear();
                     return false;
                 }
+                if (feed_mtp) {
+                    const float * h = llama_get_embeddings_nextn(last);
+                    if (!h) {
+                        LOG_ERR("cascade-serve: the last stage has no hidden rows\n");
+                        clear();
+                        return false;
+                    }
+                    mh.emplace_back(h, h + n_hc);
+                }
                 p++;
                 x = pick_row(-1);
                 seq.push_back(x);
+                if (feed_mtp) {
+                    mt.push_back(x);
+                }
                 emit(x);
             }
             gs.ctx_full = go;
-            mem.assign(seq.begin(), seq.begin() + p);
-            h_last.clear();
+            sq.mem.assign(seq.begin(), seq.begin() + p);
+            if (feed_mtp) {
+                // entries [L, p): token at its position with the target row of the token before it
+                const size_t n_feed = (size_t) p - L;
+                const size_t nb = std::max<size_t>(1, llama_n_batch(m.ctx));
+                for (size_t off = 0; off < n_feed; off += nb) {
+                    const size_t n = std::min(nb, n_feed - off);
+                    std::vector<llama_token> tk(mt.begin() + off, mt.begin() + off + n);
+                    std::vector<const float *> hp;
+                    for (size_t i = 0; i < n; ++i) {
+                        hp.push_back(mh[off + i].data());
+                    }
+                    if (!mtp_feed(m, tk, (llama_pos) (L + off), hp, false)) {
+                        clear();
+                        return false;
+                    }
+                }
+                sq.h_last = mh[n_feed];
+            } else {
+                sq.h_last.clear();
+            }
             gs.ms_gen = ms_since(tg);
             gs.timing = timing();
             return true;
@@ -512,7 +680,7 @@ struct engine {
 
         // MTP: entries known to be right, fed to the MTP head at the start of the next draft
         std::vector<llama_token> pend_tok = {x};
-        std::vector<std::vector<float>> pend_h = {h_last};
+        std::vector<std::vector<float>> pend_h = {sq.h_last};
         llama_pos pend_pos = p;
 
         std::vector<double> est_acc(n_draft, 0.7);
@@ -622,7 +790,7 @@ struct engine {
             for (int i = 0; i <= n_d; ++i) {
                 if (ssamp) {
                     const float * row = llama_get_logits_ith(last, i);
-                    const auto P = pick.probs(out_k > 0 ? pick.top_of_topk(row, out_k) : pick.top_of(row, n_vocab));
+                    const auto P = pick.probs(k_out > 0 ? pick.top_of_topk(row, k_out) : pick.top_of(row, n_vocab));
                     if (i == n_d) {
                         bonus = pick.sample(P);
                         break;
@@ -691,11 +859,382 @@ struct engine {
                 return false;
             }
         }
-        mem.assign(seq.begin(), seq.begin() + p);
-        h_last = pend_h[p - pend_pos];
+        sq.mem.assign(seq.begin(), seq.begin() + p);
+        sq.h_last = pend_h[p - pend_pos];
         gs.ms_gen = ms_since(tg);
         gs.timing = timing();
         return true;
+    }
+
+    //
+    // --parallel N > 1: one engine thread serves N slots (sequence i = slot i). Each step decodes one token of every
+    // generating slot in one batch, then runs one prompt chunk of one slot that is still reading its prompt (a span
+    // of chunks, pipelined, when no slot is generating), so a long prompt delays the others by one chunk per token.
+    //
+    struct slot {
+        llama_seq_id id = 0;
+        int state = 0; // 0 idle, 1 prompt, 2 generating
+        std::shared_ptr<job> j;
+        size_t n_done = 0;               // prompt tokens in memory
+        std::vector<size_t> cuts;        // prompt checkpoint positions
+        std::vector<llama_token> seq;    // prompt and generated tokens
+        llama_token x = LLAMA_TOKEN_NULL; // last sampled token, not decoded yet, at position p
+        llama_pos p = 0;
+        clk::time_point t0, tg;
+        int64_t last_use = 0;
+    };
+    std::vector<slot> slots;
+    std::deque<std::shared_ptr<job>> queue;
+    std::mutex q_mtx;
+    std::condition_variable q_cv;
+    std::thread loop_th;
+    int64_t tick = 0;
+    size_t prompt_rr = 0;
+    int prompt_span = 8; // prompt chunks per step when no slot is generating
+
+    void start_loop() {
+        slots.assign(n_par, {});
+        for (int i = 0; i < n_par; ++i) {
+            slots[i].id = i;
+        }
+        prompt_span = std::max(1, env_int("CASCADE_PROMPT_SPAN", 8));
+        loop_th = std::thread([this] { loop(); });
+    }
+
+    void stop_loop() {
+        if (loop_th.joinable()) {
+            g_stop = true;
+            q_cv.notify_all();
+            loop_th.join();
+        }
+    }
+
+    // run one request on the engine thread; on_tok runs in the caller's thread
+    bool submit(const std::shared_ptr<job> & j, const std::function<bool(llama_token)> & on_tok, gen_stats & gs, std::string & err) {
+        {
+            std::lock_guard<std::mutex> lk(q_mtx);
+            queue.push_back(j);
+        }
+        q_cv.notify_all();
+        int n_seen = 0;
+        bool stopped = false;
+        for (;;) {
+            std::unique_lock<std::mutex> lk(j->mtx);
+            j->cv.wait(lk, [&] { return !j->out.empty() || j->done; });
+            if (j->out.empty()) {
+                break;
+            }
+            const llama_token t = j->out.front();
+            j->out.pop_front();
+            lk.unlock();
+            if (!stopped) {
+                n_seen++;
+                if (!on_tok(t)) {
+                    stopped = true;
+                    j->cancel = true;
+                }
+            }
+        }
+        gs = j->gs;
+        gs.n_gen = n_seen;
+        err = j->err;
+        return j->ok;
+    }
+
+    size_t held(const slot & s) const {
+        return s.state == 0 ? sc[s.id].mem.size() : s.state == 1 ? s.n_done : (size_t) s.p;
+    }
+
+    // make room for need more cells in the shared cache: drop the caches of idle slots, least recently used first
+    bool room(size_t need) {
+        size_t used = 0;
+        for (const auto & s : slots) {
+            used += held(s);
+        }
+        if (used + need <= n_ctx) {
+            return true;
+        }
+        std::vector<slot *> idle;
+        for (auto & s : slots) {
+            if (s.state == 0 && !sc[s.id].mem.empty()) {
+                idle.push_back(&s);
+            }
+        }
+        std::sort(idle.begin(), idle.end(), [](const slot * a, const slot * b) { return a->last_use < b->last_use; });
+        for (slot * s : idle) {
+            used -= sc[s->id].mem.size();
+            clear_seq(s->id);
+            if (used + need <= n_ctx) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void push(slot & s, llama_token t) {
+        s.seq.push_back(t);
+        s.x = t;
+        job & j = *s.j;
+        {
+            std::lock_guard<std::mutex> lk(j.mtx);
+            j.gs.n_gen++;
+            j.out.push_back(t);
+        }
+        j.cv.notify_all();
+        if (llama_vocab_is_eog(vocab, t) || (j.n_max >= 0 && j.gs.n_gen >= j.n_max) || j.cancel) {
+            finish(s);
+        }
+    }
+
+    llama_token pick_tok(slot & s, int i) {
+        job & j = *s.j;
+        if (j.smpl) {
+            const llama_token t = common_sampler_sample(j.smpl.get(), last, i);
+            common_sampler_accept(j.smpl.get(), t, true);
+            return t;
+        }
+        const float * row = llama_get_logits_ith(last, i);
+        return cur_k > 0 ? j.pk.from_topk(row, cur_k) : j.pk(row, n_vocab);
+    }
+
+    void finish(slot & s) {
+        job & j = *s.j;
+        seq_cache & c = sc[s.id];
+        if (s.state == 2) {
+            c.mem.assign(s.seq.begin(), s.seq.begin() + s.p);
+            j.gs.ms_gen = ms_since(s.tg);
+        } else {
+            c.mem.assign(j.prompt.begin(), j.prompt.begin() + s.n_done);
+        }
+        c.h_last.clear();
+        LOG_INF("cascade-serve: slot %d: prompt %d tokens (%d cached) %.0f ms | gen %d tokens %.1f t/s%s\n", s.id, j.gs.n_prompt, j.gs.n_cache,
+                j.gs.ms_prompt, j.gs.n_gen, j.gs.ms_gen > 0 ? 1000.0*j.gs.n_gen/j.gs.ms_gen : 0.0, j.cancel ? " (stopped by the client)" : "");
+        {
+            std::lock_guard<std::mutex> lk(j.mtx);
+            j.done = true;
+        }
+        j.cv.notify_all();
+        s.j.reset();
+        s.state = 0;
+        s.last_use = ++tick;
+    }
+
+    // the request fails and the slot's memory is dropped (a stage may hold tokens the others do not)
+    void fail(slot & s, const std::string & err) {
+        LOG_ERR("cascade-serve: slot %d: %s\n", s.id, err.c_str());
+        job & j = *s.j;
+        clear_seq(s.id);
+        {
+            std::lock_guard<std::mutex> lk(j.mtx);
+            j.ok   = false;
+            j.err  = err;
+            j.done = true;
+        }
+        j.cv.notify_all();
+        s.j.reset();
+        s.state = 0;
+        s.last_use = ++tick;
+    }
+
+    // a free slot for a prompt: the one that keeps the longest prefix of it, else the least recently used
+    slot * free_slot(const std::vector<llama_token> & prompt) {
+        slot * best = nullptr;
+        size_t best_lcp = 0;
+        for (auto & s : slots) {
+            if (s.state != 0) {
+                continue;
+            }
+            const auto & mem = sc[s.id].mem;
+            size_t lcp = 0;
+            while (lcp < mem.size() && lcp < prompt.size() && mem[lcp] == prompt[lcp]) {
+                lcp++;
+            }
+            if (!best || lcp > best_lcp || (lcp == best_lcp && s.last_use < best->last_use)) {
+                best = &s;
+                best_lcp = lcp;
+            }
+        }
+        return best;
+    }
+
+    void start(slot & s, const std::shared_ptr<job> & j) {
+        s.j = j;
+        s.state = 1;
+        s.t0 = clk::now();
+        const size_t a = prepare(j->prompt, s.id);
+        s.n_done = a;
+        s.cuts = prompt_cuts(j->prompt, a);
+        j->gs.n_prompt = (int) j->prompt.size();
+        j->gs.n_cache  = (int) a;
+    }
+
+    void step_gen() {
+        for (auto & s : slots) {
+            if (s.state == 2 && s.p + 1 >= (llama_pos) n_ctx) {
+                s.j->gs.ctx_full = true;
+                finish(s);
+            }
+        }
+        for (;;) {
+            size_t n = 0;
+            slot * big = nullptr;
+            for (auto & s : slots) {
+                if (s.state == 2) {
+                    n++;
+                    big = !big || s.p > big->p ? &s : big;
+                }
+            }
+            if (n == 0 || room(n)) {
+                break;
+            }
+            // the shared cache is full: the longest generation stops as if it reached its context size
+            big->j->gs.ctx_full = true;
+            finish(*big);
+        }
+        std::vector<slot *> g;
+        std::vector<llama_token> toks;
+        std::vector<llama_pos> pos;
+        std::vector<llama_seq_id> seqs;
+        bool full = false;
+        for (auto & s : slots) {
+            if (s.state == 2) {
+                g.push_back(&s);
+                toks.push_back(s.x);
+                pos.push_back(s.p);
+                seqs.push_back(s.id);
+                full = full || s.j->smpl != nullptr;
+            }
+        }
+        if (g.empty()) {
+            return;
+        }
+        set_topk(full ? 0 : out_k);
+        if (!chain_step(st, toks, pos, seqs, n_hc)) {
+            for (slot * s : g) {
+                fail(*s, "engine error: decode failed");
+            }
+            return;
+        }
+        for (size_t i = 0; i < g.size(); ++i) {
+            slot & s = *g[i];
+            s.p++;
+            llama_token t;
+            try {
+                t = pick_tok(s, (int) i);
+            } catch (const std::exception & ex) {
+                fail(s, std::string("sampling failed: ") + ex.what());
+                continue;
+            }
+            push(s, t);
+        }
+    }
+
+    void step_prompt(slot & s, bool others) {
+        job & j = *s.j;
+        const size_t L = j.prompt.size();
+        size_t next_cut = L;
+        for (size_t c : s.cuts) {
+            if (c > s.n_done) {
+                next_cut = c;
+                break;
+            }
+        }
+        size_t e = std::min(next_cut, s.n_done + (size_t) n_ubatch*(others ? 1 : prompt_span));
+        if (ck_max > 0) {
+            const size_t mk = (s.n_done/ck_every + 1)*(size_t) ck_every;
+            e = std::min(e, mk);
+        }
+        if (!room(e - s.n_done)) {
+            fail(s, "the context is full: the active requests together need more than n_ctx = " + std::to_string(n_ctx) + " tokens");
+            return;
+        }
+        const bool fin = e == L;
+        if (fin) {
+            set_topk(j.smpl ? 0 : out_k);
+        }
+        const std::vector<llama_token> seg(j.prompt.begin() + s.n_done, j.prompt.begin() + e);
+        const bool ok = seg.size() > (size_t) n_ubatch ?
+            pipe_decode(st, seg, (llama_pos) s.n_done, n_ubatch, n_hc, nullptr, nullptr, nullptr, s.id) :
+            chain_decode(st, seg, (llama_pos) s.n_done, n_ubatch, n_hc, false, s.id);
+        if (!ok) {
+            fail(s, "engine error: prompt decode failed");
+            return;
+        }
+        s.n_done = e;
+        if (!fin) {
+            if (std::find(s.cuts.begin(), s.cuts.end(), e) != s.cuts.end() || (ck_max > 0 && e % ck_every == 0)) {
+                save_ckpt((llama_pos) e, {}, s.id);
+            }
+            return;
+        }
+        j.gs.ms_prompt = ms_since(s.t0);
+        s.seq = j.prompt;
+        s.p = (llama_pos) L;
+        s.tg = clk::now();
+        s.state = 2;
+        llama_token t;
+        try {
+            t = pick_tok(s, -1);
+        } catch (const std::exception & ex) {
+            fail(s, std::string("sampling failed: ") + ex.what());
+            return;
+        }
+        push(s, t);
+    }
+
+    void loop() {
+        while (!g_stop) {
+            {
+                std::unique_lock<std::mutex> lk(q_mtx);
+                const bool busy = std::any_of(slots.begin(), slots.end(), [](const slot & s) { return s.state != 0; });
+                if (!busy) {
+                    q_cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return !queue.empty() || g_stop; });
+                }
+                while (!queue.empty() && !g_stop) {
+                    slot * s = free_slot(queue.front()->prompt);
+                    if (!s) {
+                        break;
+                    }
+                    auto j = queue.front();
+                    queue.pop_front();
+                    lk.unlock();
+                    start(*s, j);
+                    lk.lock();
+                }
+            }
+            for (auto & s : slots) {
+                if (s.state != 0 && s.j->cancel) {
+                    finish(s);
+                }
+            }
+            step_gen();
+            const bool gen = std::any_of(slots.begin(), slots.end(), [](const slot & s) { return s.state == 2; });
+            for (size_t k = 0; k < slots.size(); ++k) {
+                slot & s = slots[(prompt_rr + k) % slots.size()];
+                if (s.state == 1) {
+                    prompt_rr = (s.id + 1) % slots.size();
+                    step_prompt(s, gen);
+                    break;
+                }
+            }
+        }
+        // shutting down: fail what is left
+        for (auto & s : slots) {
+            if (s.state != 0) {
+                fail(s, "the server is stopping");
+            }
+        }
+        std::lock_guard<std::mutex> lk(q_mtx);
+        for (auto & j : queue) {
+            {
+                std::lock_guard<std::mutex> lj(j->mtx);
+                j->ok = false;
+                j->err = "the server is stopping";
+                j->done = true;
+            }
+            j->cv.notify_all();
+        }
+        queue.clear();
     }
 };
 
@@ -715,6 +1254,58 @@ static size_t stop_safe_len(const std::string & text, const std::vector<std::str
 
 static json error_json(int code, const std::string & msg, const char * type) {
     return json{{"error", json{{"code", code}, {"message", msg}, {"type", type}}}};
+}
+
+// why a request needs llama.cpp's own sampler on full logits rows ("compatible mode"), empty when the GPU top-k
+// picker gives the same distribution: temperature, top-k up to out_k, top-p, min-p, seed, in the default order
+static std::string compat_reason(const common_params_sampling & s, int out_k) {
+    if (!common_grammar_value(s.grammar).empty()) {
+        return "grammar";
+    }
+    if (!s.logit_bias.empty()) {
+        return "logit_bias";
+    }
+    if (s.penalty_last_n != 0 && (s.penalty_repeat != 1.0f || s.penalty_freq != 0.0f || s.penalty_present != 0.0f)) {
+        return "penalties";
+    }
+    if (s.dry_multiplier != 0.0f && s.dry_penalty_last_n != 0) {
+        return "dry";
+    }
+    if (s.mirostat != 0) {
+        return "mirostat";
+    }
+    if (!s.reasoning_budget_start.empty() && !s.reasoning_budget_end.empty() &&
+            (s.grammar_lazy || s.reasoning_budget_tokens >= 0 || s.reasoning_control)) {
+        return "reasoning budget";
+    }
+    if (s.temp <= 0.0f) {
+        return ""; // greedy: the best token of the GPU top-k
+    }
+    if (s.top_k <= 0 || s.top_k > (out_k > 0 ? out_k : 64)) {
+        return "top_k " + std::to_string(s.top_k);
+    }
+    if (s.typ_p < 1.0f) {
+        return "typical_p";
+    }
+    if (s.xtc_probability > 0.0f && s.xtc_threshold <= 0.5f) {
+        return "xtc";
+    }
+    if (s.top_n_sigma > 0.0f) {
+        return "top_n_sigma";
+    }
+    if (s.dynatemp_range > 0.0f) {
+        return "dynatemp";
+    }
+    if (s.adaptive_target >= 0.0f) {
+        return "adaptive_p";
+    }
+    if (s.min_keep > 1) {
+        return "min_keep";
+    }
+    if (s.samplers != common_params_sampling().samplers) {
+        return "samplers";
+    }
+    return "";
 }
 
 static json timings_json(const gen_stats & gs) {
@@ -812,6 +1403,8 @@ int main(int argc, char ** argv) {
     if (!getenv("CASCADE_PLE_HOST")) {
         cascade_setenv("CASCADE_PLE_HOST", "1");
     }
+    // -np / --parallel: slots served together (-1, the default, is one slot)
+    const int n_par = std::max(1, params.n_parallel);
 
     // stages follow the devices: without -ts use the layout proven on this box
     bool ts_set = false;
@@ -855,10 +1448,15 @@ int main(int argc, char ** argv) {
     g_svr = &svr;
     svr.set_read_timeout(params.timeout_read);
     svr.set_write_timeout(params.timeout_write);
+    if (n_par > 1) {
+        // one HTTP thread per waiting client at least; httplib's default pool may be smaller than the slots
+        svr.new_task_queue = [n_par] { return new httplib::ThreadPool((size_t) std::max(8, 2*n_par + 4)); };
+    }
 
     std::unique_ptr<common_init_result> init;
     std::unique_ptr<engine> eng;
     server_chat_params chat_opt;
+    std::vector<llama_logit_bias> logit_bias_eog;
     std::string model_name;
     std::mutex eng_mtx;
     std::vector<std::string> api_keys = params.api_keys;
@@ -880,8 +1478,13 @@ int main(int argc, char ** argv) {
             std::exit(1);
         }
         auto e = std::make_unique<engine>(params);
-        if (!e->init(model, n_draft)) {
+        if (!e->init(model, n_draft, n_par)) {
             std::exit(1);
+        }
+        for (llama_token i = 0; i < e->n_vocab; i++) {
+            if (llama_vocab_is_eog(e->vocab, i)) {
+                logit_bias_eog.push_back({i, -INFINITY});
+            }
         }
         try {
             auto tmpls = common_chat_templates_init(model, params.chat_template);
@@ -921,6 +1524,10 @@ int main(int argc, char ** argv) {
             e->clear();
             LOG_INF("cascade-serve: warm-up %zu prompt tokens and %d generated in %.0f ms\n", toks.size(), gw.n_gen, ms_since(t_w));
         }
+        if (n_par > 1) {
+            e->start_loop();
+            LOG_INF("cascade-serve: %d slots share the context of %u tokens\n", n_par, e->n_ctx);
+        }
         init = std::move(ir);
         eng  = std::move(e);
         LOG_INF("cascade-serve: model loaded in %.0f s, ready\n", ms_since(t_load)/1000.0);
@@ -959,6 +1566,19 @@ int main(int argc, char ** argv) {
         return httplib::Server::HandlerResponse::Unhandled;
     });
 
+    // an exception in a handler must not become an empty 500
+    svr.set_exception_handler([&](const httplib::Request &, httplib::Response & res, std::exception_ptr ep) {
+        std::string msg = "unknown error";
+        try {
+            std::rethrow_exception(ep);
+        } catch (const std::exception & ex) {
+            msg = ex.what();
+        } catch (...) {
+        }
+        LOG_ERR("cascade-serve: request failed: %s\n", msg.c_str());
+        send_json(res, error_json(500, msg, "server_error"), 500);
+    });
+
     auto health = [&](const httplib::Request &, httplib::Response & res) {
         if (!g_ready) {
             send_json(res, error_json(503, "Loading model", "unavailable_error"), 503);
@@ -986,7 +1606,7 @@ int main(int argc, char ** argv) {
     svr.Get("/props", [&](const httplib::Request &, httplib::Response & res) {
         send_json(res, json{
             {"default_generation_settings", json{{"n_ctx", (int64_t) eng->n_ctx}}},
-            {"total_slots", 1},
+            {"total_slots", eng->n_par},
             {"model_path", params.model.path},
             {"model_alias", model_name},
             {"chat_template", common_chat_templates_source(chat_opt.tmpls.get())},
@@ -995,80 +1615,93 @@ int main(int argc, char ** argv) {
     });
 
     auto chat = [&](const httplib::Request & req, httplib::Response & res) {
-        // parse with llama-server's code
+        // parse with llama-server's code: the chat session, then the sampling fields as a llama-server task
         auto sess = std::make_shared<common_chat_session>();
-        json lp;
+        auto tp   = std::make_shared<task_params>();
         bool stream = false, include_usage = false;
         try {
             json body = json::parse(req.body);
             stream = json_value(body, "stream", false);
             include_usage = json_value(json_value(body, "stream_options", json::object()), "include_usage", false);
             std::vector<raw_buffer> files;
-            lp = oaicompat_chat_params_parse(eng->vocab, body, chat_opt, files, *sess);
+            json lp = oaicompat_chat_params_parse(eng->vocab, body, chat_opt, files, *sess);
             if (!files.empty()) {
                 throw std::invalid_argument("images, audio and video are not supported by llama-cascade-server");
+            }
+            *tp = server_schema::eval_llama_cmpl_schema(eng->vocab, params, logit_bias_eog, lp);
+            if (sess->has_template()) {
+                sess->apply_sampling(tp->sampling);
+                tp->antiprompt.insert(tp->antiprompt.end(), sess->additional_stops().begin(), sess->additional_stops().end());
+            }
+            if (tp->n_cmpl > 1) {
+                throw std::invalid_argument("n > 1 is not supported by llama-cascade-server");
             }
         } catch (const std::exception & ex) {
             send_json(res, error_json(400, ex.what(), "invalid_request_error"), 400);
             return;
         }
 
-        auto prompt = std::make_shared<std::vector<llama_token>>(common_tokenize(eng->vocab, lp.at("prompt").get<std::string>(), true, true));
+        auto prompt = std::make_shared<std::vector<llama_token>>(common_tokenize(eng->vocab, sess->prompt().str(), true, true));
         if (prompt->empty() || prompt->size() + 1 >= eng->n_ctx) {
             send_json(res, error_json(400, "the request exceeds the available context size (" + std::to_string(prompt->size()) +
                 " tokens, n_ctx " + std::to_string(eng->n_ctx) + "), try increasing it", "exceed_context_size_error"), 400);
             return;
         }
-        if (!sess->grammar().empty() || (lp.contains("grammar") && !lp.at("grammar").is_null()) ||
-                (lp.contains("json_schema") && !lp.at("json_schema").is_null())) {
-            LOG_DBG("cascade-serve: grammar / json_schema constraints are not applied by this engine\n");
-        }
 
-        // sampling
-        const auto & sp = params.sampling;
-        uint32_t seed = (uint32_t) json_value(lp, "seed", (int64_t) sp.seed);
+        // sampling: the GPU top-k picker when it gives llama.cpp's result, else llama.cpp's sampler on full logits rows
+        const auto & sp = tp->sampling;
+        uint32_t seed = sp.seed;
         if (seed == LLAMA_DEFAULT_SEED) {
             seed = std::random_device{}();
         }
-        auto pk = std::make_shared<picker>(json_value(lp, "temperature", sp.temp), json_value(lp, "top_k", sp.top_k),
-                                           json_value(lp, "top_p", sp.top_p), seed);
-        pk->min_p = json_value(lp, "min_p", sp.min_p);
+        auto pk = std::make_shared<picker>(sp.temp, sp.top_k, sp.top_p, seed);
+        pk->min_p = sp.min_p;
         if (pk->top_k <= 0) {
             pk->top_k = eng->n_vocab;
         }
-        if (eng->out_k > 0 && pk->top_k > eng->out_k) {
-            pk->top_k = eng->out_k;
-        }
-        int n_max = params.n_predict;
-        for (const char * k : {"max_tokens", "max_completion_tokens", "n_predict"}) {
-            if (lp.contains(k) && lp.at(k).is_number()) {
-                n_max = lp.at(k).get<int>();
+        std::shared_ptr<common_sampler> smpl;
+        const std::string why = compat_reason(sp, eng->out_k);
+        if (!why.empty()) {
+            common_params_sampling s2 = sp;
+            s2.backend_sampling = false;
+            try {
+                smpl.reset(common_sampler_init(eng->model, s2), common_sampler_free);
+            } catch (const std::exception & ex) {
+                send_json(res, error_json(400, std::string("Failed to initialize samplers: ") + ex.what(), "invalid_request_error"), 400);
+                return;
             }
+            if (!smpl) {
+                send_json(res, error_json(400, "Failed to initialize samplers", "invalid_request_error"), 400);
+                return;
+            }
+            for (llama_token t : *prompt) {
+                common_sampler_accept(smpl.get(), t, false);
+            }
+            LOG_INF("cascade-serve: request needs llama.cpp's sampler (%s): full logits, no drafts\n", why.c_str());
         }
+        if (sp.n_probs > 0) {
+            LOG_WRN("cascade-serve: logprobs / n_probs are not returned by llama-cascade-server\n");
+        }
+        const int n_max = tp->n_predict;
 
         std::vector<std::string> stops;
-        for (const auto & s : json_value(lp, "stop", json::array())) {
-            if (s.is_string() && !s.get<std::string>().empty()) {
-                stops.push_back(s.get<std::string>());
+        for (const auto & s : tp->antiprompt) {
+            if (!s.empty()) {
+                stops.push_back(s);
             }
         }
-        for (const auto & s : sess->additional_stops()) {
-            stops.push_back(s);
-        }
-        common_params_sampling sps = params.sampling;
-        sess->apply_sampling(sps);
-        const std::set<llama_token> preserved = sps.preserved_tokens;
+        const std::set<llama_token> preserved = sp.preserved_tokens;
 
         const std::string id = gen_chatcmplid();
         const int64_t created = (int64_t) std::time(nullptr);
 
         // the whole request: generation, stop strings, parsing; emit(json) sends one stream chunk
-        auto run = [&eng, &eng_mtx, sess, prompt, pk, n_max, stops, preserved, id, created, model_name, stream, include_usage]
+        auto run = [&eng, &eng_mtx, sess, prompt, pk, smpl, n_max, stops, preserved, id, created, model_name, stream, include_usage]
                 (const std::function<bool(const json &)> & emit, json * final_out) {
-            std::lock_guard<std::mutex> lk(eng_mtx);
             common_chat_input gen_in;
             size_t sent = 0;
             bool stopped_word = false, stopped_eos = false, client_gone = false;
+            std::string err;
             std::vector<std::string> tc_ids;
             common_chat_msg prev = sess->msg();
 
@@ -1091,52 +1724,87 @@ int main(int argc, char ** argv) {
                 prev = cur;
                 return true;
             };
+            auto fail = [&](const std::string & msg) {
+                const json e = error_json(500, msg, "server_error");
+                if (stream) {
+                    emit(e);
+                } else {
+                    *final_out = e;
+                }
+            };
             if (stream && !emit(chunk(json{{"role", "assistant"}, {"content", nullptr}}, nullptr))) {
                 return;
             }
 
-            gen_stats gs;
-            const bool ok = eng->generate(*prompt, *pk, n_max, [&](llama_token t) {
+            // an exception here would leave the engine in the middle of a request: stop the generation instead
+            auto on_tok = [&](llama_token t) {
                 if (llama_vocab_is_eog(eng->vocab, t)) {
                     stopped_eos = true;
                     return false;
                 }
-                gen_in.append(common_token_to_piece(eng->vocab, t, preserved.count(t) > 0), t);
-                const std::string & text = gen_in.text;
-                size_t end = text.size();
-                for (const auto & s : stops) {
-                    const size_t from = sent > s.size() ? sent - s.size() : 0;
-                    const size_t at = text.find(s, from);
-                    if (at != std::string::npos && at < end) {
-                        end = at;
-                        stopped_word = true;
-                    }
-                }
-                if (stopped_word) {
-                    gen_in.truncate(end);
-                    return false;
-                }
-                if (stream) {
-                    size_t safe = std::min(validate_utf8(text), stop_safe_len(text, stops));
-                    if (safe > sent) {
-                        common_chat_msg cur = sess->feed(gen_in.substr(sent, safe - sent));
-                        sent = safe;
-                        cur.set_tool_call_ids(tc_ids, gen_tool_call_id);
-                        if (!push_diffs(cur)) {
-                            client_gone = true;
-                            return false;
+                try {
+                    gen_in.append(common_token_to_piece(eng->vocab, t, preserved.count(t) > 0), t);
+                    const std::string & text = gen_in.text;
+                    size_t end = text.size();
+                    for (const auto & s : stops) {
+                        const size_t from = sent > s.size() ? sent - s.size() : 0;
+                        const size_t at = text.find(s, from);
+                        if (at != std::string::npos && at < end) {
+                            end = at;
+                            stopped_word = true;
                         }
                     }
+                    if (stopped_word) {
+                        gen_in.truncate(end);
+                        return false;
+                    }
+                    if (stream) {
+                        size_t safe = std::min(validate_utf8(text), stop_safe_len(text, stops));
+                        if (safe > sent) {
+                            common_chat_msg cur = sess->feed(gen_in.substr(sent, safe - sent));
+                            sent = safe;
+                            cur.set_tool_call_ids(tc_ids, gen_tool_call_id);
+                            if (!push_diffs(cur)) {
+                                client_gone = true;
+                                return false;
+                            }
+                        }
+                    }
+                } catch (const std::exception & ex) {
+                    err = ex.what();
+                    return false;
                 }
                 return true;
-            }, gs);
-            if (!ok) {
-                LOG_ERR("cascade-serve: engine error, the prompt cache was cleared\n");
-                if (stream) {
-                    emit(error_json(500, "engine error", "server_error"));
-                } else {
-                    *final_out = error_json(500, "engine error", "server_error");
+            };
+
+            gen_stats gs;
+            bool ok = true;
+            if (eng->n_par > 1) {
+                auto j = std::make_shared<job>(*pk);
+                j->prompt = *prompt;
+                j->smpl   = smpl;
+                j->n_max  = n_max;
+                std::string e;
+                ok = eng->submit(j, on_tok, gs, e);
+                if (!ok) {
+                    err = e.empty() ? "engine error" : e;
                 }
+            } else {
+                std::lock_guard<std::mutex> lk(eng_mtx);
+                try {
+                    ok = eng->generate(*prompt, *pk, n_max, on_tok, gs, smpl.get());
+                } catch (const std::exception & ex) {
+                    eng->clear();
+                    ok = false;
+                    err = std::string("engine error: ") + ex.what();
+                }
+                if (!ok) {
+                    LOG_ERR("cascade-serve: engine error, the prompt cache was cleared\n");
+                    err = err.empty() ? "engine error" : err;
+                }
+            }
+            if (!ok || !err.empty()) {
+                fail(err);
                 return;
             }
             LOG_INF("cascade-serve: request %s: prompt %d tokens (%d cached) %.0f ms, %.1f t/s | gen %d tokens %.1f t/s | drafts %d/%d accepted in %d steps%s\n",
@@ -1148,7 +1816,13 @@ int main(int argc, char ** argv) {
             if (client_gone) {
                 return;
             }
-            common_chat_msg msg = sess->finish(sent < gen_in.size() ? gen_in.substr(sent) : common_chat_input());
+            common_chat_msg msg;
+            try {
+                msg = sess->finish(sent < gen_in.size() ? gen_in.substr(sent) : common_chat_input());
+            } catch (const std::exception & ex) {
+                fail(std::string("the model output could not be parsed: ") + ex.what());
+                return;
+            }
             msg.set_tool_call_ids(tc_ids, gen_tool_call_id);
             const std::string finish = (stopped_word || stopped_eos) ? (msg.tool_calls.empty() ? "stop" : "tool_calls") : "length";
             if (stream) {
@@ -1183,10 +1857,15 @@ int main(int argc, char ** argv) {
         }
         res.set_header("Cache-Control", "no-cache");
         res.set_chunked_content_provider("text/event-stream", [run](size_t, httplib::DataSink & sink) {
-            run([&](const json & j) {
+            auto write = [&](const json & j) {
                 const std::string s = "data: " + j.dump() + "\n\n";
                 return sink.write(s.data(), s.size());
-            }, nullptr);
+            };
+            try {
+                run(write, nullptr);
+            } catch (const std::exception & ex) {
+                write(error_json(500, ex.what(), "server_error"));
+            }
             const std::string done = "data: [DONE]\n\n";
             sink.write(done.data(), done.size());
             sink.done();
