@@ -16,6 +16,7 @@ import argparse
 import itertools
 import json
 import sys
+import copy
 
 GB = 1024 ** 3
 
@@ -41,22 +42,77 @@ def layer_cost(rep, dev, kind, at, ms_key):
     return None  # this card was never probed for this kind
 
 
+MEASURED = {}  # (n_ctx, kind) -> memory of that kind measured on any machine: the model's, not the hardware's
+CTX = None  # --ctx-size: the context the server will run with, when not the probe's
+
+
 def kind_bytes(rep, dev, kind):
-    for c in rep["costs"]:
-        if c["dev"] == dev and c["kind"] == kind:
-            return c["kv_bytes"], c["compute_bytes"]
-    # the kind was probed on another card of this machine: same cache size, any compute buffer
+    """kind_at_probe, with the cache scaled to the context the server will run with. The compute buffer grows with the
+    context too, so above the probe's it scales as well; below it the probe's is kept as an upper bound"""
+    kv, comp = kind_at_probe(rep, dev, kind)
+    if CTX:
+        kv = kv * CTX // rep["n_ctx"]
+        if CTX > rep["n_ctx"]:
+            comp = comp * CTX // rep["n_ctx"]
+    return kv, comp
+
+
+def kind_at_probe(rep, dev, kind):
+    """cache and compute bytes of one layer of `kind`. An estimated cost (the layer did not run alone on that card)
+    copies its memory from another kind, so memory comes from the same kind measured on any card of this machine:
+    the cache size is the kind's own, the compute buffer close to it"""
+    measured = [c for c in rep["costs"] if c["kind"] == kind and not c.get("estimated")]
+    for c in sorted(measured, key=lambda c: c["dev"] != dev):
+        return c["kv_bytes"], c["compute_bytes"]
+    if (rep["n_ctx"], kind) in MEASURED:
+        return MEASURED[(rep["n_ctx"], kind)]
     for c in rep["costs"]:
         if c["kind"] == kind:
             return c["kv_bytes"], c["compute_bytes"]
     return 0, 0
 
 
+def head_weights(rep):
+    """head weights on the output card; a head tied to the token embeddings is a copy of them"""
+    b = rep.get("head_weight_bytes", rep["other_weight_bytes"])
+    v = rep.get("vocab")
+    if v and b < v["n_vocab"]:  # under a byte per token: no output matrix, only norms
+        b += rep["other_weight_bytes"]
+    return b
+
+
+def head_cost(rep, with_mtp=True):
+    """device memory the output end takes on its card: the head weights, the MTP block's one-layer cache and the f32
+    logits of a full prompt batch"""
+    b = head_weights(rep)
+    v = rep.get("vocab")
+    if with_mtp and rep.get("n_mtp_layers", 0):
+        b += max(c["kv_bytes"] for c in rep["costs"]) * rep["n_mtp_layers"]
+    if v:
+        b += rep["n_ubatch"] * v["n_vocab"] * 4
+    return b
+
+
 def capacity(rep, dev):
-    """device memory the layers may use: free memory with the probe's model loaded plus the weights it held"""
+    """device memory the layers may use: free memory with the probe's model loaded, plus what the probe held there:
+    its layer weights and, on the card of the last layer, the head weights (the probe reads free memory before any
+    context, so no cache or logits buffer is in it)"""
     d = next(x for x in rep["devices"] if x["dev"] == dev)
     held = sum(l["weight_bytes"] for l in rep["layers"] if l["dev"] == dev)
+    if rep["layers"] and max(rep["layers"], key=lambda l: l["il"])["dev"] == dev:
+        held += head_weights(rep)
     return d["free_with_model"] + held
+
+
+def shared_main_card(card):
+    """a main machine with one card holds both the first and the last layers there: the card's memory split between
+    the two parts, at several ratios"""
+    out = []
+    for f in (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9):
+        a, b = copy.copy(card), copy.copy(card)
+        a.cap, b.cap = card.cap * f, card.cap * (1 - f)
+        out.append((a, b))
+    return out
 
 
 class Card:
@@ -82,7 +138,6 @@ def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
     back: list = [[None] * (n + 1) for _ in range(len(cards) + 1)]
     best[0][0] = 0.0
     for i, card in enumerate(cards):
-        last_card = i == len(cards) - 1
         for j in range(n + 1):
             if best[i][j] == INF:
                 continue
@@ -100,7 +155,7 @@ def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
                 kv, comp = kind_bytes(card.rep, card.dev, kinds[il])
                 compute = max(compute, comp)
                 mem += wbytes[il] + kv
-                extra = head_bytes if (last_card and k == n) else 0
+                extra = head_bytes if k == n else 0  # the head sits with the last layer, whichever card holds it
                 if mem + compute + extra > card.cap:
                     break
                 ms += c
@@ -117,24 +172,35 @@ def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
     return best[len(cards)][n], list(reversed(out))
 
 
+DRAFT_MARGIN = 1.03  # a cut draft vocabulary must beat the full one by this much: a wrong cut costs more than a right one gains
+
+
 def pick_draft_vocab(rep, step_ms, n_draft, accept):
     """draft vocabulary cutoff with the most tokens per ms: a cutoff K makes each draft pass cost head_ms * K / n_vocab
-    instead of head_ms, but a token outside the first K ids can never be drafted, so each draft is right only
-    accept * coverage(K) of the time. Returns (K or 0 for the full vocabulary, rows to print)."""
+    instead of head_ms. How often a draft is kept at each K comes from the probe, which ran the model's draft head on
+    its sample text (vocab.draft); a report without it falls back to accept * coverage(K), a guess that misses how a
+    cut reshapes the draft's distribution. Returns (K or 0 for the full vocabulary, rows (K, chance kept, t/s),
+    whether the chances were measured)."""
     v = rep.get("vocab")
     if not v or v["head_ms"] <= 0 or n_draft <= 0:
-        return None, []
+        return None, [], False
 
-    def rate(k, frac):
-        p = accept * frac
+    def rate(k, p):
         tokens = 1 + sum(p ** i for i in range(1, n_draft + 1))
-        ms = step_ms + n_draft * v["head_ms"] * k / v["n_vocab"]
+        ms = step_ms + n_draft * v["head_ms"] * (k or v["n_vocab"]) / v["n_vocab"]
         return tokens / ms * 1000.0
 
-    rows = [(0, 1.0, rate(v["n_vocab"], 1.0))]
-    rows += [(c["k"], c["frac"], rate(c["k"], c["frac"])) for c in v["coverage"]]
+    measured = bool(v.get("draft"))
+    if measured:
+        rows = [(d["k"], d["accept"], rate(d["k"], d["accept"])) for d in v["draft"]]
+    else:
+        rows = [(0, accept, rate(0, accept))] + [(c["k"], accept * c["frac"], rate(c["k"], accept * c["frac"]))
+                                                 for c in v["coverage"]]
+    full = next(r for r in rows if r[0] == 0)
     best = max(rows, key=lambda r: r[2])
-    return best[0], rows
+    if best[0] != 0 and best[2] < full[2] * DRAFT_MARGIN:
+        best = full
+    return best[0], rows, measured
 
 
 # flags and environment the plan sets itself: dropped from a machine's recorded ones before the plan's are added
@@ -180,6 +246,10 @@ def machine_args(rep, fallback):
         if "=" in x and x.split("=", 1)[0] in LAYOUT_FLAGS:
             i += 1
             continue
+        if CTX and x in ("-c", "--ctx-size") and i + 1 < len(a):
+            out += [x, str(CTX)]
+            i += 2
+            continue
         if x in ("-ot", "--override-tensor") and i + 1 < len(a) and a[i + 1].lstrip("^").startswith("blk"):
             i += 2  # a layer placement rule: --cascade-gpu-layers writes the new ones
             continue
@@ -201,6 +271,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("reports", nargs="+", help="main.json first, then remote.json=HOST:PORT for each stage machine")
     ap.add_argument("--at", type=int, default=None, help="cache fill to plan for (default: the probe's n_ctx)")
+    ap.add_argument("--ctx-size", type=int, default=None,
+                    help="context the server will run with (default: the probe's); the cache is scaled to it")
     ap.add_argument("--draft", type=int, default=2, help="MTP draft tokens per step (0: plan for 1-token steps)")
     ap.add_argument("--reserve-gb", type=float, default=0.5, help="memory left free on every card")
     ap.add_argument("--net-ms", type=float, default=2.1, help="network round trip per remote stage, ms per step")
@@ -208,9 +280,14 @@ def main():
                     help="chance a draft token is right with the full vocabulary (for choosing the draft vocabulary)")
     ap.add_argument("--json", action="store_true", help="print the plan as JSON")
     ap.add_argument("--scripts", metavar="DIR", help="also write main.sh and stage-HOST-PORT.sh launch scripts into DIR")
+    ap.add_argument("--cards", default=None,
+                    help="only these cards: M=DEV[+DEV],... with M 0 for the main machine, 1.. for the others in order")
     ap.add_argument("--use-all", action="store_true", help="only layouts that give layers to every listed machine")
     ap.add_argument("--bin", default=None, help="engine binary the scripts run (default: the one each machine was probed with)")
     args = ap.parse_args()
+    out = sys.stdout
+    if args.json:
+        sys.stdout = sys.stderr  # --json: stdout carries only the JSON plan
     args.ms_key = "ms3" if args.draft > 0 else "ms1"
 
     main_rep = load(args.reports[0])
@@ -221,13 +298,19 @@ def main():
     for r in args.reports[1:]:
         path, _, host = r.partition("=")
         remotes.append((load(path), host or "HOST:47500"))
-    args.at = args.at or main_rep["n_ctx"]
+    global CTX
+    CTX = args.ctx_size
+    args.at = min(args.at or main_rep["n_ctx"], CTX or main_rep["n_ctx"])
     if not main_rep["costs"]:
         sys.exit("the probe could not time any layer of this model alone: run it whole with its normal flags")
     dropped = [host for rep, host in remotes if not rep["costs"]]
     for host in dropped:
         print(f"{host}: the probe could not time any layer there: leaving that machine out")
     remotes = [(rep, host) for rep, host in remotes if rep["costs"]]
+    for rep in [main_rep] + [rep for rep, _ in remotes]:
+        for c in rep["costs"]:
+            if not c.get("estimated"):
+                MEASURED.setdefault((rep["n_ctx"], c["kind"]), (c["kv_bytes"], c["compute_bytes"]))
     for rep, host in [(main_rep, "main")] + remotes:
         for c in rep["costs"]:
             if c.get("estimated"):
@@ -240,9 +323,7 @@ def main():
     wbytes = {l["il"]: l["weight_bytes"] for l in main_rep["layers"]}
     # output head and MTP block sit with the last layers on the main machine; the MTP block also keeps a one-layer
     # cache at n_ctx. Embeddings are left out: llama.cpp keeps the token embeddings on the host.
-    head_bytes = main_rep.get("head_weight_bytes", main_rep["other_weight_bytes"])
-    if main_rep.get("n_mtp_layers", 0) and args.draft > 0:
-        head_bytes += max(c["kv_bytes"] for c in main_rep["costs"]) * main_rep["n_mtp_layers"]
+    head_bytes = head_cost(main_rep, args.draft > 0)
     for rep, _ in remotes:
         if rep["n_layer"] != n_layer or rep["arch"] != main_rep["arch"]:
             sys.exit("the reports are for different models")
@@ -253,6 +334,15 @@ def main():
         print("the probe found no layer boundary this model can be split at: planning one machine only\n")
     main_cards = [Card(0, main_rep, d["dev"]) for d in main_rep["devices"]]
     remote_cards = [[Card(m + 1, rep, d["dev"]) for d in rep["devices"]] for m, (rep, _) in enumerate(remotes)]
+    if args.cards:
+        keep = {}
+        for item in args.cards.split(","):
+            m, _, devs = item.partition("=")
+            keep[int(m)] = set(devs.split("+"))
+        main_cards = [c for c in main_cards if 0 not in keep or c.name in keep[0]]
+        remote_cards = [[c for c in rc if m + 1 not in keep or c.name in keep[m + 1]] for m, rc in enumerate(remote_cards)]
+        if not main_cards:
+            sys.exit("--cards leaves the main machine no card")
 
     plans = []
     all_layers = list(range(n_layer))
@@ -273,10 +363,13 @@ def main():
         for machines in itertools.permutations(range(len(remote_cards)), nm):
             for card_orders in itertools.product(*(remote_orders[m] for m in machines)):
                 middle = [c for co in card_orders for c in co]
-                for order in itertools.permutations(main_cards):
-                    for cut in range(1, len(order)):
+                for order, cut in [(o, c) for o in itertools.permutations(main_cards) for c in range(1, len(o))] or \
+                        [(halves, 1) for halves in shared_main_card(main_cards[0])]:
+                    if True:
                         cards = list(order[:cut]) + middle + list(order[cut:])
-                        must = range(cut, cut + len(middle)) if args.use_all else ()
+                        # the first and last cards are main-machine cards and must hold layers: the main machine
+                        # takes the tokens and makes the logits (every order and cut is tried, so nothing is lost)
+                        must = {0, len(cards) - 1} | (set(range(cut, cut + len(middle))) if args.use_all else set())
                         r = assign(cards, all_layers, kinds, wbytes, args, head_bytes, must)
                         if not r:
                             continue
@@ -320,17 +413,33 @@ def main():
     scripts = {}  # name -> (environment, command as a list)
 
     def fallback(r):
-        return ["-m", r["model"], "-ngl", "99", "--ctx-size", str(r["n_ctx"]), "-ctk", r["cache_type_k"], "-ctv", r["cache_type_v"]]
+        return ["-m", r["model"], "-ngl", "99", "--ctx-size", str(CTX or r["n_ctx"]), "-ctk", r["cache_type_k"], "-ctv", r["cache_type_v"]]
 
     def binary(r):
         return args.bin or r.get("bin") or "llama-cascade-server"
 
     main_cmd = [binary(main_rep)] + machine_args(main_rep, fallback(main_rep))
+    main_names = {c.name for c, _, _ in layout if c.machine == 0}
+    if len(main_names) == 1 and sum(1 for c, _, _ in layout if c.machine == 0) > 1:
+        # one card holds the first and the last layers: --device puts every main layer there
+        args_wo = []
+        i = 1
+        while i < len(main_cmd):
+            if main_cmd[i] in ("--device", "-dev"):
+                i += 2
+                continue
+            args_wo.append(main_cmd[i])
+            i += 1
+        main_cmd = [main_cmd[0]] + args_wo + ["--device", next(iter(main_names))]
+
+    def gpu_layers_main():
+        return [] if "--device" in main_cmd[-2:] else ["--cascade-gpu-layers", gpu_layers(0)]
     print("\nflags:")
+    stage_base = {}
     main_name = "main.cmd" if is_windows(main_rep) else "main.sh"
     if not split:
         print(f"  main:   --cascade-gpu-layers {gpu_layers(0)}")
-        scripts[main_name] = (machine_env(main_rep), main_cmd + ["--cascade-gpu-layers", gpu_layers(0)])
+        scripts[main_name] = (machine_env(main_rep), main_cmd + gpu_layers_main())
     else:
         bounds = sorted({x for _, a, b in split for x in (a, b)})
         stage_of = {}  # remote machine -> stage index in the engine's split
@@ -343,8 +452,7 @@ def main():
         print(f"          --cascade-skip-tensors '^blk\\.({ranges_re(remote_set)})\\.' -ot 'blk\\.({ranges_re(remote_set)})\\.=CPU'")
         scripts[main_name] = (machine_env(main_rep), main_cmd + [
             "--cascade-split", ",".join(map(str, bounds)),
-            "--cascade-remote", ",".join(f"{stage_of[m]}={remotes[m][1]}" for m, _, _ in split),
-            "--cascade-gpu-layers", gpu_layers(0),
+            "--cascade-remote", ",".join(f"{stage_of[m]}={remotes[m][1]}" for m, _, _ in split)] + gpu_layers_main() + [
             "--cascade-skip-tensors", f"^blk\\.({ranges_re(remote_set)})\\.",
             "-ot", f"blk\\.({ranges_re(remote_set)})\\.=CPU"])
         for m, a, b in split:
@@ -356,19 +464,22 @@ def main():
                   f"-ot 'blk\\.({ranges_re(rest)})\\.=CPU' -ot 'output\\.=CPU'")
             r = remotes[m][0]
             ext = ".cmd" if is_windows(r) else ".sh"
+            stage_base[host] = 2 + len(machine_args(r, fallback(r)))
             scripts[f"stage-{host.replace(':', '-')}{ext}"] = (machine_env(r), [binary(r), "--cascade-stage"] + machine_args(r, fallback(r)) + [
                 "--cascade-stage-layers", f"{a},{b}",
                 "--cascade-stage-listen", f"0.0.0.0:{host.rpartition(':')[2]}",
                 "--cascade-gpu-layers", gpu_layers(m + 1),
                 "--cascade-skip-tensors", f"^blk\\.({ranges_re(rest)})\\.|^output\\.",
                 "-ot", f"blk\\.({ranges_re(rest)})\\.=CPU", "-ot", "output\\.=CPU"])
-    k, rows = pick_draft_vocab(main_rep, ms, args.draft, args.accept)
+    k, rows, measured = pick_draft_vocab(main_rep, ms, args.draft, args.accept)
     if rows:
         v = main_rep["vocab"]
-        print(f"\ndraft vocabulary ({v['n_vocab']} tokens, head {v['head_ms']:.3f} ms per pass, "
-              f"coverage from {v['sample_tokens']} sample tokens, {args.accept:.2f} draft acceptance assumed):")
-        for kk, frac, r in rows:
-            print(f"  {'full' if kk == 0 else kk:>7}  covers {frac * 100:5.1f}%  ~{r:6.1f} t/s{'   <- best' if kk == k else ''}")
+        how = (f"draft kept as measured by the probe at {v.get('draft_positions', 0)} positions" if measured else
+               f"coverage from {v['sample_tokens']} sample tokens, {args.accept:.2f} draft acceptance assumed")
+        print(f"\ndraft vocabulary ({v['n_vocab']} tokens, head {v['head_ms']:.3f} ms per pass, {how}; "
+              f"a cut must win by {(DRAFT_MARGIN - 1) * 100:.0f}%):")
+        for kk, p, r in rows:
+            print(f"  {'full' if kk == 0 else kk:>7}  kept {p * 100:5.1f}%  ~{r:6.1f} t/s{'   <- chosen' if kk == k else ''}")
         print(f"  flag:  --cascade-draft-vocab {k}")
         if main_name in scripts:
             scripts[main_name][1].extend(["--cascade-draft-vocab", str(k)])
@@ -400,7 +511,16 @@ def main():
                 os.chmod(path, 0o755)
         print(f"\nwrote {', '.join(sorted(scripts))} into {args.scripts} (start the stage scripts first)")
     if args.json:
-        print(json.dumps({"ms": ms, "split": split, "layout": [[c.machine, c.name, a, b] for c, a, b in layout]}))
+        # args: what the plan adds to the flags each machine was probed with
+        stages = []
+        for m, a, b in split:
+            host = remotes[m][1]
+            ext = ".cmd" if is_windows(remotes[m][0]) else ".sh"
+            cmd = scripts[f"stage-{host.replace(':', '-')}{ext}"][1]
+            stages.append({"host": host, "layers": [a, b], "args": cmd[stage_base[host]:]})
+        out.write(json.dumps({"ms": ms, "at": args.at, "split": split,
+                              "layout": [[c.machine, c.name, a, b] for c, a, b in layout],
+                              "main": {"args": scripts[main_name][1][len(main_cmd):]}, "stages": stages}) + "\n")
 
 
 if __name__ == "__main__":

@@ -109,6 +109,11 @@ struct engine {
         n_hc    = llama_cascade_n_hc(model);
         n_layer = llama_model_n_layer(model);
         n_draft = draft;
+        if (n_draft > 0 && llama_model_n_layer_nextn(model) <= 0) {
+            // the flags ask for MTP drafts (e.g. --spec-type draft-mtp) but this model has no MTP head: one token per step
+            LOG_WRN("cascade-serve: the model has no MTP head, drafting off\n");
+            n_draft = 0;
+        }
         spec_min_p = env_float("CASCADE_SPEC_MIN_P", 0.0f);
         spec_cost  = env_int("CASCADE_SPEC_COST", 0) != 0;
         spec_sample = env_int("CASCADE_SPEC_SAMPLE", 1) != 0;
@@ -214,13 +219,12 @@ struct engine {
             c.kv_unified = false;
             c.n_rs_seq   = 0;
             c.n_ubatch   = std::min<uint32_t>(c.n_ubatch, (uint32_t) env_int("CASCADE_MTP_UBATCH", 64)); // its compute buffer must fit next to the last stage at 262K
-            // Qwen's tokenizer gives common tokens low ids: ids < 64K hold about 97.5% of real text, so its draft head
-            // scores those only (half the cost). Other vocabularies are not ordered that way: full vocabulary there.
+            // the draft head may score only the first K token ids (cheaper per draft). How much that costs in kept drafts
+            // depends on the model's draft head, so the tuner measures it per model and passes --cascade-draft-vocab.
+            // Without it: 65536 for Qwen4, the model this was tuned on; the full vocabulary for every other model.
             char arch[64] = {0};
             llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
-            const std::string a = arch;
-            const bool qwen_vocab = a == "qwen4exp" || a == "qwen35" || a == "qwen35moe";
-            const int dv = env_int("CASCADE_DRAFT_VOCAB", qwen_vocab ? 65536 : 0);
+            const int dv = env_int("CASCADE_DRAFT_VOCAB", std::string(arch) == "qwen4exp" ? 65536 : 0);
             cascade_setenv("CASCADE_DRAFT_VOCAB", std::to_string(dv).c_str());
             m.ctx = llama_init_from_model(model, c);
             if (!m.ctx) {

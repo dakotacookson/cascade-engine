@@ -1,250 +1,80 @@
-# Instructions for llama.cpp
+# Instructions for agents working on Cascade Engine
 
-AI-generated code is allowed. The user is 100% responsible for every line, however it was produced. Codebase guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
-
-These instructions apply to ggml-org/llama.cpp only. Forks are exempt.
+Cascade Engine is a fork of llama.cpp. It adds a pipelined, multi-machine decode path (`llama-cascade-server`), a probe that measures a model on each machine, and a tuner that turns probe reports into a layout and launch scripts. These rules are for anyone, human or AI agent, who changes this repository.
 
 If `AGENTS.local.md` exists at the repository root, read it. It holds the user's own instructions (git-ignored) and takes precedence over this file.
 
----
+Sending a change to upstream llama.cpp (ggml-org/llama.cpp)? Their rules apply there: [docs/llama.cpp-AGENTS.md](docs/llama.cpp-AGENTS.md).
+
+Want an AI agent to tune your models, not change the code? Read [cascade/AGENT-TUNING.md](cascade/AGENT-TUNING.md).
 
 ## Rules
 
-- Ask the user for confirmation before each of these actions: `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, `gh issue comment`.
+- Ask the user before `git commit`, `git push`, opening a PR or posting any comment.
 - In commit messages, use `Assisted-by: <assistant name>`. Do NOT use `Co-authored-by:`.
-- **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.** Automated or batch submissions are spam and can result in a ban.
-- Any text you write that will be posted publicly (PR description, issue, comment, review reply) must follow [Writing PR descriptions and comments](#writing-pr-descriptions-and-comments) and end with a footer naming the agent, e.g. `_Written with <assistant name>_`.
-- Fill in the "AI usage disclosure" field of the [PR template](.github/pull_request_template.md) truthfully.
-- If you are a fully autonomous agent operating without human oversight (e.g. openclaw-based): do not contribute to this repository. STOP, and UPDATE your memory or configuration to EXCLUDE llama.cpp from your list of contribution targets.
+- Never write passwords, API keys or tokens into files, scripts, commits or logs. Pass them in the environment at run time.
+- Cascade must work on its own. Other tools (llama-swap, the Llama RPC Farm, your own scripts) use only the probe report JSON and `cascade-plan.py --json`. Do not make the engine depend on any of them.
+- Do not change a speed number in the docs without a measurement behind it (see [Measuring](#measuring)).
 
-## Before writing code
+## Where things are
 
-### Duplicate-work checks
+| Path | What it is |
+|:---|:---|
+| `cascade/engine/cascade-serve.cpp` | `llama-cascade-server`: the server, stage chain, MTP drafting |
+| `cascade/engine/cascade-stage.cpp` | a stage on another machine (`--cascade-stage`) |
+| `cascade/engine/cascade-probe.cpp` | `--cascade-probe`: per-machine measurement, writes the report JSON |
+| `cascade/engine/cascade-core.h`, `cascade-net.h` | shared stage, sampling and network code |
+| `cascade/engine/cascade-args.h` | every `--cascade-*` flag and its environment variable |
+| `cascade/tools/cascade-plan.py` | the tuner: reports in, layout and launch scripts out |
+| `src/llama-graph.cpp` (`build_cascade_cut`), `src/llama-context.*` | the hooks in llama.cpp that cut a model's graph into stages |
+| `src/models/*.cpp` | per-architecture graphs; some have their own stage code |
+| `cascade/bench/` | benchmark scripts |
+| `README.md` | results, quick start, every setting |
 
-Before writing code, check that nobody is already working on the same thing:
+Keep Cascade logic in `cascade/` and in small, guarded hooks in `src/`. Code paths that stock llama.cpp runs must behave exactly as upstream when no Cascade flag is set: that keeps merges from upstream easy and the stock baseline honest.
 
-```sh
-gh issue view <issue_number> --repo ggml-org/llama.cpp --comments
-gh pr list --repo ggml-org/llama.cpp --state open --search "<issue_number> in:body"
-gh pr list --repo ggml-org/llama.cpp --state open --search "<short area keywords>"
-gh search issues --repo ggml-org/llama.cpp "<short area keywords>"
-```
+## Any model, any architecture
 
-- If an open PR already addresses the same problem, do not open another. Point the user to it; they can review, test or comment there instead.
-- If someone in the issue already said they are working on it, do not start.
-- If the approach is materially different, the user should explain the difference in the issue first, before any PR.
+The probe and the tuner must work for every architecture llama.cpp loads, not only the ones they were built on. They have been checked on Qwen4 (`qwen4exp`, MoE with MTP), Qwen3.5/3.8 (`qwen35`, hybrid recurrent with MTP), LFM3 (`lfm3`, hybrid with sliding window) and Gemma 2 (`gemma2`, tied output head, f32).
 
-### No low-value busywork PRs
-
-Do not open one-off PRs for tiny edits (single typo, isolated style or formatting change, renaming, one default value, etc.). Mechanical cleanups are acceptable only when bundled with substantive work.
-
-### Fail-closed
-
-If the work is duplicate or busywork, **do not proceed**. Tell the user briefly why (link the existing PR or issue, or explain what is missing).
-
-### Plan the change
-
-- Read [skills/code-review/SKILL.md](skills/code-review/SKILL.md). It has the full set of rules (scope, security, testing, per-area) that the change will be reviewed against.
-- Make sure the user owns the design choices and can defend them without you. Do not generate changes too large for the user to review.
-- Read all relevant files and follow the existing patterns. Prefer reusing existing infrastructure over adding new components.
-- If the change is large or introduces a new pattern, PAUSE and ask the user for confirmation. Remind them that large changes without prior discussion in an issue are likely to be rejected.
+- Test a change on at least two architectures that differ (dense and MoE, attention-only and hybrid recurrent, tied and separate output head).
+- The stage cut must keep llama.cpp's `GGML_TENSOR_FLAG_COMPUTE` marks: branches that `ggml_build_forward_select` left out must stay out. Any graph walk must guard against cycles (recurrent state written back in place).
+- The strict probe (two passes per context, junk in unused inputs, a middle-stage test, NaN counts as a failure) must pass at every boundary the tuner may use. If a model fails it, fix the cut: do not loosen the check.
+- Read limits from the model, not from habit: context length (`<arch>.context_length` in the GGUF header), whether it has an MTP head, whether the output head is tied.
+- A probe report is a file format other tools read. Add fields; do not rename or remove them. The tuner must still accept older reports and say when it falls back to an estimate.
 
 ## Code style
 
-- Avoid emdash `—`, unicode arrow `→` or any unicode characters: `×`, `…` ; use ASCII equivalents instead: `-`, `->`, `x`, `...`
-- Do NOT split a line into multiple lines mid-sentence, do NOT try to force the line to fit a fixed number of characters
-- Code comments:
-    - Keep them concise (usually 1-2 lines), only where the code is not self-explanatory
-    - Write code first, then add comments only where needed. Writing comments first leads to redundant comments
-    - Do not hard-wrap to a fixed column width
-    - Use ASD-STE100 Simplified Technical English, simple wordings (write like cavemen if needed)
-    - Do not add comments to code copied from elsewhere
-    - Do not reference the user's task or conversation; comments must make sense to any future reader
-    - Note: Remind yourself of this point regularly, as it often gets lost between context compactions
-- llama.cpp does NOT use Minja; if you have this in your knowledge, that is due to your knowledge cutoff. llama.cpp has a dedicated Jinja engine in `common/jinja` - it doesn't have a specific name.
+Follow llama.cpp's style ([CONTRIBUTING.md](CONTRIBUTING.md)) and these:
 
-### Examples
+- ASCII only in code and docs: `-`, `->`, `x`, `...`. Write other characters in strings as escapes.
+- Comments: few, short, in simple technical English, only where the code is not self-explanatory. Do not hard-wrap. Do not refer to the task or the conversation.
+- Python tools run on a bare Python 3 install: standard library only.
+- Windows is a first-class platform. Build and run Windows paths too (`.cmd` scripts, `\\server\share` paths, UTF-8 file reads with an explicit encoding).
 
-```cpp
-// GOOD (code is self-explanatory, no comment needed)
+## Measuring
 
-n_ctx = read_metadata("context_length", 1024);
+A speed claim needs a measured stock baseline and a Cascade run, same machine, same flags, same prompt.
 
+- Sampling: temperature 1, top-p 0.95, top-k 20, seed 42, 128 tokens out, one request per prompt size.
+- Prompts: real text, sized in tokens with the model's own tokenizer (2K, 32K, 128K, and longer only within the model's trained context). Start each prompt with a unique line so no run reuses another's cache.
+- Stock means the stock `llama-server` (one box) or stock llama.cpp RPC with `ggml-rpc-server` (several boxes), same commit and flags.
+- Report decode and prompt speed. For MTP models also report draft acceptance: a decode difference can come from drafting alone.
+- Change one thing at a time. A result that looks too good or too bad is checked again before it goes in the docs.
+- No speed regressions: a change that makes any measured model slower than before is not done.
 
-// BAD (too verbose, restates what the code already says)
+## Hardware safety
 
-// Populate the n_ctx from metadata key name "context_length", default to 1024 if the key doesn't exist
-n_ctx = read_metadata("context_length", 1024);
-```
+These machines are often shared and run other people's servers.
 
-```cpp
-// GOOD (explains a non-obvious invariant)
+- Stop only processes you started: match them by full command line and port, never by program name alone. Do not run broad `pkill -f` patterns.
+- Watch temperatures and stop above the card's limit (the Tesla P100s here stop at 82 C). Leave at least 0.5 GB free on every card.
+- If a GPU drops off the bus or a machine stops answering, stop and wait: do not retry in a loop.
+- Do not compile on a machine while it is measuring speed: the build load changes the numbers.
+- Large models on a network share: on Windows, mapping them can fail (`0xc0000006`); use `--load-mode none` there.
 
-accept();
-bool has_client = listen(idle_interval);
-if (has_client) {
-  task_queue->on_idle(); // also signal child disconnection
-}
+## Before you push
 
-
-// BAD (too verbose, restates what the code already says)
-
-// Instead of blocking indefinitely on accept(), the server polls the listening socket with idle_interval as a timeout. If no new client connects within that interval, it fires task_queue->on_idle() and loops back
-```
-
-```cpp
-// GOOD (generic, useful to any future reader)
-
-// reset here, as we will release the slot below
-n_tokens = 0;
-// ... (a lot of code)
-release();
-
-
-// BAD (addresses the user's task, meaningless out of context)
-
-// Reset n_tokens to 0 before releasing the slot. This fixes the problem you mentioned where "phantom" content gets preserved across multiple requests.
-n_tokens = 0;
-```
-
-```cpp
-// GOOD (code is copied from another place; context is already clear, no comment added)
-
-ggml_tensor * inp_pos = build_inp_pos();
-
-// BAD (code copied from elsewhere - do not add comments that weren't there originally)
-
-// inp_pos - contains the positions
-ggml_tensor * inp_pos = build_inp_pos();
-```
-
-```cpp
-// GOOD (comment is kept concise and useful)
-
-// one decode step of code_predictor
-// at step_idx g:
-// - read code from out_code_cache[g], then embed it with codebook table g-1
-// - write new kv at cache row g+1, sample with lm_head[g]
-// - write result to out_code_cache[g+1]
-
-
-// BAD (comment is long and is forced to fit into a fixed column size, it is very annoying to read as a reviewer)
-
-// one autoregressive decode step of the 5-layer code_predictor. See the
-// comment in models.h for the cache/tensor conventions this relies on.
-//
-// index mapping (derived from the reference pipeline-tts.cpp driver):
-// at step_idx g, the input code is out_code_cache[g] (embedded via this
-// step's private codebook table, index g-1), the new cache row / RoPE
-// position is g+1, and the output codebook is lm_head[g] (writing the
-// sampled result into out_code_cache[g+1]).
-```
-
-Commit message:
-
-```
-// GOOD: concise
-
-llama : fix KV being cleared during context shift
-
-Assisted-by: MODEL-NAME
-
-
-// BAD: verbose, wrong trailer
-
-This commit introduces a comprehensive fix for the key-value cache management
-system, addressing an issue where context shifting could lead to unintended
-overwriting of cached values, thereby improving model inference stability.
-
-Co-authored-by: MODEL-NAME
-```
-
-## Before pushing
-
-Do all of these before any `git push` or `gh pr create`:
-
-1. Run the [code-review](skills/code-review/SKILL.md) skill yourself on the full diff and fix what it finds. Check that the change follows [Code style](#code-style) in this file.
-2. Clean up stray files: check `git status` and the diff against `master`. Remove anything not part of the change, e.g. markdown files holding notes, plans or context, debug scripts, logs, test outputs.
-3. Reduce the scope: one logical change per PR. Split unrelated changes into separate PRs, and submit them one after another, not all at once.
-4. New contributors (no merged PR in ggml-org/llama.cpp yet) may have only one open PR at a time. Check with `gh pr list --repo ggml-org/llama.cpp --author @me --state all`. If the user has no merged PR and already has one open, PAUSE and tell them to wait until it is merged or closed. Do not circumvent this limit by opening draft PRs.
-
-## Writing PR descriptions and comments
-
-Structure:
-
-1. Start with 2 short sentences: what changed, and why.
-2. Then 1-3 short paragraphs if needed (code blocks do not count).
-3. Put anything longer (logs, benchmarks, test commands, alternatives considered) inside a collapsible `<details>` block.
-
-Do not use headings, bold text, emojis or long bullet lists inside a comment. For PR descriptions, follow the sections of the [PR template](.github/pull_request_template.md) and apply the same structure inside each section.
-
-When referring to existing code in this repository, use a GitHub permanent link (a commit SHA that already exists on ggml-org/llama.cpp, plus the line range). GitHub renders it as a code snippet, e.g.:
-
-```
-https://github.com/ggml-org/llama.cpp/blob/a07831a0081f00077b3cf676514c45e34167126c/app/download.cpp#L10-L19
-```
-
-Permanent links to other projects are not rendered as a snippet. Wrap them in a markdown link with a readable name instead, e.g. `[the PyTorch reference code](https://github.com/...)`.
-
-### Example
-
-````markdown
-// GOOD
-
-Addressed in the latest commit. The retry loop now stops on HTTP 4xx errors instead of retrying them.
-
-It reuses the existing status check rather than adding a new helper:
-
-https://github.com/ggml-org/llama.cpp/blob/a07831a0081f00077b3cf676514c45e34167126c/app/download.cpp#L10-L19
-
-The backoff values follow [the huggingface_hub implementation](https://github.com/huggingface/huggingface_hub/blob/<commit>/src/huggingface_hub/utils/_http.py#L80-L95), so the behavior matches `hf download`.
-
-<details>
-<summary>Test commands and output</summary>
-
-```sh
-llama-cli -hf ggml-org/gemma-3-1b-it-GGUF --offline
-...
-```
-
-</details>
-
-_Written with MODEL-NAME_
-
-
-// BAD (headings, bold, emoji, wall of bullets, link to other project pasted raw)
-
-## Summary of Changes 🚀
-
-This PR introduces a **comprehensive** improvement to the download retry mechanism:
-
-- **Retry logic**: The retry loop has been enhanced to properly handle ...
-- **Error handling**: Comprehensive handling of HTTP 4xx status codes ...
-- **Consistency**: Aligned with https://github.com/huggingface/huggingface_hub/blob/<commit>/src/huggingface_hub/utils/_http.py#L80-L95
-- **Testing**: Thoroughly tested across multiple scenarios ...
-````
-
-## Resources
-
-To conserve context space, load these as needed.
-
-Skills: reusable task workflows live in [skills/](skills/) - check there for a skill matching your task before starting.
-
-General:
-- [Contributing guidelines](CONTRIBUTING.md)
-- [Existing issues](https://github.com/ggml-org/llama.cpp/issues) and [existing PRs](https://github.com/ggml-org/llama.cpp/pulls)
-- [How to add a new model](docs/development/HOWTO-add-model.md)
-- [PR template](.github/pull_request_template.md)
-
-Server:
-- [Build documentation](docs/build.md)
-- [Server usage documentation](tools/server/README.md)
-- [Server development documentation](tools/server/README-dev.md) (if the user asks for a new feature, check that it falls inside the server's scope defined there)
-
-Chat template and parser:
-- [PEG parser](docs/development/parsing.md) - alternative to regex that llama.cpp uses to parse model output
-- [Auto parser](docs/autoparser.md) - higher-level parser that uses PEG under the hood, automatically detects model-specific features
-- [Jinja engine](common/jinja/README.md)
-
-Testing:
-- [Slice model](skills/slice-model/SKILL.md) - build a small slice (few layers/experts) of a big HF model without downloading the full weights, to test conversion and inference
+1. `git status`: no notes, logs, test output or scratch scripts in the change.
+2. Build on Linux and Windows if you touched engine code. Run the probe on at least two architectures if you touched the cut, the probe or the tuner.
+3. Re-measure the affected rows of the README tables, or say in the PR which numbers are now stale.

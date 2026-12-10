@@ -3238,6 +3238,83 @@ bool llm_graph_context::build_cascade_cut() const {
         return false;
     }
 
+    // a stage after the first keeps only what leads into its own work: the operations that read a weight or a cache
+    // of its layers, its output, and what those read. The rest (the input embedding and its select branches, which
+    // run on inputs nobody fills for this stage) is dropped; per-layer inputs a kept layer reads stay.
+    std::unordered_set<const ggml_tensor *> pre_drop;
+    if (b > 0) {
+        auto own_leaf = [&](const ggml_tensor * t) {
+            int il = -1;
+            if (sscanf(t->name, "blk.%d.", &il) != 1 && strncmp(t->name, "cache_", 6) == 0) {
+                const char * l = strrchr(t->name, 'l'); // cache_k_l21, cache_r_l21, ...: the layer follows the last "_l"
+                if (l && l > t->name && l[-1] == '_' && sscanf(l + 1, "%d", &il) != 1) {
+                    il = -1;
+                }
+            }
+            return il >= b && il < e;
+        };
+        std::unordered_map<const ggml_tensor *, bool> own; // reads, directly or not, a weight or a cache of [b, e)
+        std::unordered_set<const ggml_tensor *> walking;   // on the stack: met again through a cycle, it is not followed
+        for (auto * n : nodes) {
+            // graph order: a node's sources come before it; a source outside the node list is walked here
+            if (own.count(n)) {
+                continue;
+            }
+            std::vector<std::pair<const ggml_tensor *, int>> st = { { n, 0 } };
+            walking.insert(n);
+            while (!st.empty()) {
+                auto & [t, i] = st.back();
+                if (t->op == GGML_OP_NONE && !t->view_src) {
+                    own[t] = own_leaf(t);
+                    walking.erase(t);
+                    st.pop_back();
+                    continue;
+                }
+                if (i <= GGML_MAX_SRC) {
+                    const ggml_tensor * x = i < GGML_MAX_SRC ? t->src[i] : t->view_src;
+                    ++i;
+                    if (x && !own.count(x) && walking.insert(x).second) {
+                        st.push_back({ x, 0 });
+                    }
+                    continue;
+                }
+                bool r = false;
+                for (int k = 0; k <= GGML_MAX_SRC && !r; ++k) {
+                    const ggml_tensor * x = k < GGML_MAX_SRC ? t->src[k] : t->view_src;
+                    r = x && own.count(x) && own[x];
+                }
+                own[t] = r;
+                walking.erase(t);
+                st.pop_back();
+            }
+        }
+        std::unordered_set<const ggml_tensor *> seen;
+        std::vector<const ggml_tensor *> st;
+        for (auto * n : nodes) {
+            if (own[n] && !is_other(n) && seen.insert(n).second) {
+                st.push_back(n);
+            }
+        }
+        if (t_out && seen.insert(t_out).second) {
+            st.push_back(t_out);
+        }
+        while (!st.empty()) {
+            const ggml_tensor * t = st.back();
+            st.pop_back();
+            for (int k = 0; k <= GGML_MAX_SRC; ++k) {
+                const ggml_tensor * x = k < GGML_MAX_SRC ? t->src[k] : t->view_src;
+                if (x && seen.insert(x).second) {
+                    st.push_back(x);
+                }
+            }
+        }
+        for (auto * n : nodes) {
+            if (!seen.count(n) && !is_other(n)) {
+                pre_drop.insert(n);
+            }
+        }
+    }
+
     // every input stays in the graph, so that each is allocated and can be filled, even one no kept layer reads
     std::vector<ggml_tensor *> inputs;
     for (auto * n : nodes) {
@@ -3251,8 +3328,14 @@ bool llm_graph_context::build_cascade_cut() const {
 
     ggml_graph_clear(gf);
     for (auto * n : nodes) {
-        if (!is_other(n)) {
-            ggml_build_forward_expand(gf, n);
+        if (!is_other(n) && !pre_drop.count(n)) {
+            // keep llama.cpp's own compute marks: a branch ggml_build_forward_select left unselected (the input paths
+            // a batch does not use) stays in the graph uncomputed; expanding it would run it on inputs nobody fills
+            if (n->flags & GGML_TENSOR_FLAG_COMPUTE) {
+                ggml_build_forward_expand(gf, n);
+            } else {
+                ggml_build_forward_order(gf, n);
+            }
         }
     }
     for (auto * t : inputs) {
@@ -3265,10 +3348,11 @@ bool llm_graph_context::build_cascade_cut() const {
     }
 
     auto drop = [&](ggml_tensor *& t) {
-        if (t && is_other(t)) {
+        if (t && (is_other(t) || pre_drop.count(t))) {
             t = nullptr;
         }
     };
+    drop(res->t_inp_embd);
     drop(res->t_logits);
     drop(res->t_embd);
     drop(res->t_embd_pooled);

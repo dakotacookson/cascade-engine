@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="media/cascade.png" alt="Cascade Engine logo" width="220">
+
 # Cascade Engine
 
 **A near-full 256K context at 84 tokens/s, on three 12 GB gaming GPUs.**
@@ -228,6 +230,27 @@ rows use `--use-all`, which makes it give every machine layers.
 For a small model the tuner puts every layer on the fastest card: stock spreads it over all cards and pays a handoff
 at each boundary. Stock runs the same flags in every row.
 
+One box, two and three, same model and prompt; every multi-box Cascade row is the tuner's layout (`--use-all`).
+Two boxes: layers 0 and 22-23 on aibox1, 1-21 on aibox3's 2060 SUPER. Three boxes: layers 0-18 and 23 on aibox1,
+19-20 on aibox3's P100, 21-22 on Winbox's 3050 and 4080.
+
+| LFM3-2B, 30K prompt | Decode | Prompt reading |
+|:---|---:|---:|
+| **Cascade, aibox1 alone** | **332.0 t/s** | **14,922 t/s** |
+| stock llama.cpp, aibox1 alone | 179.1 t/s | 8,059 t/s |
+| **Cascade, two boxes** (aibox1 + aibox3) | **133.2 t/s** | **5,624 t/s** |
+| stock llama.cpp RPC, two boxes | 85.4 t/s | 751 t/s |
+| **Cascade, three boxes** (+ Winbox, Windows) | **91.4 t/s** | **4,547 t/s** |
+| stock llama.cpp RPC, three boxes | 68.9 t/s | 526 t/s |
+
+Stock RPC on Winbox runs `ggml-rpc-server` built from this repository with `-DGGML_RPC=ON`: it is the same upstream
+commit as the stock build on the Linux boxes, so the RPC protocol (v11) matches.
+
+A three-box step takes 11.0 ms: 2.4 ms on aibox1, 1.3 ms on aibox3 (0.5 ms of it network), 6.2 ms on Winbox
+(0.6 ms network) and 1.0 ms back on aibox1 for the last layer. Winbox's two layers are the slow part: the tuner split
+them over both of its cards, and Windows adds launch overhead per kernel. For a 2B model every extra machine costs more
+than it gives; the tuner says so, and picks aibox1 alone unless told to use every machine.
+
 ### Older cards: the Tesla P100
 
 The second box has a Tesla P100 (Pascal, sm_60, 2016). It has no int8 dot-product instruction, which llama.cpp's
@@ -404,6 +427,12 @@ The probe takes from under a minute (2B models) to about 7 minutes (Qwen4-35B, 4
 probe runs again without it and the report lists it under `skipped`; the tuner plans around missing data and says
 where it estimated.
 
+### 2c. Or let an AI agent tune it
+
+An agent with shell access can measure, try layouts and flags the tuner does not cover, and compare against stock for
+you: [cascade/AGENT-TUNING.md](cascade/AGENT-TUNING.md) has the workflow and a brief to start from. Changing the code
+itself? Read [AGENTS.md](AGENTS.md).
+
 ### 3. Drop it into llama-swap or the Llama RPC Farm
 
 Copy the binary and its libraries to a folder of their own, so a rebuild never changes what is serving:
@@ -489,7 +518,7 @@ On/off flags take `on` or `off`.
 | `--cascade-mtp N` | from `--spec-draft-n-max` | MTP draft tokens per step, 0 off |
 | `--cascade-load-mtp on\|off` | on | load the MTP head even when drafting is off |
 | `--cascade-mtp-ubatch N` | 64 | ubatch of the draft context |
-| `--cascade-draft-vocab N` | 65536 | vocabulary rows the draft head scores |
+| `--cascade-draft-vocab N` | 65536 for Qwen4, full otherwise | vocabulary rows the draft head scores; the tuner measures the best value per model |
 | `--cascade-spec-min-p P` | 0 | stop a draft below this probability |
 | `--cascade-spec-sample on\|off` | on | sampled (not greedy) verification |
 | `--cascade-spec-cost on\|off` | off | size drafts by measured step cost |
@@ -503,7 +532,7 @@ On/off flags take `on` or `off`.
 | `--cascade-early on\|off` | off | early-exit guess from each stage |
 | **Probe** (`--cascade-probe`) | | |
 | `--cascade-probe-out FILE` | stdout | where the report goes (a crash list goes to `FILE.skip`) |
-| `--cascade-probe-text FILE` | built-in sample | text the draft vocabulary coverage is measured on |
+| `--cascade-probe-text FILE` | built-in sample | text the draft head is measured on (use your own workload for the best choice) |
 | **Older cards** | | |
 | `--p100-kernels on\|off` | on | FP16 matvec kernels on the Tesla P100 (only that card) |
 | `--p100-norm-fusion on\|off` | on | P100 norm + matvec fusion |
@@ -541,7 +570,7 @@ and `--p100-*` flags do nothing on other backends.
 | `--draft N` | 2 (0 when the model has no MTP head) | draft tokens per step |
 | `--reserve-gb G` | 0.5 | memory left free on every card |
 | `--net-ms MS` | 2.1 | network round trip per remote stage per step |
-| `--accept P` | 0.75 | draft acceptance assumed when choosing the draft vocabulary |
+| `--accept P` | 0.75 | draft acceptance assumed when choosing the draft vocabulary, only for probe reports that did not measure it |
 | `--use-all` | | only layouts that give layers to every listed machine |
 | `--scripts DIR` | | write `main.sh` (or `.cmd`) and one stage script per machine |
 | `--bin PATH` | the probed binary | engine binary the scripts run |

@@ -1,3 +1,5 @@
+<img src="../media/cascade.png" alt="Cascade Engine logo" width="120" align="right">
+
 # cascade/
 
 The Cascade Engine's own code, kept apart from upstream llama.cpp so rebases stay easy. The project overview, the

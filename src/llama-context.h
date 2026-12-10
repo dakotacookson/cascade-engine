@@ -157,6 +157,7 @@ struct llama_context {
     // returns nullptr only if ret != GGML_STATUS_SUCCESS
     bool alloc_unused_inputs(llm_graph_result * res);
     bool input_net = true; // CASCADE_INPUT_NET
+    bool input_poison = false; // CASCADE_INPUT_POISON: inputs start as junk before every fill (the probe)
 
     llm_graph_result * process_ubatch(
                 const llama_ubatch & ubatch,

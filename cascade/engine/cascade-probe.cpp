@@ -110,6 +110,68 @@ The old lighthouse stood at the edge of the cliff, its white paint peeling in lo
 climbed the spiral stairs, counted the steps out of habit, and lit the lamp as the fishing boats turned for home.
 )SAMPLE";
 
+// more of what models write: code, shell, JSON, a support chat, SQL, other languages (UTF-8 as escapes)
+static const char * k_sample_more =
+    "Here is the fix. The loop read one element past the end:\n"
+    "\n"
+    "```cpp\n"
+    "#include <vector>\n"
+    "#include <cstdio>\n"
+    "\n"
+    "int sum_positive(const std::vector<int> & v) {\n"
+    "    int total = 0;\n"
+    "    for (size_t i = 0; i < v.size(); ++i) {\n"
+    "        if (v[i] > 0) {\n"
+    "            total += v[i];\n"
+    "        }\n"
+    "    }\n"
+    "    return total;\n"
+    "}\n"
+    "\n"
+    "int main() {\n"
+    "    std::vector<int> xs = {3, -1, 4, -1, 5, 9};\n"
+    "    printf(\"%d\n"
+    "\", sum_positive(xs));\n"
+    "    return 0;\n"
+    "}\n"
+    "```\n"
+    "\n"
+    "And the build script:\n"
+    "\n"
+    "```bash\n"
+    "#!/bin/bash\n"
+    "set -euo pipefail\n"
+    "cmake -B build -DCMAKE_BUILD_TYPE=Release\n"
+    "cmake --build build -j \"$(nproc)\"\n"
+    "./build/bin/app --config config.json --verbose 2>&1 | tee run.log\n"
+    "```\n"
+    "\n"
+    "The config it reads:\n"
+    "\n"
+    "```json\n"
+    "{\"server\": {\"host\": \"0.0.0.0\", \"port\": 8080, \"workers\": 4},\n"
+    " \"cache\": {\"enabled\": true, \"max_entries\": 10000, \"ttl_seconds\": 3600},\n"
+    " \"models\": [{\"name\": \"small\", \"path\": \"/data/models/small.gguf\", \"ctx\": 32768}]}\n"
+    "```\n"
+    "\n"
+    "User: my order #48213 never arrived and the tracking page says \"label created\" since Tuesday.\n"
+    "Assistant: I'm sorry about that. I checked order #48213: the carrier never scanned it. I've sent a replacement with\n"
+    "express shipping at no cost, and you'll get the new tracking number by email within the hour.\n"
+    "User: thanks! can you also change the address to 221B Baker Street, London NW1 6XE?\n"
+    "Assistant: Done. The replacement goes to 221B Baker Street, London NW1 6XE.\n"
+    "\n"
+    "SELECT u.id, u.email, COUNT(o.id) AS orders FROM users u LEFT JOIN orders o ON o.user_id = u.id\n"
+    "WHERE u.created_at >= '2024-01-01' GROUP BY u.id, u.email HAVING COUNT(o.id) > 3 ORDER BY orders DESC LIMIT 20;\n"
+    "\n"
+    "Bonjour, je voudrais r\xc3\xa9server une table pour quatre personnes demain soir \xc3\xa0 vingt heures.\n"
+    "Hola, \xc2\xbfpodr\xc3\xad" "as explicarme c\xc3\xb3mo funciona la memoria cach\xc3\xa9 de este servidor?\n"
+    "Guten Tag! Die Lieferung kommt voraussichtlich am Donnerstag zwischen 10 und 14 Uhr.\n"
+    "\xe4\xbb\x8a\xe5\xa4\xa9\xe7\x9a\x84\xe4\xbc\x9a\xe8\xae\xae\xe6\x94\xb9\xe5\x88\xb0\xe4\xb8\x8b\xe5\x8d\x88\xe4\xb8\x89\xe7\x82\xb9\xef\xbc\x8c\xe8\xaf\xb7\xe5\xa4\xa7\xe5\xae\xb6\xe5\x87\x86\xe6\x97\xb6\xe5\x8f\x82\xe5\x8a\xa0\xe3\x80\x82\n"
+    "\xe6\x98\x8e\xe6\x97\xa5\xe3\x81\xae\xe5\xa4\xa9\xe6\xb0\x97\xe3\x81\xaf\xe6\x99\xb4\xe3\x82\x8c\xe3\x81\xae\xe4\xba\x88\xe5\xa0\xb1\xe3\x81\xa7\xe3\x81\x99\xe3\x80\x82\n"
+    "\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82! \xd0\x9a\xd0\xb0\xd0\xba \xd0\xb4\xd0\xb5\xd0\xbb\xd0\xb0? \xd0\x92\xd1\x81\xd1\x82\xd1\x80\xd0\xb5\xd1\x82\xd0\xb8\xd0\xbc\xd1\x81\xd1\x8f \xd0\xb7\xd0\xb0\xd0\xb2\xd1\x82\xd1\x80\xd0\xb0 \xd0\xb2 \xd1\x86\xd0\xb5\xd0\xbd\xd1\x82\xd1\x80\xd0\xb5.\n"
+    "\n"
+    "The integral of x^2 from 0 to 3 is 9. With n = 1000 samples the mean was 0.4987 (std 0.0158), p < 0.01.\n";
+
 static std::string jstr(const std::string & s) {
     std::string o = "\"";
     for (char c : s) {
@@ -374,6 +436,9 @@ int cascade_probe_main(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
     params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+    // the server loads the MTP head whenever the model has one: so does the probe, for the memory it reads and to
+    // measure the draft head
+    params.load_mtp = getenv("CASCADE_LOAD_MTP") == nullptr || atoi(getenv("CASCADE_LOAD_MTP")) != 0;
 
     auto ir = common_init_from_params(params, /*model_only*/ true);
     llama_model * model = ir ? ir->model() : nullptr;
@@ -426,10 +491,16 @@ int cascade_probe_main(int argc, char ** argv) {
             for (int i = 0; i < n; ++i) {
                 batch.add(ptoks[i], i, 0, logits && i == n - 1);
             }
-            if (h_in) {
-                llama_cascade_set_hc(ctx, h_in, n);
+            // twice in one context, like a server that keeps its context: the second pass runs on reused buffers
+            // and a reused graph, and its result is the one compared
+            bool ok = true;
+            for (int pass = 0; pass < 2 && ok; ++pass) {
+                llama_memory_clear(llama_get_memory(ctx), true);
+                if (h_in) {
+                    llama_cascade_set_hc(ctx, h_in, n);
+                }
+                ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
             }
-            bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
             if (ok && h_out) {
                 int32_t m = 0;
                 const float * h = llama_cascade_get_hc(ctx, &m);
@@ -449,6 +520,9 @@ int cascade_probe_main(int argc, char ** argv) {
             return ok;
         };
         auto argmax = [](const std::vector<float> & v) { return (int) (std::max_element(v.begin(), v.end()) - v.begin()); };
+        // every graph input starts as junk in these runs: a stage that reads an input nobody fills fails here, not
+        // on a live server (contexts read the setting when they are made)
+        cascade_setenv("CASCADE_INPUT_POISON", "1");
         std::vector<float> full;
         if (!probe_step("whole") || !run(0, -1, nullptr, nullptr, &full)) {
             LOG_ERR("cascade-probe: the model does not run whole with these settings\n");
@@ -458,17 +532,29 @@ int cascade_probe_main(int argc, char ** argv) {
         for (float x : full) {
             scale = std::max(scale, (double) std::fabs(x));
         }
+        auto close = [&](const std::vector<float> & l, double & diff) {
+            diff = 0.0;
+            for (int i = 0; i < pn_vocab; ++i) {
+                const double d = std::fabs(full[i] - l[i]);
+                diff = std::isfinite(d) ? std::max(diff, d) : INFINITY; // NaN: a junk input reached the output
+            }
+            return argmax(full) == argmax(l) && diff <= 0.01*scale;
+        };
         for (int k = 1; k < n_layer; ++k) {
-            std::vector<float> h, l;
+            // a stage from layer k to the end, and a one-layer middle stage at k (both ends inside the model)
+            std::vector<float> h, l, h2, l2;
             const bool ran = probe_step("split " + std::to_string(k)) && run(0, k, nullptr, &h, nullptr) && run(k, -1, h.data(), nullptr, &l);
             double diff = -1.0;
-            bool ok = false;
-            if (ran) {
-                diff = 0.0;
-                for (int i = 0; i < pn_vocab; ++i) {
-                    diff = std::max(diff, (double) std::fabs(full[i] - l[i]));
+            bool ok = ran && close(l, diff);
+            if (ok && k + 1 < n_layer) {
+                double diff2 = -1.0;
+                const bool ran2 = probe_step("middle " + std::to_string(k)) && run(k, k + 1, h.data(), &h2, nullptr) &&
+                                  run(k + 1, -1, h2.data(), nullptr, &l2);
+                ok = ran2 && close(l2, diff2);
+                if (!ok) {
+                    LOG_WRN("cascade-probe: a middle stage starting at layer %d %s\n", k, ran2 ? "gives other outputs" : "does not run");
                 }
-                ok = argmax(full) == argmax(l) && diff <= 0.01*scale;
+                diff = std::max(diff, diff2);
             }
             if (ok) {
                 split_ok.push_back(k);
@@ -480,6 +566,7 @@ int cascade_probe_main(int argc, char ** argv) {
         }
         LOG_INF("cascade-probe: %zu of %d layer boundaries can be machine boundaries\n", split_ok.size(), n_layer - 1);
         g_step[0] = 0;
+        cascade_unsetenv("CASCADE_INPUT_POISON");
     }
 
     // one probe per (card, layer kind): the layers of that kind on that card, past layer 0 first; when one cannot run
@@ -494,7 +581,7 @@ int cascade_probe_main(int argc, char ** argv) {
     }
     struct unmeasured { int dev, kind; };
     std::vector<unmeasured> missing;
-    struct measured { int dev, kind, layer; size_t kv_bytes, compute_bytes; std::vector<int> pos; std::vector<double> ms1, ms3; };
+    struct measured { int dev, kind, layer; size_t kv_bytes, compute_bytes; std::vector<int> pos; std::vector<double> ms1, ms3; bool mem_est = false; };
     std::vector<measured> got;
 
     std::vector<int> fills;
@@ -634,6 +721,16 @@ int cascade_probe_main(int argc, char ** argv) {
         m.layer = -1 - il; // negative: estimated from layer ref->layer
         for (auto & v : m.ms1) { v *= r; }
         for (auto & v : m.ms3) { v *= r; }
+        // memory belongs to the kind, not to the layer the time came from: take it from this kind on another card
+        m.mem_est = true;
+        for (size_t i = 0; i < n_measured; ++i) {
+            if (got[i].kind == u.kind) {
+                m.kv_bytes      = got[i].kv_bytes;
+                m.compute_bytes = got[i].compute_bytes;
+                m.mem_est       = false;
+                break;
+            }
+        }
         got.push_back(m);
         LOG_WRN("cascade-probe: card %d, layer kind %d: no layer ran alone, estimated from layer %d (weights x%.2f)\n",
                 u.dev, u.kind, ref->layer, r);
@@ -651,6 +748,7 @@ int cascade_probe_main(int argc, char ** argv) {
         costs += (costs.empty() ? "" : ",\n") + std::string("    {\"dev\": ") + std::to_string(m.dev) + ", \"kind\": " + std::to_string(m.kind) +
                  ", \"layer\": " + std::to_string(m.layer < 0 ? -1 - m.layer : m.layer) + ", \"estimated\": " + (m.layer < 0 ? "true" : "false") +
                  ", \"kv_bytes\": " + std::to_string(m.kv_bytes) + ", \"compute_bytes\": " + std::to_string(m.compute_bytes) +
+                 (m.mem_est ? ", \"memory_estimated\": true" : "") +
                  ", \"points\": [" + p + "]}";
     }
 
@@ -658,7 +756,7 @@ int cascade_probe_main(int argc, char ** argv) {
     // pass of the output head costs; the planner weighs a cheaper draft head against drafts it can no longer make
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int n_vocab = llama_vocab_n_tokens(vocab);
-    std::string text = k_sample_text;
+    std::string text = std::string(k_sample_text) + k_sample_more;
     if (const char * tp = getenv("CASCADE_PROBE_TEXT")) {
         FILE * f = fopen(tp, "rb");
         if (!f) {
@@ -721,6 +819,217 @@ int cascade_probe_main(int argc, char ** argv) {
         }
         g_step[0] = 0;
         LOG_INF("cascade-probe: output head %.3f ms per token (%d tokens), %zu sample tokens\n", head_ms, n_vocab, sample.size());
+    }
+
+    // draft vocabulary, measured: the sample text runs through the whole model and its MTP head once. At every
+    // position the target's distribution and the draft's give the chance the first draft is kept (speculative
+    // sampling: the sum of min(p, q); greedy: the argmaxes match), and the draft's restricted to the first K ids gives
+    // it for every cutoff K from the same rows. The planner takes these instead of a coverage guess.
+    std::string dacc;
+    int n_dpos = 0;
+    if (llama_model_n_layer_nextn(model) > 0 && sample.size() > 16 && probe_step("draft")) {
+        const auto & sp = params.sampling;
+        const float temp  = sp.temp;
+        const int   top_k = sp.top_k > 0 ? sp.top_k : 64;
+        const float top_p = sp.top_p;
+        const float min_p = sp.min_p;
+        std::vector<int> ks = { 0 };
+        for (int k : { 196608, 131072, 98304, 65536, 49152, 32768, 16384, 8192 }) {
+            if (k < n_vocab) {
+                ks.push_back(k);
+            }
+        }
+        // the top_k best ids of a row among the first lim, from a longer sorted list when it holds enough of them
+        auto top_of = [&](const float * v, const std::vector<std::pair<float, int>> & wide, int lim) {
+            std::vector<std::pair<float, int>> top;
+            for (const auto & e : wide) {
+                if (e.second < lim) {
+                    top.push_back(e);
+                    if ((int) top.size() == top_k) {
+                        return top;
+                    }
+                }
+            }
+            top.clear();
+            for (int i = 0; i < lim; ++i) {
+                if ((int) top.size() == top_k && v[i] <= top.back().first) {
+                    continue;
+                }
+                auto it = std::upper_bound(top.begin(), top.end(), std::make_pair(v[i], i),
+                        [](const std::pair<float, int> & a, const std::pair<float, int> & b) { return a.first > b.first; });
+                top.insert(it, { v[i], i });
+                if ((int) top.size() > top_k) {
+                    top.pop_back();
+                }
+            }
+            return top;
+        };
+        auto wide_of = [&](const float * v) {
+            const int w = std::min(n_vocab, 512);
+            std::vector<std::pair<float, int>> top;
+            top.reserve(w + 1);
+            for (int i = 0; i < n_vocab; ++i) {
+                if ((int) top.size() == w && v[i] <= top.back().first) {
+                    continue;
+                }
+                auto it = std::upper_bound(top.begin(), top.end(), std::make_pair(v[i], i),
+                        [](const std::pair<float, int> & a, const std::pair<float, int> & b) { return a.first > b.first; });
+                top.insert(it, { v[i], i });
+                if ((int) top.size() > w) {
+                    top.pop_back();
+                }
+            }
+            return top;
+        };
+        // (id, probability) after temperature, top-p and min-p: the cuts the server's sampler makes
+        auto probs = [&](const std::vector<std::pair<float, int>> & top) {
+            std::map<int, double> out;
+            if (top.empty()) {
+                return out;
+            }
+            const double t = temp > 0.0f ? temp : 1.0;
+            std::vector<double> p(top.size());
+            double sum = 0;
+            for (size_t i = 0; i < top.size(); ++i) {
+                p[i] = std::exp((double) (top[i].first - top[0].first)/t);
+                sum += p[i];
+            }
+            size_t keep = top.size();
+            double cum = 0;
+            for (size_t i = 0; i < top.size(); ++i) {
+                cum += p[i]/sum;
+                if (cum >= top_p) {
+                    keep = i + 1;
+                    break;
+                }
+            }
+            if (min_p > 0.0f) {
+                const float cut = top[0].first + std::log(min_p);
+                size_t n = 1;
+                while (n < keep && top[n].first >= cut) {
+                    n++;
+                }
+                keep = n;
+            }
+            double tot = 0;
+            for (size_t i = 0; i < keep; ++i) {
+                tot += p[i];
+            }
+            for (size_t i = 0; i < keep; ++i) {
+                out[top[i].second] = p[i]/tot;
+            }
+            return out;
+        };
+
+        const int chunk = 128;
+        const int n_pos = (int) std::min<size_t>(sample.size(), 4096);
+        const uint32_t dctx = (uint32_t) ((n_pos + 255)/256*256);
+        llama_context_params tcp = cp;
+        tcp.n_ctx            = dctx;
+        tcp.n_batch          = std::max<uint32_t>(tcp.n_batch, chunk);
+        tcp.n_ubatch         = std::max<uint32_t>(std::min<uint32_t>(tcp.n_ubatch, chunk), 1);
+        tcp.cascade_il_begin = 0;
+        tcp.cascade_il_end   = -1;
+        tcp.cascade_out_topk = 0;
+        cascade_unsetenv("CASCADE_DRAFT_VOCAB"); // the draft rows come out whole; the cutoffs are applied here
+        llama_context * tc = llama_init_from_model(model, tcp);
+        llama_context * mc = nullptr;
+        if (tc) {
+            llama_set_embeddings_nextn(tc, true, /*masked*/ false);
+            llama_context_params mcp = tcp;
+            mcp.ctx_type   = LLAMA_CONTEXT_TYPE_MTP;
+            mcp.n_seq_max  = 1;
+            mcp.kv_unified = false;
+            mcp.n_rs_seq   = 0;
+            mc = llama_init_from_model(model, mcp);
+            if (mc) {
+                llama_set_embeddings_nextn(mc, true, /*masked*/ true);
+            }
+        }
+        std::vector<double> acc(ks.size(), 0.0), match(ks.size(), 0.0);
+        bool ok = tc && mc;
+        std::vector<float> h_prev(n_hc, 0.0f);
+        for (int a = 0; ok && a < n_pos; a += chunk) {
+            const int n = std::min(chunk, n_pos - a);
+            common_batch tb(tc);
+            for (int i = 0; i < n; ++i) {
+                tb.add(sample[a + i], a + i, 0, true);
+            }
+            if (llama_process(tc, LLAMA_PROCESS_TYPE_DECODE, tb.get()) != 0) {
+                ok = false;
+                break;
+            }
+            const float * h = llama_get_embeddings_nextn(tc);
+            if (!h) {
+                ok = false;
+                break;
+            }
+            // the target's distribution at each position: what the token after it is drawn from
+            std::vector<std::map<int, double>> P(n);
+            std::vector<int> best(n);
+            for (int i = 0; i < n; ++i) {
+                const float * row = llama_get_logits_ith(tc, i);
+                const auto wide = wide_of(row);
+                best[i] = wide[0].second;
+                P[i] = probs(top_of(row, wide, n_vocab));
+            }
+            // the MTP head at position a + i: that token with the target's row of the position before it
+            std::vector<std::vector<float>> hrows(n);
+            common_batch mb(mc);
+            for (int i = 0; i < n; ++i) {
+                hrows[i] = i == 0 ? h_prev : std::vector<float>(h + (size_t) (i - 1)*n_hc, h + (size_t) i*n_hc);
+                const int32_t idx = mb.add(sample[a + i], a + i, 0, true);
+                mb.set_embd_state(idx, { hrows[i].data(), 1, (size_t) n_hc });
+            }
+            h_prev.assign(h + (size_t) (n - 1)*n_hc, h + (size_t) n*n_hc);
+            if (llama_process(mc, LLAMA_PROCESS_TYPE_DECODE, mb.get()) != 0) {
+                ok = false;
+                break;
+            }
+            for (int i = 0; i < n; ++i) {
+                if (a + i == 0) {
+                    continue; // the first entry has no target row before it
+                }
+                const float * row = llama_get_logits_ith(mc, i);
+                const auto wide = wide_of(row);
+                for (size_t j = 0; j < ks.size(); ++j) {
+                    const int lim = ks[j] > 0 ? ks[j] : n_vocab;
+                    const auto top = top_of(row, wide, lim);
+                    if (top.empty()) {
+                        continue;
+                    }
+                    match[j] += top[0].second == best[i] ? 1.0 : 0.0;
+                    if (temp > 0.0f) {
+                        double s = 0;
+                        for (const auto & e : probs(top)) {
+                            const auto it = P[i].find(e.first);
+                            s += it == P[i].end() ? 0.0 : std::min(e.second, it->second);
+                        }
+                        acc[j] += s;
+                    }
+                }
+                n_dpos++;
+            }
+        }
+        if (mc) {
+            llama_free(mc);
+        }
+        if (tc) {
+            llama_free(tc);
+        }
+        if (ok && n_dpos > 0) {
+            for (size_t j = 0; j < ks.size(); ++j) {
+                const double a = (temp > 0.0f ? acc[j] : match[j])/n_dpos;
+                dacc += (dacc.empty() ? "" : ", ") + std::string("{\"k\": ") + std::to_string(ks[j]) + ", \"accept\": " +
+                        std::to_string(a) + ", \"greedy\": " + std::to_string(match[j]/n_dpos) + "}";
+                LOG_INF("cascade-probe: draft vocabulary %7s: first draft kept %.1f%% (greedy match %.1f%%)\n",
+                        ks[j] ? std::to_string(ks[j]).c_str() : "full", 100.0*a, 100.0*match[j]/n_dpos);
+            }
+        } else {
+            n_dpos = 0;
+            LOG_WRN("cascade-probe: the draft head could not be measured: the planner falls back to token coverage\n");
+        }
+        g_step[0] = 0;
     }
 
     std::string devs;
@@ -790,7 +1099,8 @@ int cascade_probe_main(int argc, char ** argv) {
         ",\n  \"cache_type_v\": " + jstr(ggml_type_name(params.cache_type_v)) + ",\n  \"other_weight_bytes\": " + std::to_string(other) +
         ",\n  \"head_weight_bytes\": " + std::to_string(head) + ",\n  \"n_mtp_layers\": " + std::to_string(n_mtp) +
         ",\n  \"vocab\": {\"n_vocab\": " + std::to_string(n_vocab) + ", \"head_ms\": " + std::to_string(head_ms) +
-        ", \"sample_tokens\": " + std::to_string(sample.size()) + ", \"coverage\": [" + cover + "]}" +
+        ", \"sample_tokens\": " + std::to_string(sample.size()) + ", \"coverage\": [" + cover + "]" +
+        (n_dpos > 0 ? ", \"draft_positions\": " + std::to_string(n_dpos) + ", \"draft\": [" + dacc + "]" : std::string()) + "}" +
         ",\n  \"splits\": [" + splits + "]" +
         ",\n  \"skipped\": [" + [&] { std::string o; for (const auto & k : g_skip) { o += (o.empty() ? "" : ", ") + jstr(k); } return o; }() + "]" +
         ",\n  \"split_ok\": [" + [&] { std::string o; for (int k : split_ok) { o += (o.empty() ? "" : ", ") + std::to_string(k); } return o; }() + "]" +

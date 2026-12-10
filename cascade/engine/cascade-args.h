@@ -53,7 +53,7 @@ static const cascade_flag cascade_flags[] = {
     { "--cascade-load-mtp",        "CASCADE_LOAD_MTP",         'b', "on|off  load the MTP head even when drafting is off (default on)" },
     { "--cascade-mtp-ubatch",      "CASCADE_MTP_UBATCH",       'v', "N  ubatch of the MTP draft context (default 64)" },
     { "--cascade-mtp-rank",        "CASCADE_MTP_RANK",         'b', "on|off  log the rank of each drafted token (default off)" },
-    { "--cascade-draft-vocab",     "CASCADE_DRAFT_VOCAB",      'v', "N  vocabulary rows the draft head scores (default 65536)" },
+    { "--cascade-draft-vocab",     "CASCADE_DRAFT_VOCAB",      'v', "N  vocabulary rows the draft head scores (default: 65536 for Qwen4, full for other models; the tuner measures it)" },
     { "--cascade-spec-min-p",      "CASCADE_SPEC_MIN_P",       'v', "P  stop drafting below this draft probability (default 0)" },
     { "--cascade-spec-cost",       "CASCADE_SPEC_COST",        'b', "on|off  size drafts by the measured step cost (default off)" },
     { "--cascade-spec-sample",     "CASCADE_SPEC_SAMPLE",      'b', "on|off  sampled (not greedy) verification (default on)" },
@@ -69,7 +69,7 @@ static const cascade_flag cascade_flags[] = {
     { "--cascade-serve",           "CASCADE_SERVE",            'v', "MODE  llama-cascade-run serve mode" },
     { "--cascade-prof",            "CASCADE_PROF",             'v', "A:B  profile steps A to B" },
     { "--cascade-probe-out",       "CASCADE_PROBE_OUT",        'v', "FILE  where --cascade-probe writes its JSON (default stdout)" },
-    { "--cascade-probe-text",      "CASCADE_PROBE_TEXT",       'v', "FILE  text the probe measures draft vocabulary coverage on (default: built-in sample)" },
+    { "--cascade-probe-text",      "CASCADE_PROBE_TEXT",       'v', "FILE  text the probe runs the draft head on (default: built-in sample)" },
     { "--cascade-host-prof",       "CASCADE_HOST_PROF",        'b', "on|off  host-side timing log (default off)" },
     { "--cascade-input-net",       "CASCADE_INPUT_NET",        'b', "on|off  host memory for graph inputs a stage leaves unused, so filling them cannot crash (default on; the probe always on)" },
     // CUDA kernels added by cascade

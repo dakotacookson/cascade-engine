@@ -393,6 +393,7 @@ llama_context::llama_context(
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
         hprof.on = getenv("CASCADE_HOST_PROF") && atoi(getenv("CASCADE_HOST_PROF")) != 0;
         input_net = !getenv("CASCADE_INPUT_NET") || atoi(getenv("CASCADE_INPUT_NET")) != 0;
+        input_poison = getenv("CASCADE_INPUT_POISON") && atoi(getenv("CASCADE_INPUT_POISON")) != 0;
 
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
@@ -1937,6 +1938,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
+
+        if (input_poison) {
+            // the probe: every input starts as junk (-1 indices, NaN values), so a graph that reads an input nobody
+            // filled fails every time instead of passing on whatever the memory held
+            for (ggml_tensor * t = ggml_get_first_tensor(res->get_ctx()); t; t = ggml_get_next_tensor(res->get_ctx(), t)) {
+                if ((t->flags & GGML_TENSOR_FLAG_INPUT) && t->buffer && !t->view_src && t->extra != &llm_unused_input_tag) {
+                    ggml_backend_tensor_memset(t, 0xFF, 0, ggml_nbytes(t));
+                }
+            }
+        }
 
         res->set_inputs(&ubatch);
 
