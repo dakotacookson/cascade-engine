@@ -209,7 +209,7 @@ def compare(old, reports, jobs):
             t_new += n[4]
             if o[:4] != n[:4]:
                 diffs += 1
-                print("DIFF", " ".join(os.path.basename(a) for a in argv))
+                print("DIFF", " ".join(os.path.basename(a) for a in argv), flush=True)
                 for what, i in (("exit code", 0), ("json", 1), ("text", 2), ("scripts", 3)):
                     if o[i] != n[i]:
                         print(f"  {what} differs:\n    old: {str(o[i])[:600]}\n    new: {str(n[i])[:600]}")

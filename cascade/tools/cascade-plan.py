@@ -650,7 +650,7 @@ def main():
                     help="time TCP connects to each remote HOST:PORT and use that plus the rows' transfer time instead of --net-ms")
     ap.add_argument("--net-gbps", type=float, default=None,
                     help="with --measure-net: link speed in Gb/s for the rows' transfer time (default: this machine's network card, if known)")
-    ap.add_argument("--max-orders", type=int, default=20000,
+    ap.add_argument("--max-orders", type=int, default=2000,
                     help="card orders to try one by one; above this the planner runs a local search instead")
     ap.add_argument("--accept", type=float, default=0.75,
                     help="chance a draft token is right with the full vocabulary (for choosing the draft vocabulary)")
