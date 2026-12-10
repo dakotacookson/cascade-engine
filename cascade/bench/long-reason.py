@@ -3,7 +3,10 @@
 # anywhere in it; answers checked against the key. Turn 2 asks for three more (served from the cache).
 # usage: long-reason.py gen N_PROBLEMS OUT_PREFIX            -> OUT_PREFIX.txt (problems) and OUT_PREFIX.json (key)
 #        long-reason.py run PORT LABEL OUT_PREFIX [temps]     -> speed and correctness, default temps 0,1
-import json, random, re, sys, time, urllib.request
+import json, os, random, re, sys, time, urllib.request
+
+LOG_DIR = os.environ.get("CASCADE_LOG_DIR", "cascade-logs")
+os.makedirs(LOG_DIR, exist_ok=True)
 
 NAMES = ["Ana", "Ben", "Cara", "Dev", "Eli", "Fay", "Gus", "Hana", "Ivo", "Jun", "Kai", "Lena", "Milo", "Nia", "Omar",
          "Pia", "Quin", "Rosa", "Sam", "Tia", "Uma", "Vic", "Wes", "Xia", "Yuri", "Zoe"]
@@ -89,7 +92,7 @@ def run(port, label, prefix, temps):
                   f"decode {t['predicted_n']} tok {t['predicted_per_second']:.1f} t/s | "
                   f"drafts {t.get('draft_n_accepted', 0)}/{t.get('draft_n', 0)} | wall {wall:.1f} s")
             total_ok += check(content, key, picks)
-            with open(f"/home/zazi/cascade-logs/longreason-{label}-t{temp}-turn{turn}.txt", "w") as f:
+            with open(f"{LOG_DIR}/longreason-{label}-t{temp}-turn{turn}.txt", "w") as f:
                 f.write((m.get("reasoning_content") or "") + "\n=====\n" + content + "\n")
             msgs = msgs + [{"role": "assistant", "content": content, "reasoning_content": m.get("reasoning_content") or ""},
                            {"role": "user", "content": ask(picks2)}]
@@ -98,14 +101,14 @@ def run(port, label, prefix, temps):
 
 
 def regrade(label, prefix, temps):
-    # re-score saved replies (~/cascade-logs/longreason-LABEL-tT-turnN.txt) with the same picks as run()
+    # re-score saved replies ($CASCADE_LOG_DIR/longreason-LABEL-tT-turnN.txt) with the same picks as run()
     key = json.load(open(prefix + ".json"))
     rnd = random.Random(99)
     for temp in temps:
         picks = [sorted(rnd.sample(range(1, len(key) + 1), 3)), sorted(rnd.sample(range(1, len(key) + 1), 3))]
         ok = 0
         for turn in (1, 2):
-            txt = open(f"/home/zazi/cascade-logs/longreason-{label}-t{temp}-turn{turn}.txt").read()
+            txt = open(f"{LOG_DIR}/longreason-{label}-t{temp}-turn{turn}.txt").read()
             content = txt.split("\n=====\n", 1)[1] if "\n=====\n" in txt else txt
             print(f"  {label} temp {temp} turn {turn}:")
             ok += check(content, key, picks[turn - 1])

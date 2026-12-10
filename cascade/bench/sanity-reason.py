@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # sanity check: a small reasoning question through the chat API; prints the answer and whether it is right
 # usage: sanity-reason.py PORT LABEL [prompt file]   (expects Ana $36, Ben $18, Cara $30)
-import json, re, sys, time, urllib.request
+import json, os, re, sys, time, urllib.request
+
+LOG_DIR = os.environ.get("CASCADE_LOG_DIR", "cascade-logs")
+os.makedirs(LOG_DIR, exist_ok=True)
 PORT, LABEL = int(sys.argv[1]), sys.argv[2]
 PROMPT = open(sys.argv[3] if len(sys.argv) > 3 else "/tmp/p-reason.txt").read()
 URL = f"http://127.0.0.1:{PORT}"
@@ -27,5 +30,5 @@ for name, temp in [("greedy", 0.0), ("temp1", 1.0)]:
     print(f"===== {LABEL} {name}: {'CORRECT' if ok else 'WRONG/UNPARSED'} {got} | {r['timings']['predicted_n']} tokens, {r['timings']['predicted_per_second']:.1f} t/s")
     print(f"--- reasoning ({len(reasoning)} chars): {reasoning[:600]}{' ...' if len(reasoning) > 600 else ''}")
     print(f"--- answer:\n{content}\n")
-    with open(f"/home/zazi/cascade-logs/sanity-{LABEL}-{name}.txt", "w") as f:
+    with open(f"{LOG_DIR}/sanity-{LABEL}-{name}.txt", "w") as f:
         f.write(reasoning + "\n=====\n" + content + "\n")

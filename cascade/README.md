@@ -29,7 +29,7 @@ Every setting is also a command-line flag (`--help` lists them, with the variabl
 the variable). Examples:
 
 ```
---cascade-split 18,33 --cascade-remote 1=10.0.0.36:47500     # engine: layers 18-32 run on another machine
+--cascade-split 18,33 --cascade-remote 1=192.168.1.20:47500     # engine: layers 18-32 run on another machine
 --cascade-stage-layers 18,33 --cascade-stage-listen 0.0.0.0:47500   # that machine's stage server
 --cascade-gpu-layers CUDA0=18-22,CUDA1=23-26,CUDA2=27-32     # layers per card: writes --device, -ot, --tensor-split
 --cascade-probe <usual flags> --cascade-probe-out a.json     # measure this machine for cascade-plan.py

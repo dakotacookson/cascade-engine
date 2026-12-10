@@ -152,7 +152,7 @@ Then plan. The first report is the main machine; each other one is `REPORT=HOST:
 will listen on:
 
 ```bash
-python3 cascade/tools/cascade-plan.py main.json box2.json=10.0.0.36:47500 --scripts plan/
+python3 cascade/tools/cascade-plan.py main.json box2.json=192.168.1.20:47500 --scripts plan/
 ```
 
 It prints the layout, the flags, its next best layouts and the draft vocabulary, and writes `plan/main.sh` and one

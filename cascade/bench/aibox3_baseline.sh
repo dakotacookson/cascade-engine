@@ -2,7 +2,7 @@
 # Phase 0 baseline on aibox3: Mix-33G from the NAS, engram table in RAM, 3 cards layer split.
 set -u
 cd ~/cascade-engine
-M=/mnt/cassiel_cifs/llm-models/Qwen4-35B-A3B-abliterated/Qwen4-35B-A3B-abliterated-Mix-33G.gguf
+M=${MODEL:-$HOME/models/Qwen4-35B-A3B-abliterated-Mix-33G.gguf}
 BIN=build/bin/llama-server
 COMMON=(-m "$M" -ngl 99 --split-mode layer --tensor-split 4,7,4 --fit off --parallel 1 --threads 8
         --batch-size 1024 --ubatch-size 1024 -v --log-timestamps --log-prefix --backend-sampling

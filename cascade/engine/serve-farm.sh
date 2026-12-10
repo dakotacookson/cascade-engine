@@ -7,7 +7,7 @@ PORT="${1:-47400}"; shift
 LOG=~/cascade-logs/server-$(date +%Y%m%d-%H%M%S).log
 ln -sf "$LOG" ~/cascade-logs/server-current.log
 GGML_CUDA_P2P=1 nohup build/bin/llama-cascade-server \
-  -m /home/zazi/llama-models/Qwen4-35B-A3B-abliterated-Mix-33G.gguf \
+  -m ${MODEL:-$HOME/models/Qwen4-35B-A3B-abliterated-Mix-33G.gguf} \
   -ngl 99 --split-mode layer --parallel 1 --threads 8 --cpu-mask 0xff \
   --batch-size 1024 --ubatch-size 1024 -v --log-timestamps --log-prefix \
   --backend-sampling --load-mode none --lazy-mode off --reasoning-effort low \
