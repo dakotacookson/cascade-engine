@@ -1,29 +1,81 @@
 #!/usr/bin/env python3
 """Cascade layout planner: reads the --cascade-probe report of each machine and prints the fastest layout that fits.
 
-usage: cascade-plan.py main.json [remote.json=HOST:PORT ...]  (any number of stage machines) [--at TOKENS] [--draft N] [--reserve-gb G] [--net-ms MS]
+usage: cascade-plan.py main.json [remote.json=HOST:PORT ...]  (any number of stage machines) [--at TOKENS] [--draft N] [--reserve-gb G]
+       [--net-ms MS | --measure-net [--net-gbps G]] [--max-orders N]
 
 The first report is the main machine (it holds layer 0, the output head and the MTP head); every other report is a
 machine that can run a middle range of layers as a stage server. Each card holds one contiguous range of layers
 and that range's cache, so --cascade-gpu-layers both places the weights and the cache on the same card.
 
 A decode step runs the layers one after another, so its time is the sum of each layer's time on the card that
-runs it, plus a network round trip per remote stage. The planner tries every order of the cards and every split
-between machines, and for each it finds the cheapest contiguous assignment that fits in memory.
+runs it, plus a network round trip per remote stage. The planner tries every order of the cards (identical cards
+count once) and every split between machines, and for each it finds the cheapest contiguous assignment that fits in
+memory. When there are more orders than --max-orders, it runs a local search from the fastest-first order instead.
 """
 
 import argparse
+import copy
 import itertools
 import json
+import math
+import os
+import socket
+import statistics
 import sys
-import copy
+import time
+from fractions import Fraction
 
 GB = 1024 ** 3
 
 
+class PlanError(Exception):
+    pass
+
+
 def load(path):
-    with open(path) as f:
-        return json.load(f)
+    try:
+        with open(path, encoding="utf-8") as f:
+            rep = json.load(f)
+    except OSError as e:
+        raise PlanError(f"{path}: cannot read: {e.strerror or e}")
+    except ValueError as e:
+        raise PlanError(f"{path}: not a probe report (bad JSON: {e})")
+    validate(rep, path)
+    return rep
+
+
+OLD_PROBE = "made by an older or different probe: run --cascade-probe again with this build"
+
+
+def validate(rep, path):
+    """the fields the planner reads; a report missing one gets a clear message instead of a traceback"""
+    def need(obj, keys, where):
+        miss = [k for k in keys if not isinstance(obj, dict) or k not in obj]
+        if miss:
+            raise PlanError(f"{path}: {where} has no {', '.join(miss)}: {OLD_PROBE}")
+
+    need(rep, ["arch", "n_layer", "n_ctx", "costs", "devices", "layers", "other_weight_bytes", "model",
+               "cache_type_k", "cache_type_v"], "the report")
+    for c in rep["costs"]:
+        need(c, ["dev", "kind", "points", "kv_bytes", "compute_bytes"], "a layer cost")
+        if not c["points"]:
+            raise PlanError(f"{path}: card {c['dev']} layer kind {c['kind']} has no timing points: {OLD_PROBE}")
+        for pt in c["points"]:
+            need(pt, ["pos", "ms1"], "a timing point")
+    for d in rep["devices"]:
+        need(d, ["dev", "name", "desc", "free_with_model"], "a card")
+    for l in rep["layers"]:
+        need(l, ["il", "kind", "weight_bytes", "dev"], "a layer")
+    devs = {d["dev"] for d in rep["devices"]}
+    bad = sorted({c["dev"] for c in rep["costs"]} - devs)
+    if bad:
+        raise PlanError(f"{path}: costs for card(s) {bad} that the report does not list: {OLD_PROBE}")
+    if rep.get("vocab"):
+        need(rep["vocab"], ["n_vocab", "head_ms"], "the vocabulary entry")
+        if not rep["vocab"].get("draft"):
+            need(rep["vocab"], ["coverage", "sample_tokens"], "the vocabulary entry")
+        need(rep, ["n_ubatch"], "the report")
 
 
 def layer_cost(rep, dev, kind, at, ms_key):
@@ -122,6 +174,25 @@ class Card:
         self.name = d["name"]
         self.desc = d["desc"]
         self.cap = capacity(rep, dev)
+        self.cache = {}
+        self.sig = None
+
+    def cost(self, kind, args):
+        """(ms, (cache bytes, compute bytes)) of one layer of `kind`, or (None, None) when never probed"""
+        key = (kind, args.at, args.ms_key)
+        v = self.cache.get(key)
+        if v is None:
+            c = layer_cost(self.rep, self.dev, kind, args.at, args.ms_key)
+            v = (c, None if c is None else kind_bytes(self.rep, self.dev, kind))
+            self.cache[key] = v
+        return v
+
+    def signature(self):
+        """cards with the same signature give the same plans: same machine, model, memory and measured costs"""
+        if self.sig is None:
+            own = [{k: v for k, v in c.items() if k not in ("dev", "layer")} for c in self.rep["costs"] if c["dev"] == self.dev]
+            self.sig = (self.machine, self.desc, self.cap, json.dumps(own, sort_keys=True))
+        return self.sig
 
     def __repr__(self):
         return f"m{self.machine}:{self.name}"
@@ -149,10 +220,10 @@ def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
                 best[i + 1][j], back[i + 1][j] = best[i][j], (j, None)
             for k in range(j + 1, n + 1):
                 il = layers[k - 1]
-                c = layer_cost(card.rep, card.dev, kinds[il], args.at, args.ms_key)
+                c, kb = card.cost(kinds[il], args)
                 if c is None:
                     break
-                kv, comp = kind_bytes(card.rep, card.dev, kinds[il])
+                kv, comp = kb
                 compute = max(compute, comp)
                 mem += wbytes[il] + kv
                 extra = head_bytes if k == n else 0  # the head sits with the last layer, whichever card holds it
@@ -267,6 +338,305 @@ def ranges_re(idx):
     return "|".join(str(i) for i in sorted(idx))
 
 
+def same_model(a, pa, b, pb):
+    """two reports describe the same model file: same architecture, layers, layer kinds and layer sizes"""
+    why = None
+    if a["arch"] != b["arch"]:
+        why = f"architecture {a['arch']} and {b['arch']}"
+    elif a["n_layer"] != b["n_layer"]:
+        why = f"{a['n_layer']} and {b['n_layer']} layers"
+    else:
+        la = sorted((l["il"], l["kind"], l["weight_bytes"]) for l in a["layers"])
+        lb = sorted((l["il"], l["kind"], l["weight_bytes"]) for l in b["layers"])
+        if la != lb:
+            why = "different layer sizes (another quantization or file?)"
+    if why:
+        raise PlanError(f"the reports are for different models: {pa} and {pb} have {why}")
+
+
+def parse_cards(spec, machines, labels):
+    """--cards M=DEV[+DEV],... -> {M: {DEV, ...}}; an unknown machine or card is an error naming the ones there are"""
+    keep = {}
+    for item in spec.split(","):
+        m, eq, devs = item.partition("=")
+        if not eq or not m.strip().isdigit() or not devs:
+            raise PlanError(f"--cards: '{item}' is not M=DEV[+DEV] (M: 0 for the main machine, 1.. for the others in order)")
+        m = int(m)
+        if m >= len(machines):
+            raise PlanError(f"--cards: machine {m} is not listed: there are machines 0-{len(machines) - 1}")
+        names = [c.name for c in machines[m]]
+        bad = [d for d in devs.split("+") if d not in names]
+        if bad:
+            raise PlanError(f"--cards: machine {m} ({labels[m]}) has no card {', '.join(bad)}: it has {', '.join(names)}")
+        keep.setdefault(m, set()).update(devs.split("+"))
+    return keep
+
+
+def card_types(cards):
+    """indices of the cards grouped by signature, each group in card order"""
+    groups = {}
+    for i, c in enumerate(cards):
+        groups.setdefault(c.signature(), []).append(i)
+    return list(groups.values())
+
+
+def n_orders(cards, k=None):
+    """distinct orders of k of the cards (all when k is None), identical cards counted once"""
+    k = len(cards) if k is None else k
+    dp = {0: Fraction(1)}  # cards placed -> sum over type counts of 1 / prod(count!)
+    for g in card_types(cards):
+        nd = {}
+        for t, v in dp.items():
+            f = Fraction(1)
+            for j in range(0, min(len(g), k - t) + 1):
+                if j:
+                    f /= j
+                nd[t + j] = nd.get(t + j, 0) + v * f
+        dp = nd
+    return int(dp.get(k, 0) * math.factorial(k))
+
+
+def orders(cards, k=None):
+    """itertools.permutations(cards, k) without the orders that only swap identical cards: of each such set it keeps
+    the first, so what is left comes in the same order and names the same cards"""
+    k = len(cards) if k is None else k
+    groups = card_types(cards)
+    ptr = [0] * len(groups)
+    out, prefix = [], []
+
+    def rec():
+        if len(prefix) == k:
+            out.append(tuple(cards[i] for i in prefix))
+            return
+        for i, gi in sorted((g[ptr[gi]], gi) for gi, g in enumerate(groups) if ptr[gi] < len(g)):
+            ptr[gi] += 1
+            prefix.append(i)
+            rec()
+            prefix.pop()
+            ptr[gi] -= 1
+    rec()
+    return out
+
+
+def n_machine_orders(counts):
+    """sum over every non-empty ordered subset of the remote machines of the product of their card order counts"""
+    e = [1] + [0] * len(counts)  # elementary symmetric sums
+    for c in counts:
+        for k in range(len(counts), 0, -1):
+            e[k] += e[k - 1] * c
+    return sum(math.factorial(k) * e[k] for k in range(1, len(counts) + 1))
+
+
+def exhaustive(evaluate, main_cards, remote_cards, halves, args):
+    """every distinct order: the same plans, in the same order, as trying every permutation of the cards"""
+    plans = []
+    main_orders = orders(main_cards)
+    for order in main_orders:
+        r = evaluate((), None, order, 0)
+        if r:
+            plans.append(r)
+    if args.use_all:
+        # every machine takes layers: each non-empty group of its cards, in every order, each card at least one layer
+        remote_orders = [[p for k in range(1, len(rc) + 1) for p in orders(rc, k)] for rc in remote_cards]
+    else:
+        remote_orders = [orders(rc) for rc in remote_cards]
+    cuts = [(o, c) for o in main_orders for c in range(1, len(o))] or [(h, 1) for h in halves]
+    for nm in range(1, len(remote_cards) + 1):
+        for machines in itertools.permutations(range(len(remote_cards)), nm):
+            for card_orders in itertools.product(*(remote_orders[m] for m in machines)):
+                for order, cut in cuts:
+                    r = evaluate(machines, card_orders, order, cut)
+                    if r:
+                        plans.append(r)
+    return plans
+
+
+def local_search(evaluate, main_cards, remote_cards, halves, args):
+    """hill climbing over card orders, cuts and machine orders, from fastest-first starts; at most --max-orders tries.
+    A state is (machines, each machine's card indices in order, main card indices in order, cut); with one main card
+    the cut picks how its memory is shared between the first and the last layers."""
+    def speed(card):
+        t = [card.cost(k, args)[0] for k in {l["kind"] for l in card.rep["layers"]}]
+        return float("inf") if any(x is None for x in t) else sum(t) / max(1, len(t))
+
+    def fastest(cards):
+        return tuple(sorted(range(len(cards)), key=lambda i: (speed(cards[i]), i)))
+
+    n_main = len(main_cards)
+    seen, plans = {}, []
+
+    def score(state):
+        if state in seen:
+            return seen[state]
+        if len(seen) >= args.max_orders:
+            return None
+        machines, rords, main, cut = state
+        if n_main > 1 or not machines:
+            order = tuple(main_cards[i] for i in main)
+        else:
+            order, cut = halves[cut], 1
+        card_orders = [tuple(remote_cards[m][i] for i in ro) for m, ro in zip(machines, rords)]
+        r = evaluate(machines, card_orders, order, cut)
+        seen[state] = r[0] if r else float("inf")
+        if r:
+            plans.append(r)
+        return seen[state]
+
+    def swaps(t, cards):
+        for i in range(len(t)):
+            for j in range(i + 1, len(t)):
+                if cards[t[i]].signature() != cards[t[j]].signature():
+                    s = list(t)
+                    s[i], s[j] = s[j], s[i]
+                    yield tuple(s)
+
+    def neighbours(state):
+        machines, rords, main, cut = state
+        for s in swaps(main, main_cards):
+            yield (machines, rords, s, cut)
+        if machines:
+            hi = n_main - 1 if n_main > 1 else len(halves) - 1
+            lo = 1 if n_main > 1 else 0
+            for c in (cut - 1, cut + 1):
+                if lo <= c <= hi:
+                    yield (machines, rords, main, c)
+        for p, (m, ro) in enumerate(zip(machines, rords)):
+            rc = remote_cards[m]
+            alts = list(swaps(ro, rc))
+            if args.use_all:
+                out_of = [i for i in range(len(rc)) if i not in ro]
+                alts += [ro + (i,) for i in out_of]
+                if len(ro) > 1:
+                    alts += [ro[:q] + ro[q + 1:] for q in range(len(ro))]
+                alts += [ro[:q] + (i,) + ro[q + 1:] for q in range(len(ro)) for i in out_of]
+            for a in alts:
+                yield (machines, rords[:p] + (a,) + rords[p + 1:], main, cut)
+        for p in range(len(machines) - 1):
+            ms, rs = list(machines), list(rords)
+            ms[p], ms[p + 1], rs[p], rs[p + 1] = ms[p + 1], ms[p], rs[p + 1], rs[p]
+            yield (tuple(ms), tuple(rs), main, cut)
+        if not args.use_all:
+            for p in range(len(machines)):
+                ms, rs = machines[:p] + machines[p + 1:], rords[:p] + rords[p + 1:]
+                yield (ms, rs, main, cut if ms else 0)
+            for u in range(len(remote_cards)):
+                if u not in machines:
+                    for p in range(len(machines) + 1):
+                        yield (machines[:p] + (u,) + machines[p:], rords[:p] + (fastest(remote_cards[u]),) + rords[p:], main,
+                               cut if machines else (n_main // 2 if n_main > 1 else len(halves) // 2))
+
+    main0 = fastest(main_cards)
+    mid = n_main // 2 if n_main > 1 else len(halves) // 2
+    by_speed = sorted(range(len(remote_cards)), key=lambda m: min([speed(c) for c in remote_cards[m]] or [float("inf")]))
+    every = tuple(m for m in by_speed if remote_cards[m])
+    starts = [] if args.use_all else [((), (), main0, 0)]
+    if every:
+        starts.append((every, tuple(fastest(remote_cards[m]) for m in every), main0, mid))
+    if not args.use_all:
+        starts += [((m,), (fastest(remote_cards[m]),), main0, mid) for m in every]
+    for state in starts:
+        cur = score(state)
+        while cur is not None:
+            best, best_state = cur, None
+            for nb in neighbours(state):
+                s = score(nb)
+                if s is None:
+                    break
+                if s < best:
+                    best, best_state = s, nb
+            if best_state is None:
+                break
+            state, cur = best_state, best
+    return plans, len(seen)
+
+
+def measure_rtt(hostport, n=5, timeout=2.0):
+    """TCP connect time to HOST:PORT, n times: a connect takes one round trip (SYN, SYN-ACK). A bare connect and close
+    sends no message, so a stage server sees a client that leaves at once; a closed port answers with a reset, also
+    one round trip. Returns (fastest ms, median ms, note)"""
+    host, _, port = hostport.rpartition(":")
+    try:
+        addr = socket.getaddrinfo(host.strip("[]"), int(port), type=socket.SOCK_STREAM)[0]
+    except (OSError, ValueError) as e:
+        raise PlanError(f"--measure-net: cannot resolve {hostport}: {e}")
+    times, refused = [], False
+    for _ in range(n):
+        with socket.socket(addr[0], addr[1], addr[2]) as s:
+            s.settimeout(timeout)
+            t = time.perf_counter()
+            try:
+                s.connect(addr[4])
+            except ConnectionRefusedError:
+                refused = True
+            except OSError as e:
+                raise PlanError(f"--measure-net: {hostport} did not answer ({e}): check the address, or give --net-ms")
+            times.append((time.perf_counter() - t) * 1000.0)
+        time.sleep(0.02)
+    note = "port closed, timed the reset" if refused else "port open"
+    if statistics.median(times) > 5 * min(times) + 1.0:
+        note += "; some connects were slow (a busy stage server?): the fastest is used"
+    return min(times), statistics.median(times), note
+
+
+def link_gbps(host):
+    """nominal speed of the local network card that reaches `host` (Linux only; None when unknown, as on most VMs)"""
+    try:
+        import fcntl
+        import struct
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((host, 9))  # sends nothing: only picks the route
+            local = s.getsockname()[0]
+            for name in os.listdir("/sys/class/net"):
+                try:
+                    req = struct.pack("256s", name.encode()[:15])
+                    if socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, req)[20:24]) != local:  # SIOCGIFADDR
+                        continue
+                    with open(f"/sys/class/net/{name}/speed") as f:
+                        mbps = int(f.read().strip())
+                except (OSError, ValueError):
+                    continue
+                return mbps / 1000.0 if mbps > 0 else None
+    except (OSError, ValueError, ImportError):
+        pass
+    return None
+
+
+NET_EFFICIENCY = 0.8  # TCP payload over nominal link speed (1 GbE gave 102 MB/s)
+
+
+def row_bytes(rep):
+    """bytes of one hidden-state row on the wire: f32, or f16 with --cascade-net-f16 on"""
+    a = [str(x) for x in rep.get("args", [])]
+    yes = ("on", "1", "true", "yes")
+    f16 = any(x == "--cascade-net-f16" and i + 1 < len(a) and a[i + 1] in yes for i, x in enumerate(a))
+    f16 = f16 or any(x.startswith("--cascade-net-f16=") and x.split("=", 1)[1] in yes for x in a)
+    f16 = f16 or str(rep.get("env", {}).get("CASCADE_NET_F16", "")).lower() in yes
+    return (rep.get("n_hc") or 0) * (2 if f16 else 4)
+
+
+def measure_net(remotes, main_rep, rows, gbps_arg):
+    """per remote machine: ms per decode step for the round trip plus the rows sent there and back"""
+    out = []
+    for rep, host in remotes:
+        lo, med, note = measure_rtt(host)
+        gbps, src = gbps_arg, "--net-gbps"
+        if gbps is None:
+            gbps, src = link_gbps(host.rpartition(":")[0].strip("[]")), "this machine's network card"
+        nb = 2 * rows * row_bytes(main_rep)
+        xfer = 0.0
+        if gbps and nb:
+            xfer = nb / (gbps * NET_EFFICIENCY * 1e9 / 8) * 1000.0
+            how = f"+ {xfer:.2f} ms for {nb / 1024:.0f} KB there and back at {gbps:g} Gb/s ({src}, {NET_EFFICIENCY:.0%} of it)"
+        elif not nb:
+            how = "+ rows not counted (the report has no n_hc)"
+        else:
+            how = "+ rows not counted (link speed unknown: give --net-gbps)"
+        print(f"{host}: TCP round trip {lo:.2f} ms (median {med:.2f}, {note}) {how} = {lo + xfer:.2f} ms per step")
+        out.append(lo + xfer)
+    print()
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("reports", nargs="+", help="main.json first, then remote.json=HOST:PORT for each stage machine")
@@ -276,6 +646,12 @@ def main():
     ap.add_argument("--draft", type=int, default=2, help="MTP draft tokens per step (0: plan for 1-token steps)")
     ap.add_argument("--reserve-gb", type=float, default=0.5, help="memory left free on every card")
     ap.add_argument("--net-ms", type=float, default=2.1, help="network round trip per remote stage, ms per step")
+    ap.add_argument("--measure-net", action="store_true",
+                    help="time TCP connects to each remote HOST:PORT and use that plus the rows' transfer time instead of --net-ms")
+    ap.add_argument("--net-gbps", type=float, default=None,
+                    help="with --measure-net: link speed in Gb/s for the rows' transfer time (default: this machine's network card, if known)")
+    ap.add_argument("--max-orders", type=int, default=20000,
+                    help="card orders to try one by one; above this the planner runs a local search instead")
     ap.add_argument("--accept", type=float, default=0.75,
                     help="chance a draft token is right with the full vocabulary (for choosing the draft vocabulary)")
     ap.add_argument("--json", action="store_true", help="print the plan as JSON")
@@ -285,6 +661,13 @@ def main():
     ap.add_argument("--use-all", action="store_true", help="only layouts that give layers to every listed machine")
     ap.add_argument("--bin", default=None, help="engine binary the scripts run (default: the one each machine was probed with)")
     args = ap.parse_args()
+    try:
+        run(args)
+    except PlanError as e:
+        sys.exit(str(e))
+
+
+def run(args):
     out = sys.stdout
     if args.json:
         sys.stdout = sys.stderr  # --json: stdout carries only the JSON plan
@@ -294,15 +677,20 @@ def main():
     if args.draft > 0 and not main_rep.get("n_mtp_layers", 0):
         args.draft = 0  # no draft head: every step is one token
         args.ms_key = "ms1"
-    remotes = []
+    remotes, paths = [], [args.reports[0]]
     for r in args.reports[1:]:
         path, _, host = r.partition("=")
         remotes.append((load(path), host or "HOST:47500"))
+        paths.append(path)
+        same_model(main_rep, paths[0], remotes[-1][0], path)
+    for rep, path in zip([main_rep] + [rep for rep, _ in remotes], paths):
+        if any(args.ms_key not in pt for c in rep["costs"] for pt in c["points"]):
+            raise PlanError(f"{path}: no {args.ms_key} timings ({args.draft + 1}-token steps): {OLD_PROBE}, or plan with --draft 0")
     global CTX
     CTX = args.ctx_size
     args.at = min(args.at or main_rep["n_ctx"], CTX or main_rep["n_ctx"])
     if not main_rep["costs"]:
-        sys.exit("the probe could not time any layer of this model alone: run it whole with its normal flags")
+        raise PlanError("the probe could not time any layer of this model alone: run it whole with its normal flags")
     dropped = [host for rep, host in remotes if not rep["costs"]]
     for host in dropped:
         print(f"{host}: the probe could not time any layer there: leaving that machine out")
@@ -314,19 +702,21 @@ def main():
     for rep, host in [(main_rep, "main")] + remotes:
         for c in rep["costs"]:
             if c.get("estimated"):
-                print(f"{host}: card {c['dev']} layer kind {c['kind']}: no layer ran alone, cost estimated from layer {c['layer']}")
+                print(f"{host}: card {c['dev']} layer kind {c['kind']}: no layer ran alone, cost estimated from layer {c.get('layer', '?')}")
         if rep.get("skipped"):
             print(f"{host}: the probe skipped {', '.join(rep['skipped'])} (it stopped there)")
+    net = None  # ms per step for each remote machine; None: --net-ms for each
+    if args.measure_net and remotes:
+        net = measure_net(remotes, main_rep, args.draft + 1, args.net_gbps)
 
     n_layer = main_rep["n_layer"]
     kinds = {l["il"]: l["kind"] for l in main_rep["layers"]}
     wbytes = {l["il"]: l["weight_bytes"] for l in main_rep["layers"]}
+    if any(il not in kinds for il in range(n_layer)):
+        raise PlanError(f"{paths[0]}: the report does not list every layer: {OLD_PROBE}")
     # output head and MTP block sit with the last layers on the main machine; the MTP block also keeps a one-layer
     # cache at n_ctx. Embeddings are left out: llama.cpp keeps the token embeddings on the host.
     head_bytes = head_cost(main_rep, args.draft > 0)
-    for rep, _ in remotes:
-        if rep["n_layer"] != n_layer or rep["arch"] != main_rep["arch"]:
-            sys.exit("the reports are for different models")
 
     # layer boundaries the probe checked can be machine boundaries (older reports: any)
     split_ok = set(main_rep["split_ok"]) if "split_ok" in main_rep else None
@@ -335,61 +725,64 @@ def main():
     main_cards = [Card(0, main_rep, d["dev"]) for d in main_rep["devices"]]
     remote_cards = [[Card(m + 1, rep, d["dev"]) for d in rep["devices"]] for m, (rep, _) in enumerate(remotes)]
     if args.cards:
-        keep = {}
-        for item in args.cards.split(","):
-            m, _, devs = item.partition("=")
-            keep[int(m)] = set(devs.split("+"))
+        keep = parse_cards(args.cards, [main_cards] + remote_cards, [paths[0]] + [h for _, h in remotes])
         main_cards = [c for c in main_cards if 0 not in keep or c.name in keep[0]]
         remote_cards = [[c for c in rc if m + 1 not in keep or c.name in keep[m + 1]] for m, rc in enumerate(remote_cards)]
-        if not main_cards:
-            sys.exit("--cards leaves the main machine no card")
+    if not main_cards:
+        raise PlanError("the main machine has no card to plan on" + (" (--cards leaves it none)" if args.cards else ""))
 
-    plans = []
     all_layers = list(range(n_layer))
-    # one machine: every order of the main cards
-    for order in itertools.permutations(main_cards):
-        r = assign(list(order), all_layers, kinds, wbytes, args, head_bytes)
-        if r:
-            plans.append((r[0], r[1], []))
-    # main machine around one or more remote machines (each a middle stage): every subset and order of the remote
-    # machines, every order of each machine's cards, every cut of the main cards into a first and a last part.
-    # All cards go end to end and one assignment covers them; a remote machine that gets layers costs a round trip.
+    halves = shared_main_card(main_cards[0]) if len(main_cards) == 1 else None
+
+    def evaluate(machines, card_orders, order, cut):
+        """the plan for one order of the cards, or None; no machines: the main machine alone"""
+        if not machines:
+            r = assign(list(order), all_layers, kinds, wbytes, args, head_bytes)
+            return (r[0], r[1], []) if r else None
+        nm = len(machines)
+        middle = [c for co in card_orders for c in co]
+        cards = list(order[:cut]) + middle + list(order[cut:])
+        # the first and last cards are main-machine cards and must hold layers: the main machine
+        # takes the tokens and makes the logits (every order and cut is tried, so nothing is lost)
+        must = {0, len(cards) - 1} | (set(range(cut, cut + len(middle))) if args.use_all else set())
+        r = assign(cards, all_layers, kinds, wbytes, args, head_bytes, must)
+        if not r:
+            return None
+        ms, layout = r
+        if layout[0][0].machine != 0 or layout[-1][0].machine != 0:
+            return None  # the first and last stages take the tokens and make the logits: main machine only
+        used = [m for m in machines if any(c.machine == m + 1 for c, _, _ in layout)]
+        if len(used) != nm:
+            return None  # a machine left empty is the smaller subset, planned on its own
+        spans = []
+        for m in used:
+            own = [(a, b) for c, a, b in layout if c.machine == m + 1]
+            spans.append((m, own[0][0], own[-1][1] + 1))
+        if split_ok is not None and any(x not in split_ok for _, a, b in spans for x in (a, b)):
+            return None  # the probe found the model cannot be split at one of these boundaries
+        return (ms + (args.net_ms * nm if net is None else sum(net[m] for m in machines)), layout, spans)
+
+    # one machine: every order of the main cards. Then the main machine around one or more remote machines (each a
+    # middle stage): every subset and order of the remote machines, every order of each machine's cards, every cut of
+    # the main cards into a first and a last part. All cards go end to end and one assignment covers them; a remote
+    # machine that gets layers costs a round trip. Orders that only swap identical cards are tried once.
+    n_main = n_orders(main_cards)
+    n_cuts = n_main * (len(main_cards) - 1) if len(main_cards) > 1 else len(halves)
     if args.use_all:
-        # every machine takes layers: each non-empty group of its cards, in every order, each card at least one layer
-        remote_orders = [[p for k in range(1, len(rc) + 1) for p in itertools.permutations(rc, k)] for rc in remote_cards]
+        r_counts = [sum(n_orders(rc, k) for k in range(1, len(rc) + 1)) for rc in remote_cards]
     else:
-        remote_orders = [list(itertools.permutations(rc)) for rc in remote_cards]
-    for nm in range(1, len(remote_cards) + 1):
-        for machines in itertools.permutations(range(len(remote_cards)), nm):
-            for card_orders in itertools.product(*(remote_orders[m] for m in machines)):
-                middle = [c for co in card_orders for c in co]
-                for order, cut in [(o, c) for o in itertools.permutations(main_cards) for c in range(1, len(o))] or \
-                        [(halves, 1) for halves in shared_main_card(main_cards[0])]:
-                    if True:
-                        cards = list(order[:cut]) + middle + list(order[cut:])
-                        # the first and last cards are main-machine cards and must hold layers: the main machine
-                        # takes the tokens and makes the logits (every order and cut is tried, so nothing is lost)
-                        must = {0, len(cards) - 1} | (set(range(cut, cut + len(middle))) if args.use_all else set())
-                        r = assign(cards, all_layers, kinds, wbytes, args, head_bytes, must)
-                        if not r:
-                            continue
-                        ms, layout = r
-                        if layout[0][0].machine != 0 or layout[-1][0].machine != 0:
-                            continue  # the first and last stages take the tokens and make the logits: main machine only
-                        used = [m for m in machines if any(c.machine == m + 1 for c, _, _ in layout)]
-                        if len(used) != nm:
-                            continue  # a machine left empty is the smaller subset, planned on its own
-                        spans = []
-                        for m in used:
-                            own = [(a, b) for c, a, b in layout if c.machine == m + 1]
-                            spans.append((m, own[0][0], own[-1][1] + 1))
-                        if split_ok is not None and any(x not in split_ok for _, a, b in spans for x in (a, b)):
-                            continue  # the probe found the model cannot be split at one of these boundaries
-                        plans.append((ms + args.net_ms * nm, layout, spans))
+        r_counts = [n_orders(rc) for rc in remote_cards]
+    total = n_main + n_cuts * n_machine_orders(r_counts)
+    if total <= args.max_orders:
+        plans = exhaustive(evaluate, main_cards, remote_cards, halves, args)
+    else:
+        plans, tried = local_search(evaluate, main_cards, remote_cards, halves, args)
+        print(f"{total} card orders is more than --max-orders {args.max_orders}: tried {tried} with a local search from "
+              f"the fastest-first order, so a better layout may exist (raise --max-orders to try them all)\n")
     if args.use_all:
         plans = [p for p in plans if len(p[2]) == len(remote_cards)]
     if not plans:
-        sys.exit("no layout fits: lower --ctx-size, use a smaller cache type, or add a machine")
+        raise PlanError("no layout fits: lower --ctx-size, use a smaller cache type, or add a machine")
     plans.sort(key=lambda p: p[0])
     # identical cards make identical layouts: keep the first of each (by card model and layer ranges)
     seen, uniq = set(), []
@@ -420,25 +813,19 @@ def main():
 
     main_cmd = [binary(main_rep)] + machine_args(main_rep, fallback(main_rep))
     main_names = {c.name for c, _, _ in layout if c.machine == 0}
+    main_layers = gpu_layers(0)
     if len(main_names) == 1 and sum(1 for c, _, _ in layout if c.machine == 0) > 1:
-        # one card holds the first and the last layers: --device puts every main layer there
-        args_wo = []
-        i = 1
-        while i < len(main_cmd):
-            if main_cmd[i] in ("--device", "-dev"):
-                i += 2
-                continue
-            args_wo.append(main_cmd[i])
-            i += 1
-        main_cmd = [main_cmd[0]] + args_wo + ["--device", next(iter(main_names))]
+        # one card holds the first and the last layers: a card is listed once, so it gets the whole range; the
+        # --cascade-skip-tensors and -ot CPU rules below come first and keep the remote layers off it
+        main_layers = f"{next(iter(main_names))}=0-{n_layer - 1}"
 
     def gpu_layers_main():
-        return [] if "--device" in main_cmd[-2:] else ["--cascade-gpu-layers", gpu_layers(0)]
+        return ["--cascade-gpu-layers", main_layers]
     print("\nflags:")
     stage_base = {}
     main_name = "main.cmd" if is_windows(main_rep) else "main.sh"
     if not split:
-        print(f"  main:   --cascade-gpu-layers {gpu_layers(0)}")
+        print(f"  main:   --cascade-gpu-layers {main_layers}")
         scripts[main_name] = (machine_env(main_rep), main_cmd + gpu_layers_main())
     else:
         bounds = sorted({x for _, a, b in split for x in (a, b)})
@@ -448,7 +835,7 @@ def main():
         remote_set = set(il for _, a, b in split for il in range(a, b))
         print(f"  main:   --cascade-split {','.join(map(str, bounds))} "
               f"--cascade-remote {','.join(f'{stage_of[m]}={remotes[m][1]}' for m, _, _ in split)} \\")
-        print(f"          --cascade-gpu-layers {gpu_layers(0)} \\")
+        print(f"          --cascade-gpu-layers {main_layers} \\")
         print(f"          --cascade-skip-tensors '^blk\\.({ranges_re(remote_set)})\\.' -ot 'blk\\.({ranges_re(remote_set)})\\.=CPU'")
         scripts[main_name] = (machine_env(main_rep), main_cmd + [
             "--cascade-split", ",".join(map(str, bounds)),
@@ -521,6 +908,8 @@ def main():
         out.write(json.dumps({"ms": ms, "at": args.at, "split": split,
                               "layout": [[c.machine, c.name, a, b] for c, a, b in layout],
                               "main": {"args": scripts[main_name][1][len(main_cmd):]}, "stages": stages}) + "\n")
+
+
 
 
 if __name__ == "__main__":

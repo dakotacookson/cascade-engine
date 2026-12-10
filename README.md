@@ -530,6 +530,29 @@ It prints the layout, the flags, its next best layouts and the draft vocabulary,
 stage script per machine (`.cmd` for a Windows machine) with your flags and the planned layout. Start the stage
 scripts, then `main.sh`. If the best layout uses only some machines, it says so and writes only their scripts.
 
+The server has no built-in layout: the tuner is how you get one. Its scripts always place the layers explicitly with
+`--cascade-gpu-layers`, also for one machine and for one card.
+
+It tries every order of the cards (identical cards, same model and same measured costs and memory, count once) and
+every split between machines. Past `--max-orders` orders (20,000; many cards on several machines) it runs a local
+search from the fastest-first order instead and says so: the layout is good but may not be the best.
+
+**Network.** Each machine that takes layers costs one round trip per decode step, plus the hidden-state rows sent
+there and back: `draft + 1` rows of `n_hc` floats (32 KB for Qwen4-35B). The tuner assumes `--net-ms 2.1`, measured
+on 1 GbE with Qwen4 and 3-token steps. `--measure-net` measures it instead: it times plain TCP connects to each
+`HOST:PORT` (a connect and close, no message, so a running stage server is not disturbed; best done before the stage
+starts or while it is idle) and adds the rows' transfer time at `--net-gbps` (default: the speed of this machine's
+network card, read on Linux; without either only the round trip counts). It prints what it measured. To set
+`--net-ms` yourself: round trip + 2 x rows x row size / link speed (TCP gets about 80% of the link).
+
+| Link | Qwen4-35B, 3 rows of 32 KB | 2-4B model, 1 row of 8-10 KB |
+|:---|---:|---:|
+| 10 GbE | ~0.4 ms (estimate) | ~0.2 ms (estimate) |
+| 1 GbE | **2.1 ms** (measured) | **0.55 ms** (measured) |
+| Wi-Fi (~300 Mb/s, 2-5 ms round trip) | ~8-12 ms (estimate) | ~3-6 ms (estimate) |
+
+A remote machine is only chosen when the layers it takes save more than its network cost per step (or with `--use-all`).
+
 The probe takes from under a minute (2B models) to about 7 minutes (Qwen4-35B, 40 layers). If a step crashes, the
 probe runs again without it and the report lists it under `skipped`; the tuner plans around missing data and says
 where it estimated.
@@ -677,7 +700,12 @@ and `--p100-*` flags do nothing on other backends.
 | `--at N` | the probe's `--ctx-size` | cache fill to plan for |
 | `--draft N` | 2 (0 when the model has no MTP head) | draft tokens per step |
 | `--reserve-gb G` | 0.5 | memory left free on every card |
-| `--net-ms MS` | 2.1 | network round trip per remote stage per step |
+| `--net-ms MS` | 2.1 | network cost per remote stage per step: round trip plus rows sent (see [2b](#2b-let-the-tuner-pick-the-layout)) |
+| `--measure-net` | | measure each remote `HOST:PORT` with TCP connects and use that, plus the rows' transfer time, instead of `--net-ms` |
+| `--net-gbps G` | this machine's network card (Linux) | with `--measure-net`: link speed for the rows' transfer time |
+| `--max-orders N` | 20000 | card orders tried one by one; above this a local search runs instead |
+| `--ctx-size N` | the probe's | context the server will run with; the cache is scaled to it |
+| `--cards M=DEV[+DEV],...` | every card | only these cards (`M`: 0 for the main machine, 1.. for the others in order) |
 | `--accept P` | 0.75 | draft acceptance assumed when choosing the draft vocabulary, only for probe reports that did not measure it |
 | `--use-all` | | only layouts that give layers to every listed machine |
 | `--scripts DIR` | | write `main.sh` (or `.cmd`) and one stage script per machine |
