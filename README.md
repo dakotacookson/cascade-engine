@@ -28,8 +28,11 @@ Created by **Dakota Cookson**
 <br>
 
 > [!TIP]
-> **Drop-in replacement for `llama-server`.** Same flags, same OpenAI-compatible API, same `/health`. Point your
-> launcher at a different binary and keep everything else. In the Llama RPC Farm that is one line of config.
+> **Drop-in replacement for `llama-server`'s chat API.** Same flags, same OpenAI-compatible
+> `/v1/chat/completions` (streaming, tools, structured output, every sampling option), same `/health`, `/models` and
+> `/props`, and `--parallel N` for several requests at once. Point your launcher at a different binary and keep
+> everything else. In the Llama RPC Farm that is one line of config. Not served: embeddings, reranking and
+> images or audio; use stock `llama-server` for those.
 
 <br>
 
@@ -470,7 +473,7 @@ the P100 to the RTX 50 series, and the CPU code picks the best variant for the p
 To build it yourself:
 
 ```bash
-git clone git@github.com:dakotacookson/cascade-engine.git
+git clone https://github.com/dakotacookson/cascade-engine.git
 cd cascade-engine
 git checkout staging
 
@@ -502,8 +505,10 @@ build/bin/llama-cascade-server \
   --device CUDA0,CUDA1,CUDA2 --host 127.0.0.1 --port 8080
 ```
 
-On three GPUs the layer split is chosen for you (15,13,14 with q8_0; 17,13,12 with q4_0). `-ts`, `--cascade-ts`
-or `--cascade-gpu-layers` overrides it. Every cascade setting is a flag like the ones above: see [Settings](#settings).
+Without a layout flag, llama.cpp splits the layers by free memory, which is rarely the fastest split. For a
+measured layout, run the tuner ([2b](#2b-let-the-tuner-pick-the-layout)): its launch script passes
+`--cascade-gpu-layers` with the layout it picked. `-ts` and `--cascade-ts` work too. Every cascade setting is a flag
+like the ones above: see [Settings](#settings).
 
 ### 2b. Let the tuner pick the layout
 
@@ -599,7 +604,7 @@ On/off flags take `on` or `off`.
 |:---|:---|:---|
 | **Layout** | | |
 | `--cascade-gpu-layers DEV=A-B,...` | | layers per card (`CUDA0`, `ROCm1`, `Vulkan0`, ... as `--list-devices` shows them), any card order; writes the matching `--device`, `-ot` and `--tensor-split` |
-| `--cascade-ts A,B,C` | 15,13,14 on Qwen4 with 3 cards | tensor split when `-ts` is not given |
+| `--cascade-ts A,B,C` | | tensor split when `-ts` is not given (the tuner's `--cascade-gpu-layers` is the measured way) |
 | `--cascade-split B1,B2,...` | | stage boundaries in layers |
 | `--cascade-remote I=HOST:PORT,...` | | stages run by another machine |
 | `--cascade-remote-wait SEC` | 900 | how long to wait for a remote stage at start |
@@ -681,6 +686,31 @@ and `--p100-*` flags do nothing on other backends.
 
 ---
 
+## Compatibility
+
+**Hardware.** Tested on NVIDIA cards with CUDA: RTX 40, 30 and 20 series, GTX 10 and the Tesla P100, on Linux and
+Windows 11. Release archives are built for Linux and Windows, CUDA 12.8 or CPU only. Other llama.cpp backends
+(ROCm, Vulkan, Metal) build from source and run Cascade's stages, but its fast paths (GPU top-k, the sparse attention
+kernels, card-to-card handoff) are CUDA code and have not been tested elsewhere; the handoff falls back to the host
+on a backend without device events.
+
+**Models.** Qwen4, Qwen3, Qwen3.5 and Qwen3.5-MoE have stage code of their own. Any other model is split from its
+whole graph at the layer boundaries; the probe checks which boundaries give the same output as the whole model, and
+a model that cannot be split at the card boundaries runs as one stage with a warning. Measured so far: Qwen4-35B,
+Qwen3.8-27B, Qwen3.5-4B, LFM3-2B and Gemma 2 2B. MTP drafting needs a model with an MTP head.
+
+**Requests.** Plain requests (temperature, top-k up to 64, top-p, min-p, seed) take the fast path: the last card
+returns its 64 best candidates and sampling follows llama.cpp's default order. A request that needs more (a grammar
+or JSON schema, tool-call grammars, penalties, `logit_bias`, DRY, XTC, mirostat, top-k off or above 64) gets full
+logits and llama.cpp's own sampler for that request, without MTP drafts: the same output as stock, at stock-like
+speed. `--parallel N` serves N requests at once: one decode step covers every active request, and long prompts are
+read in chunks between steps so they do not stall the others.
+
+**Known gaps.** The dense Qwen3.8-27B decodes 7% slower than stock at 32K (draft acceptance; next on the list).
+Embeddings, reranking and image or audio input are not served.
+
+---
+
 ## The rig
 
 Mostly older gaming hardware in a home lab.
@@ -716,7 +746,9 @@ Mostly older gaming hardware in a home lab.
 - [x] Windows stage server (Winbox)
 - [x] GPU handoff between local stages, draft top-k on the GPU: 92.1 t/s at 253K
 - [ ] Draft acceptance on the dense 27B (7% behind stock at 32K)
-- [ ] Tuner: pick the main machine, measure the network
+- [x] Tuner: measured network round trip (`--measure-net`), search over card types
+- [x] Structured output, every sampling option, `--parallel N` slots
+- [ ] Tuner: pick the main machine
 - [x] Stock tensor parallel measured: 31-36% slower than layer split on this rig (no P2P, x1/x2 links)
 - [ ] MoE expert kernels and prompt reading on the P100
 - [ ] 512K on one box with q4_0
