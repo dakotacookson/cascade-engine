@@ -5,7 +5,7 @@
 //   CASCADE_STAGE_LISTEN=host:port  default 0.0.0.0:47500
 //   CASCADE_STAGE_RS=2              recurrent-state snapshots for rollback, the engine's max(MTP drafts, 2)
 // One engine connection at a time; a new connection starts from an empty cache, and the engine's hello may resize
-// the window (the context is rebuilt, the model stays loaded).
+// the window or ask for more sequences (the engine's --parallel slots; the context is rebuilt, the model stays loaded).
 
 #include "cascade-args.h"
 #include "cascade-core.h"
@@ -144,10 +144,11 @@ struct stage_host {
     size_t max_states = 64;
     std::vector<float> rows;
     int32_t sticky = 0; // the failure of a request that had no reply
+    bool kv_unified_1 = false; // the flags' kv_unified, used with one sequence
 
-    uint64_t save_state() {
-        std::vector<uint8_t> b(llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-        b.resize(llama_state_seq_get_data_ext(ctx, b.data(), b.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    uint64_t save_state(llama_seq_id seq) {
+        std::vector<uint8_t> b(llama_state_seq_get_size_ext(ctx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        b.resize(llama_state_seq_get_data_ext(ctx, b.data(), b.size(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
         const uint64_t id = next_id++;
         states[id] = std::move(b);
         while (states.size() > max_states) {
@@ -156,27 +157,35 @@ struct stage_host {
         return id;
     }
 
-    // a new window: the old context goes first so both never hold memory at once
-    bool resize(uint32_t n_ctx) {
-        if (ctx && llama_n_ctx(ctx) == n_ctx) {
+    // a new window or sequence count: the old context goes first so both never hold memory at once
+    bool resize(uint32_t n_ctx, uint32_t n_seq) {
+        if (n_ctx == 0) {
+            n_ctx = ctx ? llama_n_ctx(ctx) : cp.n_ctx;
+        }
+        if (ctx && llama_n_ctx(ctx) == n_ctx && cp.n_seq_max == n_seq) {
             return true;
         }
         const uint32_t old = ctx ? llama_n_ctx(ctx) : cp.n_ctx;
+        const uint32_t old_seq = cp.n_seq_max;
         if (ctx) {
             llama_free(ctx);
             ctx = nullptr;
         }
         states.clear();
         const auto t0 = clk::now();
-        cp.n_ctx = n_ctx;
+        cp.n_ctx      = n_ctx;
+        cp.n_seq_max  = n_seq;
+        cp.kv_unified = n_seq > 1 ? true : kv_unified_1;
         ctx = llama_init_from_model(model, cp);
         if (!ctx) {
-            LOG_ERR("cascade-stage: no context with n_ctx %u, back to %u\n", n_ctx, old);
-            cp.n_ctx = old;
+            LOG_ERR("cascade-stage: no context with n_ctx %u and %u sequences, back to %u and %u\n", n_ctx, n_seq, old, old_seq);
+            cp.n_ctx      = old;
+            cp.n_seq_max  = old_seq;
+            cp.kv_unified = old_seq > 1 ? true : kv_unified_1;
             ctx = llama_init_from_model(model, cp);
             return false;
         }
-        LOG_INF("cascade-stage: context rebuilt for n_ctx %u in %.1f s\n", llama_n_ctx(ctx), ms_since(t0)/1000.0);
+        LOG_INF("cascade-stage: context rebuilt for n_ctx %u, %u sequences in %.1f s\n", llama_n_ctx(ctx), n_seq, ms_since(t0)/1000.0);
         return true;
     }
 
@@ -184,7 +193,8 @@ struct stage_host {
         const cnet::req_hdr & h = q.h;
         const uint32_t n = h.n;
         const bool f16 = h.flags & cnet::F_ROWS_F16;
-        const size_t tok_bytes = (size_t) n*sizeof(llama_token);
+        const bool multi = h.flags & cnet::F_MULTI;
+        const size_t tok_bytes = (size_t) n*sizeof(llama_token)*(multi ? 3 : 1);
         if (h.bytes < tok_bytes) {
             return 1;
         }
@@ -192,9 +202,13 @@ struct stage_host {
             return 6;
         }
         const llama_token * toks = (const llama_token *) q.in.data();
+        const int32_t * pos  = multi ? (const int32_t *) q.in.data() + n : nullptr;
+        const int32_t * seqs = multi ? (const int32_t *) q.in.data() + 2*n : nullptr;
+        const llama_seq_id seq = cnet::flags_seq(h.flags);
         const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
         for (uint32_t i = 0; i < n; ++i) {
-            if (toks[i] < 0 || toks[i] >= n_vocab) {
+            const llama_seq_id si = multi ? seqs[i] : seq;
+            if (toks[i] < 0 || toks[i] >= n_vocab || si < 0 || si >= (llama_seq_id) cp.n_seq_max || (multi && pos[i] < 0)) {
                 return 7;
             }
         }
@@ -204,7 +218,7 @@ struct stage_host {
         }
         common_batch batch(ctx);
         for (uint32_t i = 0; i < n; ++i) {
-            batch.add(toks[i], h.a + (llama_pos) i, 0, false);
+            batch.add(toks[i], multi ? pos[i] : h.a + (llama_pos) i, multi ? seqs[i] : seq, false);
         }
         if (il_begin > 0) {
             llama_cascade_set_hc(ctx, rows.data(), (int32_t) n);
@@ -219,8 +233,8 @@ struct stage_host {
             return 4;
         }
         cnet::pack_rows(o, (size_t) n*n_hc, f16, body);
-        if (h.flags & cnet::F_SNAP) {
-            const uint64_t id = save_state();
+        if ((h.flags & cnet::F_SNAP) && !multi) {
+            const uint64_t id = save_state(seq);
             const size_t at = body.size();
             body.resize(at + 8);
             memcpy(body.data() + at, &id, 8);
@@ -234,29 +248,44 @@ struct stage_host {
         const auto t0 = clk::now();
         reply_msg m;
         int32_t status = 0;
-        switch (q.h.op) {
+        const llama_seq_id seq = cnet::flags_seq(q.h.flags);
+        if (q.h.op != cnet::OP_HELLO && q.h.op != cnet::OP_DECODE && seq >= (llama_seq_id) cp.n_seq_max) {
+            status = 8;
+        } else switch (q.h.op) {
             case cnet::OP_HELLO: {
-                if (q.h.a > 0 && ((uint32_t) q.h.a > llama_model_n_ctx_train(model) || !resize((uint32_t) q.h.a))) {
+                uint32_t hello[2] = { 0, 1 };
+                if (q.h.bytes == sizeof(hello)) {
+                    memcpy(hello, q.in.data(), sizeof(hello));
+                }
+                if (hello[0] != cnet::PROTO_VERSION) {
+                    LOG_ERR("cascade-stage: the engine speaks protocol %u, this build %u: run the same build on both sides\n",
+                            hello[0], cnet::PROTO_VERSION);
+                    status = 10;
+                } else if (hello[1] < 1 || hello[1] > 256 || (q.h.a > 0 && (uint32_t) q.h.a > llama_model_n_ctx_train(model)) ||
+                           !resize(q.h.a > 0 ? (uint32_t) q.h.a : 0, hello[1])) {
                     status = 5;
                 }
-                int32_t v[4] = { n_hc, il_begin, il_end, (int32_t) llama_n_ctx(ctx) };
+                int32_t v[5] = { n_hc, il_begin, il_end, (int32_t) llama_n_ctx(ctx), (int32_t) cnet::PROTO_VERSION };
                 m.body.assign((uint8_t *) v, (uint8_t *) v + sizeof(v));
             } break;
             case cnet::OP_DECODE:
                 status = decode(q, m.body, m.r.n);
                 break;
             case cnet::OP_SEQ_RM:
-                status = llama_memory_seq_rm(llama_get_memory(ctx), 0, q.h.a, -1) ? 0 : 1;
+                status = llama_memory_seq_rm(llama_get_memory(ctx), seq, q.h.a, -1) ? 0 : 1;
                 break;
             case cnet::OP_KV_RM:
-                status = llama_cascade_kv_rm(ctx, 0, q.h.a) ? 0 : 1;
+                status = llama_cascade_kv_rm(ctx, seq, q.h.a) ? 0 : 1;
+                break;
+            case cnet::OP_SEQ_CLEAR:
+                status = llama_memory_seq_rm(llama_get_memory(ctx), seq, -1, -1) ? 0 : 1;
                 break;
             case cnet::OP_CLEAR:
                 llama_memory_clear(llama_get_memory(ctx), true);
                 states.clear();
                 break;
             case cnet::OP_STATE_GET: {
-                const uint64_t id = save_state();
+                const uint64_t id = save_state(seq);
                 m.body.assign((uint8_t *) &id, (uint8_t *) &id + 8);
             } break;
             case cnet::OP_STATE_SET: {
@@ -266,7 +295,7 @@ struct stage_host {
                 }
                 auto it = states.find(id);
                 const bool set = it != states.end() &&
-                    llama_state_seq_set_data_ext(ctx, it->second.data(), it->second.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == it->second.size();
+                    llama_state_seq_set_data_ext(ctx, it->second.data(), it->second.size(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == it->second.size();
                 status = set ? 0 : 1;
             } break;
             case cnet::OP_BYE:
@@ -300,7 +329,7 @@ struct stage_host {
 
     // the next request is read while this one computes, the last reply is sent meanwhile too
     void serve(int fd) {
-        const uint64_t max_req_bytes = (uint64_t) llama_n_batch(ctx)*(sizeof(llama_token) + (uint64_t) n_hc*sizeof(float)) + 64;
+        const uint64_t max_req_bytes = (uint64_t) llama_n_batch(ctx)*(3*sizeof(llama_token) + (uint64_t) n_hc*sizeof(float)) + 64;
         bqueue<request> requests;
         bqueue<reply_msg> replies;
         std::thread reader([&] {
@@ -385,6 +414,7 @@ int cascade_stage_main(int argc, char ** argv) {
     sh.model = model;
     sh.cp = common_context_params_to_llama(params);
     sh.cp.n_seq_max        = 1;
+    sh.kv_unified_1        = sh.cp.kv_unified;
     sh.cp.cascade_il_begin = sh.il_begin;
     sh.cp.cascade_il_end   = sh.il_end;
     sh.cp.cascade_out_topk = 0;

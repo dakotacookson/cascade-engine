@@ -44,6 +44,7 @@ typedef SSIZE_T ssize_t;
 #include <mutex>
 #include <thread>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -65,15 +66,22 @@ static void net_init() {}
 static void close_socket(int fd) { ::close(fd); }
 #endif
 
+// both sides must speak the same version: HELLO carries it, a mismatch is refused
+static const uint32_t PROTO_VERSION = 2;
+
 enum op : uint32_t {
-    OP_HELLO     = 1, // a = wanted n_ctx (0 = keep; the stage rebuilds its context to fit); reply: i32 n_hc, i32 il_begin, i32 il_end, u32 n_ctx
-    OP_DECODE    = 2, // a = pos0, n = tokens; payload: n i32 ids, then n*n_hc stream rows; reply: n*n_hc rows
+    OP_HELLO     = 1, // a = wanted n_ctx (0 = keep; the stage rebuilds its context to fit); payload: u32 version, u32 sequences;
+                      // reply: i32 n_hc, i32 il_begin, i32 il_end, u32 n_ctx, u32 version
+    OP_DECODE    = 2, // a = pos0, n = tokens; payload: n i32 ids, then n*n_hc stream rows; reply: n*n_hc rows.
+                      // F_MULTI: payload n i32 ids, n i32 positions, n i32 sequences, then the rows (one ubatch: the
+                      // sequences in increasing order, the same count each)
     OP_SEQ_RM    = 3, // a = p0: drop positions [p0, end)
     OP_KV_RM     = 4, // a = p0: llama_cascade_kv_rm
     OP_CLEAR     = 5,
     OP_STATE_GET = 6, // reply: u64 handle of the saved partial sequence state
     OP_STATE_SET = 7, // payload: u64 handle
     OP_BYE       = 8,
+    OP_SEQ_CLEAR = 9, // drop the whole sequence
 };
 
 // flags in the request header
@@ -81,7 +89,12 @@ enum : uint32_t {
     F_ROWS_F16 = 1, // stream rows travel as f16 both ways (not bit-exact, opt-in)
     F_NOREPLY  = 2, // no reply on success; a failure is reported by the next reply
     F_SNAP     = 4, // DECODE: save the partial state after the decode, the reply ends with its u64 handle
+    F_MULTI    = 8, // DECODE: tokens of several sequences, each with its own position
 };
+
+// the sequence id of a request travels in the high 16 bits of its flags
+static inline uint32_t seq_flags(int32_t seq) { return (uint32_t) seq << 16; }
+static inline int32_t  flags_seq(uint32_t flags) { return (int32_t) (flags >> 16); }
 
 #pragma pack(push, 1)
 struct req_hdr {
@@ -312,6 +325,7 @@ struct remote_stage {
     int fd = -1;
     int32_t n_hc = 0, il_begin = 0, il_end = 0;
     uint32_t n_ctx = 0;
+    uint32_t n_seq = 1;
     bool f16 = false;
     std::vector<float> rows;     // the last DECODE reply
     std::vector<uint8_t> wire;   // scratch of the receiving side
@@ -342,14 +356,14 @@ struct remote_stage {
         return r.bytes == 0 || recv_all(fd, wire.data(), r.bytes);
     }
 
-    bool call(uint32_t op, int32_t a, uint32_t n, const void * p1, size_t b1, const void * p2, size_t b2, rep_hdr & r) {
-        req_hdr h{op, a, n, f16 ? F_ROWS_F16 : 0u, (uint64_t) (b1 + b2)};
+    bool call(uint32_t op, int32_t a, uint32_t n, const void * p1, size_t b1, const void * p2, size_t b2, rep_hdr & r, int32_t seq = 0) {
+        req_hdr h{op, a, n, (f16 ? F_ROWS_F16 : 0u) | seq_flags(seq), (uint64_t) (b1 + b2)};
         return send_v(fd, &h, sizeof(h), p1, b1, p2, b2) && recv_reply(r);
     }
 
     // the stage server may still be loading: retry for wait_s seconds. n_ctx_want > 0 asks the stage to resize its
-    // context to that window
-    bool connect(const std::string & addr, uint32_t n_ctx_want = 0, int wait_s = 0) {
+    // context to that window; n_seq_want sequences (the engine's slots)
+    bool connect(const std::string & addr, uint32_t n_ctx_want = 0, int wait_s = 0, uint32_t n_seq_want = 1) {
         const auto t0 = std::chrono::steady_clock::now();
         for (;;) {
             fd = dial(addr);
@@ -362,26 +376,40 @@ struct remote_stage {
             return false;
         }
         rep_hdr r{};
-        if (!call(OP_HELLO, (int32_t) n_ctx_want, 0, nullptr, 0, nullptr, 0, r) || r.status != 0 || wire.size() != 16) {
+        const uint32_t hello[2] = { PROTO_VERSION, n_seq_want };
+        if (!call(OP_HELLO, (int32_t) n_ctx_want, 0, hello, sizeof(hello), nullptr, 0, r)) {
+            return false;
+        }
+        uint32_t version = 0;
+        if (wire.size() == 20) {
+            memcpy(&version, wire.data() + 16, 4);
+        }
+        if (version != PROTO_VERSION) {
+            fprintf(stderr, "cascade: the stage server at %s speaks protocol %u, this build %u: run the same build on both sides\n",
+                    addr.c_str(), version, PROTO_VERSION);
+            return false;
+        }
+        if (r.status != 0) {
             return false;
         }
         memcpy(&n_hc, wire.data(), 4);
         memcpy(&il_begin, wire.data() + 4, 4);
         memcpy(&il_end, wire.data() + 8, 4);
         memcpy(&n_ctx, wire.data() + 12, 4);
+        n_seq = n_seq_want;
         return true;
     }
 
     // streaming: the request of a chunk goes out now, its reply is read later by recv_decode (in order); the two
     // may run on different threads, nothing else may use the connection meanwhile
-    bool send_decode(const llama_token * toks, llama_pos pos0, int n, const float * hc, bool want_snap) {
+    bool send_decode(const llama_token * toks, llama_pos pos0, int n, const float * hc, bool want_snap, int32_t seq = 0) {
         pack_rows(hc, (size_t) n*n_hc, f16, out);
         {
             std::lock_guard<std::mutex> lk(snaps_mtx);
             snaps.push_back(want_snap);
         }
         const size_t tb = (size_t) n*sizeof(llama_token);
-        req_hdr h{OP_DECODE, pos0, (uint32_t) n, (f16 ? F_ROWS_F16 : 0u) | (want_snap ? F_SNAP : 0u), (uint64_t) (tb + out.size())};
+        req_hdr h{OP_DECODE, pos0, (uint32_t) n, (f16 ? F_ROWS_F16 : 0u) | (want_snap ? F_SNAP : 0u) | seq_flags(seq), (uint64_t) (tb + out.size())};
         return send_v(fd, &h, sizeof(h), toks, tb, out.data(), out.size());
     }
 
@@ -413,39 +441,57 @@ struct remote_stage {
     }
 
     // n tokens from pos0 with their input rows; the output rows land in `rows`
-    bool decode(const llama_token * toks, llama_pos pos0, int n, const float * hc) {
-        return send_decode(toks, pos0, n, hc, false) && recv_decode(n);
+    bool decode(const llama_token * toks, llama_pos pos0, int n, const float * hc, int32_t seq = 0) {
+        return send_decode(toks, pos0, n, hc, false, seq) && recv_decode(n);
     }
 
-    bool simple(uint32_t op, int32_t a) {
+    // tokens of several sequences in one batch, each with its own position
+    bool decode_multi(const llama_token * toks, const llama_pos * pos, const int32_t * seqs, int n, const float * hc) {
+        pack_rows(hc, (size_t) n*n_hc, f16, out);
+        {
+            std::lock_guard<std::mutex> lk(snaps_mtx);
+            snaps.push_back(false);
+        }
+        std::vector<int32_t> meta((size_t) 3*n);
+        for (int i = 0; i < n; ++i) {
+            meta[i]       = toks[i];
+            meta[n + i]   = pos[i];
+            meta[2*n + i] = seqs[i];
+        }
+        const size_t mb = meta.size()*sizeof(int32_t);
+        req_hdr h{OP_DECODE, 0, (uint32_t) n, (f16 ? F_ROWS_F16 : 0u) | F_MULTI, (uint64_t) (mb + out.size())};
+        return send_v(fd, &h, sizeof(h), meta.data(), mb, out.data(), out.size()) && recv_decode(n);
+    }
+
+    bool simple(uint32_t op, int32_t a, int32_t seq = 0) {
         rep_hdr r{};
-        return call(op, a, 0, nullptr, 0, nullptr, 0, r) && r.status == 0;
+        return call(op, a, 0, nullptr, 0, nullptr, 0, r, seq) && r.status == 0;
     }
 
     // no wait for the reply: a failure shows up as the status of the next reply
-    bool post(uint32_t op, int32_t a) {
-        req_hdr h{op, a, 0, F_NOREPLY, 0};
+    bool post(uint32_t op, int32_t a, int32_t seq = 0) {
+        req_hdr h{op, a, 0, F_NOREPLY | seq_flags(seq), 0};
         return send_v(fd, &h, sizeof(h));
     }
 
     // the remote keeps the state, the engine keeps its handle in place of the bytes; right after a streamed chunk
     // that asked for it, the handle came with the reply
-    std::vector<uint8_t> state_get() {
+    std::vector<uint8_t> state_get(int32_t seq = 0) {
         if (!snap.empty()) {
             std::vector<uint8_t> h;
             h.swap(snap);
             return h;
         }
         rep_hdr r{};
-        if (!call(OP_STATE_GET, 0, 0, nullptr, 0, nullptr, 0, r) || r.status != 0 || wire.size() != 8) {
+        if (!call(OP_STATE_GET, 0, 0, nullptr, 0, nullptr, 0, r, seq) || r.status != 0 || wire.size() != 8) {
             return {};
         }
         return wire;
     }
 
-    bool state_set(const std::vector<uint8_t> & handle) {
+    bool state_set(const std::vector<uint8_t> & handle, int32_t seq = 0) {
         rep_hdr r{};
-        return handle.size() == 8 && call(OP_STATE_SET, 0, 0, handle.data(), 8, nullptr, 0, r) && r.status == 0;
+        return handle.size() == 8 && call(OP_STATE_SET, 0, 0, handle.data(), 8, nullptr, 0, r, seq) && r.status == 0;
     }
 };
 
