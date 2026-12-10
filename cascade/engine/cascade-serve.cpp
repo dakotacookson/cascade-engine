@@ -20,8 +20,10 @@
 // the last prompt token, which covers regenerate and the next turn of a chat.
 //
 // Endpoints: /health, /v1/models, /models, /props, /v1/chat/completions, /chat/completions.
-// Settings by environment: CASCADE_SPLIT=15,28 (stage bounds, default: by device), CASCADE_TS=15,13,14 (tensor split
-// when -ts is not given, default for 3 GPUs: 15,13,14, or 17,13,12 with a q4_0 K/V cache), CASCADE_PLE_HOST (default 1), CASCADE_SPEC_MIN_P, CASCADE_SPEC_COST, CASCADE_DRAFT_VOCAB (default 65536,
+// Layout: -ts, --cascade-gpu-layers (cascade/tools/cascade-plan.py writes it from measured cards) or --cascade-ts;
+// with none, llama.cpp's own split.
+// Settings by environment: CASCADE_SPLIT=15,28 (stage bounds, default: by device), CASCADE_TS (tensor split when -ts is
+// not given), CASCADE_PLE_HOST (default 1), CASCADE_SPEC_MIN_P, CASCADE_SPEC_COST, CASCADE_DRAFT_VOCAB (default 65536,
 // 0 = full), CASCADE_SPEC_SAMPLE (default 1), CASCADE_GPU_TOPK (default 64, 0 = copy the full logits), CASCADE_MTP,
 // CASCADE_PROMPT_SPAN (prompt chunks per step when no slot is generating, default 8).
 
@@ -1406,42 +1408,25 @@ int main(int argc, char ** argv) {
     // -np / --parallel: slots served together (-1, the default, is one slot)
     const int n_par = std::max(1, params.n_parallel);
 
-    // stages follow the devices: without -ts use the layout proven on this box
+    // the layout: -ts, --cascade-gpu-layers (which writes -ts) or --cascade-ts / CASCADE_TS; else llama.cpp's own split
     bool ts_set = false;
     for (float v : params.tensor_split) {
         ts_set = ts_set || v != 0.0f;
     }
-    if (!ts_set) {
-        size_t n_gpu = 0;
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            n_gpu += ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
-        }
-        if (!params.devices.empty()) {
-            n_gpu = 0;
-            for (auto * d : params.devices) {
-                n_gpu += d != nullptr;
-            }
-        }
-        // a q4_0 cache frees about 0.5 GB per card, enough for two more layers on the fastest card (CUDA0)
-        const bool kv_q4 = params.cache_type_k == GGML_TYPE_Q4_0 && params.cache_type_v == GGML_TYPE_Q4_0;
-        // the 3-card default was measured on Qwen4-35B-A3B; other models start from llama.cpp's free-memory split
-        std::string arch;
-        if (gguf_context * g = gguf_init_from_file(params.model.path.c_str(), { /*no_alloc*/ true, /*ctx*/ nullptr })) {
-            const int64_t k = gguf_find_key(g, "general.architecture");
-            arch = k >= 0 ? gguf_get_val_str(g, k) : "";
-            gguf_free(g);
-        }
-        std::string ts = getenv("CASCADE_TS") ? getenv("CASCADE_TS") :
-            (n_gpu == 3 && arch == "qwen4exp" ? (kv_q4 ? "17,13,12" : "15,13,14") : "");
+    if (!ts_set && getenv("CASCADE_TS") && *getenv("CASCADE_TS")) {
+        const std::string ts = getenv("CASCADE_TS");
         size_t i = 0, p = 0;
         while (p < ts.size() && i < 128) {
             size_t q = ts.find(',', p);
             params.tensor_split[i++] = std::stof(ts.substr(p, q == std::string::npos ? std::string::npos : q - p));
             p = q == std::string::npos ? ts.size() : q + 1;
         }
-        if (!ts.empty()) {
-            LOG_INF("cascade-serve: tensor split %s\n", ts.c_str());
-        }
+        ts_set = true;
+        LOG_INF("cascade-serve: tensor split %s (--cascade-ts)\n", ts.c_str());
+    }
+    if (!ts_set && !getenv("CASCADE_SPLIT")) {
+        LOG_INF("cascade-serve: no layout given (-ts, --cascade-gpu-layers, --cascade-ts): llama.cpp's own layer split; "
+                "cascade/tools/cascade-plan.py measures the cards and writes a launch script with --cascade-gpu-layers\n");
     }
 
     httplib::Server svr;
