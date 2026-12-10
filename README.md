@@ -529,7 +529,7 @@ The server has no built-in layout: the tuner is how you get one. Its scripts alw
 `--cascade-gpu-layers`, also for one machine and for one card.
 
 It tries every order of the cards (identical cards, same model and same measured costs and memory, count once) and
-every split between machines. Past `--max-orders` orders (20,000; many cards on several machines) it runs a local
+every split between machines. Past `--max-orders` orders (2,000; many cards on several machines) it runs a local
 search from the fastest-first order instead and says so: the layout is good but may not be the best.
 
 **Network.** Each machine that takes layers costs one round trip per decode step, plus the hidden-state rows sent
@@ -698,7 +698,7 @@ and `--p100-*` flags do nothing on other backends.
 | `--net-ms MS` | 2.1 | network cost per remote stage per step: round trip plus rows sent (see [2b](#2b-let-the-tuner-pick-the-layout)) |
 | `--measure-net` | | measure each remote `HOST:PORT` with TCP connects and use that, plus the rows' transfer time, instead of `--net-ms` |
 | `--net-gbps G` | this machine's network card (Linux) | with `--measure-net`: link speed for the rows' transfer time |
-| `--max-orders N` | 20000 | card orders tried one by one; above this a local search runs instead |
+| `--max-orders N` | 2000 | card orders tried one by one; above this a local search runs instead |
 | `--ctx-size N` | the probe's | context the server will run with; the cache is scaled to it |
 | `--cards M=DEV[+DEV],...` | every card | only these cards (`M`: 0 for the main machine, 1.. for the others in order) |
 | `--accept P` | 0.75 | draft acceptance assumed when choosing the draft vocabulary, only for probe reports that did not measure it |
