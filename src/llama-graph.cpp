@@ -1629,6 +1629,7 @@ void llm_graph_result::reset() {
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
     t_cascade_hc  = nullptr;
+    t_cascade_in  = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -3049,9 +3050,13 @@ ggml_tensor * llm_graph_context::build_inp_attn_scale() const {
 void llm_graph_input_cascade::take(const llama_cparams & cp) {
     h_in   = cp.cascade_hc_in;
     h_in_n = cp.cascade_hc_in_n;
+    dev_in = cp.cascade_hc_dev_in;
 }
 
 void llm_graph_input_cascade::set_input(const llama_ubatch * ubatch) {
+    if (dev_in) {
+        return;
+    }
     GGML_ASSERT(h_in && "cascade stage: llama_cascade_set_hc() was not called before llama_decode()");
     if (h_in_n != (int32_t) ubatch->n_tokens) {
         GGML_ABORT("cascade stage: %d input rows but the ubatch has %u tokens", h_in_n, ubatch->n_tokens);
@@ -3060,7 +3065,7 @@ void llm_graph_input_cascade::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_cascade::can_reuse(const llm_graph_params & params) {
-    if (h->ne[1] != (int64_t) params.ubatch.n_tokens) {
+    if (h->ne[1] != (int64_t) params.ubatch.n_tokens || params.cparams.cascade_hc_dev_in != dev_in) {
         return false;
     }
     take(params.cparams);
@@ -3083,6 +3088,7 @@ ggml_tensor * llm_graph_context::build_cascade_inp() const {
     inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
     ggml_set_input(inp->h);
     cb(inp->h, "cascade_in", -1);
+    res->t_cascade_in = inp->h;
     ggml_tensor * cur = inp->h;
     res->add_input(std::move(inp));
     return cur;
@@ -3170,6 +3176,7 @@ bool llm_graph_context::build_cascade_cut() const {
         ggml_set_name(t_in, "cascade_in");
         auto inp = std::make_unique<llm_graph_input_cascade>(cparams);
         inp->h = t_in;
+        res->t_cascade_in = t_in;
         res->add_input(std::move(inp));
     }
 
@@ -5069,6 +5076,26 @@ void llm_graph_context::build_layer_inp_dev() const {
     GGML_ASSERT(col*n_embd == layer_inp_dev->ne[0]);
 
     res->add_input(std::move(inp));
+}
+
+void llm_graph_context::build_cascade_dev() const {
+    // the input rows are already on the device: the input tensor becomes a tensor of that buffer, nothing is copied in
+    if (const ggml_tensor * in = cparams.cascade_hc_dev_in; in && res->t_cascade_in) {
+        ggml_tensor * t = res->t_cascade_in;
+        GGML_ASSERT(t->type == GGML_TYPE_F32 && t->ne[0] == in->ne[0] && ggml_nrows(t) <= in->ne[1] && ggml_is_contiguous(t));
+        t->flags &= ~GGML_TENSOR_FLAG_INPUT;
+        t->buffer = in->buffer;
+        t->data   = in->data;
+    }
+    if (const ggml_tensor * out = cparams.cascade_hc_dev_out; out && res->t_cascade_hc) {
+        ggml_tensor * t = res->t_cascade_hc;
+        GGML_ASSERT(t->type == GGML_TYPE_F32 && t->ne[0] == out->ne[0] && ggml_nrows(t) <= out->ne[1]);
+        ggml_tensor * dst = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, t->ne[0], ggml_nrows(t));
+        dst->buffer = out->buffer;
+        dst->data   = out->data;
+        ggml_set_name(dst, "cascade_hc_dev");
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, t, dst));
+    }
 }
 
 void llm_graph_context::build_h_nextn_dev() const {

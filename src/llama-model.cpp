@@ -3761,8 +3761,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // add the LM head (if the context outputs logits)
     llm->build_logits();
 
-    // GPU top-k of the last cascade stage, for models with no stage code of their own (the others build it themselves)
-    if (arch != LLM_ARCH_QWEN4EXP && !llama_cascade_arch_generic(arch) && llm->res->t_logits && params.cparams.cascade_out_topk > 0) {
+    // GPU top-k of the last cascade stage, for models with no stage code of their own (the others build it themselves),
+    // and of every MTP draft head
+    const bool own_topk = arch == LLM_ARCH_QWEN4EXP || llama_cascade_arch_generic(arch);
+    if ((!own_topk || params.cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) && llm->res->t_logits && params.cparams.cascade_out_topk > 0) {
         llm->res->t_logits = llm->build_cascade_topk(llm->res->t_logits);
         ggml_build_forward_expand(llm->res->get_gf(), llm->res->t_logits);
     }
@@ -3784,6 +3786,8 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     if (arch != LLM_ARCH_QWEN4EXP && !llama_cascade_arch_generic(arch) && !llm->build_cascade_cut()) {
         return nullptr;
     }
+
+    llm->build_cascade_dev();
 
     llm->res->set_outputs(params);
 

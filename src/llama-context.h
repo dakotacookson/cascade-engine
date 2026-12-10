@@ -376,6 +376,20 @@ public:
     std::vector<float> cascade_hc_out;
     int32_t            cascade_hc_out_n = 0;
     void cascade_set_hc(const float * data, int32_t n_tokens);
+    bool cascade_hc_link(llama_context * dst);
+private:
+    // device handoff of the stage stream to the next stage, see llama_cascade_hc_link()
+    ggml_context_ptr        ctx_hc_dev;
+    ggml_backend_buffer_ptr buf_hc_dev;
+    ggml_tensor *           hc_dev     = nullptr;
+    ggml_backend_dev_t      hc_dev_dev = nullptr;
+    ggml_backend_event_ptr  ev_hc_written;
+    ggml_backend_event_ptr  ev_hc_read;
+    bool ev_hc_written_recorded = false;
+    bool ev_hc_read_recorded    = false;
+    llama_context * cascade_hc_dst = nullptr;
+    llama_context * cascade_hc_src = nullptr;
+public:
 private:
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 

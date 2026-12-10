@@ -4,7 +4,7 @@
 
 # Cascade Engine
 
-**A near-full 256K context at 84 tokens/s, on three 12 GB gaming GPUs.**
+**A near-full 256K context at 92 tokens/s, on three 12 GB gaming GPUs.**
 
 Created by **Dakota Cookson**
 
@@ -12,7 +12,7 @@ Created by **Dakota Cookson**
 [![License: MIT](https://img.shields.io/badge/license-MIT-555555?style=for-the-badge)](LICENSE)
 [![CUDA](https://img.shields.io/badge/CUDA-RTX%2040%20%7C%2030%20%7C%2020%20%7C%20P100-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](#the-rig)
 
-[![Decode](https://img.shields.io/badge/decode%20%40%20249K%20context-91.8%20t%2Fs-2ea043?style=flat-square)](#one-box-256k-window)
+[![Decode](https://img.shields.io/badge/decode%20%40%20253K%20context-92.1%20t%2Fs-2ea043?style=flat-square)](#one-box-256k-window)
 [![Prompt reading](https://img.shields.io/badge/prompt%20reading-2%2C388%20t%2Fs-2ea043?style=flat-square)](#one-box-256k-window)
 [![vs stock](https://img.shields.io/badge/vs%20stock-1.9x%20decode%20%7C%202.6x%20prompt-8957e5?style=flat-square)](#one-box-256k-window)
 [![Two boxes](https://img.shields.io/badge/two%20boxes%20vs%20stock%20RPC-18x%20prompt%20%7C%205x%20decode-8957e5?style=flat-square)](#two-boxes-32k-window)
@@ -37,7 +37,7 @@ Created by **Dakota Cookson**
 <tr>
 <td width="33%" valign="top">
 
-### 91.8 t/s at 249K
+### 92.1 t/s at 253K
 
 Decode speed with the context almost full, through the HTTP server, on 3080 Ti + 2x 3060.
 **1.9x** the stock build.
@@ -122,6 +122,12 @@ PCIe instead of the full 248K-entry logit row. Same replies, token for token; de
 Live through the farm's API gateway (key auth, llama-swap, the farm's generated start script) the same prompt runs at
 **83.1 t/s decode and 2,195 t/s prompt reading**, and **84.8 t/s** on the next turn.
 
+**Stages hand off on the GPU** (current build): each local stage writes its output rows straight into a buffer on the
+next stage's card, and device events keep the order, so the host waits once per step instead of once per stage. The
+draft head also picks its candidates on the GPU now. With a ~253K-token prompt and the tuner's layout: **92.1 t/s
+decode, 2,379 t/s prompt reading**, 22.8 ms per step against 23.3 ms before (about 2%). At this context the cards'
+own work dominates each step, so removing host gaps buys little; it matters more where steps are short.
+
 > [!NOTE]
 > **About the baseline.** "Stock" is the farm's own llama.cpp build, which already includes the upstream
 > long-context pull request #33682. Cascade is measured against the fastest thing that was running before it, not
@@ -197,7 +203,7 @@ With each card holding its own layers' cache (`--cascade-gpu-layers`) the second
 instead of 19.8 ms** at short context and 13.7 instead of 51 ms at 30K.
 
 Two boxes are still **for capacity, not speed**: every layer moved to slower cards adds its time to each step, so
-aibox1 alone (91.8 t/s at 249K) beats any two-box layout (51.1 t/s). Two boxes are how the model reaches 512K.
+aibox1 alone (92.1 t/s at 253K) beats any two-box layout (51.1 t/s). Two boxes are how the model reaches 512K.
 
 </details>
 
@@ -250,6 +256,93 @@ A three-box step takes 11.0 ms: 2.4 ms on aibox1, 1.3 ms on aibox3 (0.5 ms of it
 (0.6 ms network) and 1.0 ms back on aibox1 for the last layer. Winbox's two layers are the slow part: the tuner split
 them over both of its cards, and Windows adds launch overhead per kernel. For a 2B model every extra machine costs more
 than it gives; the tuner says so, and picks aibox1 alone unless told to use every machine.
+
+### Five models, one box and two
+
+Every model at the context sizes it supports, stock against Cascade, with the tuner's layout for every Cascade row.
+One box is aibox1 alone; two boxes are aibox1 and aibox3 over the LAN, stock running `ggml-rpc`. Each request was
+capped at 10 minutes after loading; a run past that is "too long". Decode / prompt reading in tokens/s, 128 tokens
+out, speed-test sampling.
+
+**One box (aibox1)**
+
+| Model | Prompt | stock llama.cpp | **Cascade** | Decode gain |
+|:---|:---|---:|---:|:---:|
+| Gemma 2 2B | 2K | 35.0 / 2,687 | **54.5 / 7,107** | 1.6x |
+| LFM3 2B | 2K | 226.8 / 6,513 | **414.3 / 14,859** | 1.8x |
+| LFM3 2B | 32K | 171.3 / 7,672 | **318.8 / 14,112** | 1.9x |
+| LFM3 2B | 128K | 102.6 / 3,261 | **193.5 / 9,052** | 1.9x |
+| Qwen3.5 4B | 2K | 97.4 / 2,863 | **192.0 / 6,105** | 2.0x |
+| Qwen3.5 4B | 32K | 75.9 / 5,838 | **150.2 / 6,564** | 2.0x |
+| Qwen3.5 4B | 128K | 45.4 / 3,282 | **92.4 / 4,212** | 2.0x |
+| Qwen3.8 27B (dense) | 2K | 40.9 / 457 | **48.4 / 573** | 1.2x |
+| Qwen3.8 27B (dense) | 32K | 37.5 / 622 | 34.9 / **1,096** | 0.93x |
+| Qwen3.8 27B (dense) | 128K | 22.4 / 451 | 22.4 / **800** | 1.0x |
+| Qwen4 35B-A3B | 2K | 86.8 / 780 | **94.6 / 1,646** | 1.1x |
+| Qwen4 35B-A3B | 32K | 74.7 / 1,358 | **96.5 / 2,800** | 1.3x |
+| Qwen4 35B-A3B | 128K | 70.1 / 1,228 | **83.9 / 2,730** | 1.2x |
+
+**Two boxes (aibox1 + aibox3)**
+
+| Model | Prompt | stock RPC | **Cascade** | Decode gain | Prompt gain |
+|:---|:---|---:|---:|:---:|:---:|
+| Gemma 2 2B | 2K | 29.9 / 493 | **49.5 / 2,684** | 1.7x | 5.4x |
+| LFM3 2B | 2K | 116.2 / 1,318 | **302.9 / 4,727** | 2.6x | 3.6x |
+| LFM3 2B | 32K | 79.0 / 661 | **242.3 / 9,514** | 3.1x | 14x |
+| LFM3 2B | 128K | 42.1 / 245 | **152.1 / 8,095** | 3.6x | 33x |
+| Qwen3.5 4B | 2K | 66.5 / 699 | **161.5 / 3,331** | 2.4x | 4.8x |
+| Qwen3.5 4B | 32K | 47.4 / 599 | **132.8 / 6,379** | 2.8x | 11x |
+| Qwen3.5 4B | 128K | 25.4 / 227 | **85.4 / 4,270** | 3.4x | 19x |
+| Qwen3.8 27B (dense) | 2K | 25.5 / 179 | **38.3 / 453** | 1.5x | 2.5x |
+| Qwen3.8 27B (dense) | 32K | 21.7 / 223 | **29.5 / 944** | 1.4x | 4.2x |
+| Qwen3.8 27B (dense) | 128K | 13.6 / 123 | **20.8 / 674** | 1.5x | 5.5x |
+| Qwen3.8 27B (dense) | 256K | too long | **12.2 / 441** | | |
+| Qwen4 35B-A3B | 2K | 42.3 / 133 | **82.3 / 698** | 1.9x | 5.2x |
+| Qwen4 35B-A3B | 32K | 37.7 / 381 | **78.7 / 1,899** | 2.1x | 5.0x |
+| Qwen4 35B-A3B | 128K | 26.2 / 276 | **75.2 / 1,843** | 2.9x | 6.7x |
+| Qwen4 35B-A3B | 256K | too long | **70.8 / 1,262** | | |
+| Qwen4 35B-A3B | 512K | not run | **57.9 / 845** | | |
+
+The three-box set was stopped after the two-box one; the three-box LFM3 rows above (in *Any model*) are from earlier.
+
+**What the matrix shows:**
+
+- **Small models, one box: about 2x.** The tuner keeps a 2-4B model on the fastest card, while stock spreads it over
+  all three and pays a handoff at each boundary.
+- **Two boxes: 1.4x to 3.6x decode, up to 33x prompt reading,** and the gap grows with context. Stock RPC pays network
+  round trips per op; Cascade sends one hidden-state row per boundary.
+- **Qwen4 gains less on one box (1.1x to 1.3x)** because stock already runs it well; its long-context path comes from
+  the same upstream work Cascade builds on.
+- **The dense 27B is the weak spot.** At 32K it decodes 7% slower than stock: its draft head accepts fewer tokens
+  with the reduced draft vocabulary. The draft vocabulary is now measured per model (see *Settings*), and the 27B gap
+  is the next thing to fix.
+- **Long context only Cascade reaches on two boxes:** Qwen4 at 512K decodes at 57.9 t/s; stock at 256K did not finish
+  a request in 10 minutes.
+
+### Tensor parallel, and why the cards do not talk directly
+
+Stock llama.cpp's `-sm tensor` splits each layer across all cards, so every card works on every token, but the cards
+must sum partial results twice per layer. On the rig that sum goes through host memory: on both Linux boxes
+`cudaDeviceCanAccessPeer` reports no direct path between cards (closed NVIDIA driver, GeForce cards, Proxmox VMs with
+a 256 MiB BAR1), and on aibox1 the two 3060s sit on Gen3 x1 and x2 links. Measured under load:
+
+| Box | Card | VRAM bandwidth | PCIe link | Host to card |
+|:---|:---|---:|:---|---:|
+| aibox1 | RTX 3080 Ti | 813 GB/s | Gen4 x16 | 25 GB/s |
+| aibox1 | RTX 3060 | 321 GB/s | Gen3 x1 | 0.7 GB/s |
+| aibox1 | RTX 3060 | 326 GB/s | Gen3 x2 | 1.5 GB/s |
+| aibox3 | RTX 2060 SUPER | 386 GB/s | Gen3 x16 | 13.4 GB/s |
+| aibox3 | Tesla P100 | 512 GB/s | Gen3 x2 | 1.5 GB/s |
+| aibox3 | RTX 2060 | 273 GB/s | Gen3 x1 | 0.7 GB/s |
+| Winbox | RTX 4080 | 604 GB/s <sup>5</sup> | Gen4 x16 | 25.6 GB/s |
+| Winbox | RTX 3050 | 153 GB/s | narrow | 2.9 GB/s |
+
+<sup>5</sup> Measured while the desktop was in use.
+
+A layer split moves one small row per stage boundary, so narrow links barely matter to it; tensor parallel moves data
+at every layer, so on links like these it is expected to lose. Stock tensor parallel is being measured on aibox1;
+results will go here. Memory clocks sit one step below maximum under CUDA load (P2 state); locking them would add
+about 2% and needs root.
 
 ### Older cards: the Tesla P100
 
@@ -530,6 +623,7 @@ On/off flags take `on` or `off`.
 | `--cascade-kpool-gpu`, `--cascade-kpool-view` | on | index pool on the GPU |
 | `--cascade-warmup on\|off` | on | warm-up pass at start |
 | `--cascade-early on\|off` | off | early-exit guess from each stage |
+| `CASCADE_HC_DEV=0` (variable only) | on | hand decode rows between local stages through the host instead of on the GPU; the step log then shows each stage's own compute time |
 | **Probe** (`--cascade-probe`) | | |
 | `--cascade-probe-out FILE` | stdout | where the report goes (a crash list goes to `FILE.skip`) |
 | `--cascade-probe-text FILE` | built-in sample | text the draft head is measured on (use your own workload for the best choice) |
@@ -608,11 +702,16 @@ Mostly older gaming hardware in a home lab.
 - [x] Two-box layout fix: 30 -> 68 t/s at 30K
 - [x] P100 FP16 kernels (qr0n), gated to the P100
 - [x] Every setting as a command-line flag, `--cascade-gpu-layers` for per-card layout
-- [ ] Other models: stage support for other architectures, MTP models first
+- [x] Probe and tuner: any model, any cards, measured layouts and draft vocabulary
+- [x] Five-model test matrix, one box and two
+- [x] Windows stage server (Winbox)
+- [x] GPU handoff between local stages, draft top-k on the GPU: 92.1 t/s at 253K
+- [ ] Draft acceptance on the dense 27B (7% behind stock at 32K)
+- [ ] Tuner: pick the main machine, measure the network
+- [ ] Tensor parallel inside a box: measure stock, then decide
 - [ ] MoE expert kernels and prompt reading on the P100
 - [ ] 512K on one box with q4_0
 - [ ] Racetrack decode across boxes
-- [ ] Windows build
 
 ---
 

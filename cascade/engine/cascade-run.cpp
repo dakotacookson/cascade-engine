@@ -437,6 +437,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 std::function<bool()> job;
                 bool has = false, done = false, ok = true, quit = false;
             };
+            stage_links(st, false); // these workers read each stage's rows on the host
             std::vector<std::unique_ptr<worker>> wk;
             for (int i = 0; i < n_st; ++i) {
                 wk.emplace_back(new worker());
@@ -766,6 +767,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
                 std::function<bool()> job;
                 bool has = false, done = false, ok = true, quit = false;
             };
+            stage_links(st, false); // these workers read each stage's rows on the host
             std::vector<std::unique_ptr<worker>> wk;
             for (int i = 0; i < n_st; ++i) {
                 wk.emplace_back(new worker());
@@ -995,6 +997,7 @@ static int run_test(llama_model * model, common_params & params, const test_cfg 
         if (cfg.cascade) {
             // one token per step; thread A: last stage checks x at p; thread B: MTP guesses p+1, front stages run it
             const int n_st = (int) st.size();
+            stage_links(st, false); // these workers read each stage's rows on the host
             auto run_stage = [&](int s, llama_token tok, llama_pos pos, const std::vector<float> * hc_in, std::vector<float> * hc_out) {
                 common_batch b(st[s].ctx);
                 b.add(tok, pos, 0, s + 1 == n_st);

@@ -75,6 +75,7 @@ struct engine {
     bool  spec_sample = false; // speculative sampling instead of draft == sampled target token
     int   n_vd       = 0;
     int   out_k      = 0;
+    int   draft_k    = 0; // GPU top-k of the draft head, 0 for its whole row
     llama_token tok_im_start = LLAMA_TOKEN_NULL;
 
     // prompt cache
@@ -218,6 +219,9 @@ struct engine {
             c.n_seq_max  = 1;
             c.kv_unified = false;
             c.n_rs_seq   = 0;
+            // drafts are picked from the same top list as the target's; greedy min-p needs the whole row
+            draft_k      = spec_min_p > 0.0f ? 0 : out_k;
+            c.cascade_out_topk = draft_k;
             c.n_ubatch   = std::min<uint32_t>(c.n_ubatch, (uint32_t) env_int("CASCADE_MTP_UBATCH", 64)); // its compute buffer must fit next to the last stage at 262K
             // the draft head may score only the first K token ids (cheaper per draft). How much that costs in kept drafts
             // depends on the model's draft head, so the tuner measures it per model and passes --cascade-draft-vocab.
@@ -479,7 +483,8 @@ struct engine {
             }
             char b[96];
             snprintf(b, sizeof(b), " other %.2f (draft, sampling)", std::max(0.0, ms_since(tg) - sum)/steps);
-            return t + b;
+            // linked stages only queue their work: the last local stage's time holds the waits for the ones before it
+            return t + b + (g_hc_dev_used ? " [stages overlapped: CASCADE_HC_DEV=0 for compute per stage]" : "");
         };
         llama_token x = pick_row(-1);
         llama_pos p = (llama_pos) L;
@@ -563,8 +568,10 @@ struct engine {
                     const float * lg = llama_get_logits_ith(m.ctx, -1);
                     llama_token t;
                     if (ssamp) {
-                        qd.push_back(pick.probs(pick.top_of(lg, n_vd)));
+                        qd.push_back(pick.probs(draft_k > 0 ? pick.top_of_topk(lg, draft_k) : pick.top_of(lg, n_vd)));
                         t = pick.sample(qd.back());
+                    } else if (draft_k > 0) {
+                        t = argmax_topk(lg, draft_k);
                     } else {
                         t = argmax(lg, n_vd);
                     }

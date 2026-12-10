@@ -79,6 +79,10 @@ struct llama_cparams {
     // host rows [n_tokens][n_hc] for the stage input, set by llama_cascade_set_hc()
     const float * cascade_hc_in   = nullptr;
     int32_t       cascade_hc_in_n = 0;
+    // device rows instead: the stage writes its output to cascade_hc_dev_out / reads its input from cascade_hc_dev_in,
+    // [n_hc, rows] buffers on a device, see llama_cascade_hc_link()
+    ggml_tensor * cascade_hc_dev_out = nullptr;
+    ggml_tensor * cascade_hc_dev_in  = nullptr;
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;

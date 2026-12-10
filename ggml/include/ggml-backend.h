@@ -389,6 +389,9 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
     // Set a callback to be called for each resulting node during graph compute
+    // the next graph computed waits for event, recorded by another scheduler, on each device it runs on, after its host
+    // inputs are copied and before its device work, so that the host does not wait; at most 4 per graph
+    GGML_API void                 ggml_backend_sched_add_wait_event(ggml_backend_sched_t sched, ggml_backend_event_t event);
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 
     // Set a callback to be called when the inputs weights of a split are being copied

@@ -649,6 +649,11 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    cascade_hc_link(nullptr);
+    if (cascade_hc_src) {
+        cascade_hc_src->cascade_hc_link(nullptr);
+    }
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -2481,6 +2486,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // cascade device handoff: the devices wait for the rows of the previous stage, and for the next stage to have read
+    // the last rows written here; the host does not
+    const bool hc_out_dev = cparams.cascade_hc_dev_out != nullptr;
+    const bool hc_in_dev  = cparams.cascade_hc_dev_in  != nullptr && cascade_hc_src != nullptr;
+    if ((hc_out_dev && n_tokens_all > cparams.cascade_hc_dev_out->ne[1]) ||
+        (hc_in_dev  && n_tokens_all > cparams.cascade_hc_dev_in->ne[1])) {
+        LLAMA_LOG_ERROR("%s: %u tokens, more than the cascade device rows\n", __func__, n_tokens_all);
+        return -1;
+    }
+    if (hc_in_dev && cascade_hc_src->ev_hc_written_recorded) {
+        ggml_backend_sched_add_wait_event(sched.get(), cascade_hc_src->ev_hc_written.get());
+    }
+    if (hc_out_dev && ev_hc_read_recorded) {
+        ggml_backend_sched_add_wait_event(sched.get(), ev_hc_read.get());
+    }
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -2540,7 +2561,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
 
-        if (auto * t_hc = res->t_cascade_hc) {
+        if (auto * t_hc = hc_out_dev ? nullptr : res->t_cascade_hc) {
             // cascade stage: copy the stream of this ubatch after the rows of the previous ubatches
             const int64_t n_hc = t_hc->ne[0];
             const int64_t row0 = cascade_hc_out_n;
@@ -2692,6 +2713,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+    }
+    if (hc_out_dev) {
+        ggml_backend_event_record(ev_hc_written.get(), backend_from_dev(hc_dev_dev));
+        ev_hc_written_recorded = true;
+    }
+    if (hc_in_dev) {
+        ggml_backend_event_record(cascade_hc_src->ev_hc_read.get(), backend_from_dev(cascade_hc_src->hc_dev_dev));
+        cascade_hc_src->ev_hc_read_recorded = true;
     }
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
@@ -4798,6 +4827,58 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
 }
 
+bool llama_context::cascade_hc_link(llama_context * dst) {
+    if (cascade_hc_dst) {
+        cascade_hc_dst->cparams.cascade_hc_dev_in = nullptr;
+        cascade_hc_dst->cascade_hc_src = nullptr;
+        cascade_hc_dst = nullptr;
+    }
+    cparams.cascade_hc_dev_out = nullptr;
+    if (!dst) {
+        return true;
+    }
+    if (dst->cascade_hc_src) {
+        dst->cascade_hc_src->cascade_hc_link(nullptr);
+    }
+    if (&dst->model != &model || cparams.cascade_il_end != dst->cparams.cascade_il_begin) {
+        return false;
+    }
+    // the buffer is on the device the next stage starts on: this stage copies its rows there, the next reads them in place
+    ggml_backend_dev_t dev = model.dev_layer(dst->cparams.cascade_il_begin);
+    if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || !backend_from_dev(dev) || !dst->backend_from_dev(dev)) {
+        return false;
+    }
+    const int64_t rows = std::min<int64_t>(64, std::min(cparams.n_ubatch, dst->cparams.n_ubatch));
+    if (!hc_dev || hc_dev_dev != dev) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_hc_dev.reset(ggml_init(params));
+        hc_dev = ggml_new_tensor_2d(ctx_hc_dev.get(), GGML_TYPE_F32, llama_cascade_n_hc(&model), rows);
+        ggml_set_name(hc_dev, "cascade_hc_dev");
+        buf_hc_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_hc_dev.get(), ggml_backend_dev_buffer_type(dev)));
+        ev_hc_written.reset(ggml_backend_event_new(dev));
+        ev_hc_read.reset(ggml_backend_event_new(dev));
+        ev_hc_written_recorded = false;
+        ev_hc_read_recorded    = false;
+        if (!buf_hc_dev || !ev_hc_written || !ev_hc_read) {
+            hc_dev     = nullptr;
+            hc_dev_dev = nullptr;
+            buf_hc_dev.reset();
+            ctx_hc_dev.reset();
+            return false;
+        }
+        hc_dev_dev = dev;
+    }
+    cparams.cascade_hc_dev_out     = hc_dev;
+    dst->cparams.cascade_hc_dev_in = hc_dev;
+    dst->cascade_hc_src            = this;
+    cascade_hc_dst                 = dst;
+    return true;
+}
+
 void llama_context::cascade_set_hc(const float * data, int32_t n_tokens) {
     const int64_t n_hc = llama_cascade_n_hc(&model);
     cascade_hc_in.assign(data, data + n_tokens*n_hc);
@@ -4850,6 +4931,10 @@ int32_t llama_cascade_n_hc(const llama_model * model) {
 
 void llama_cascade_set_hc(llama_context * ctx, const float * data, int32_t n_tokens) {
     ctx->cascade_set_hc(data, n_tokens);
+}
+
+bool llama_cascade_hc_link(llama_context * src, llama_context * dst) {
+    return src->cascade_hc_link(dst);
 }
 
 bool llama_cascade_rs_save(llama_context * ctx, llama_seq_id seq_src, llama_seq_id seq_dst) {

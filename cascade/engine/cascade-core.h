@@ -40,6 +40,7 @@ struct stage {
     int il_begin = 0;
     int il_end   = -1;
     double ms    = 0; // time spent in this stage
+    bool linked  = false; // hands its stream to the next stage on the device, see stage_links
 };
 
 // a remote rollback does not wait for its reply: a failure comes back with the next reply
@@ -322,15 +323,50 @@ static int argmax(const float * v, int n) {
     return best;
 }
 
+// best of a cascade_out_topk row (k scores then k ids), ties by lower id as argmax
+static int argmax_topk(const float * row, int k) {
+    int best = 0;
+    for (int i = 1; i < k; ++i) {
+        if (row[i] > row[best] || (row[i] == row[best] && row[k + i] < row[k + best])) {
+            best = i;
+        }
+    }
+    return (int) row[k + best];
+}
+
 static bool g_early = false;
 
 // stream rows (last token) at the end of each non-last stage of the last chain_decode, for early-exit guesses
 static std::vector<std::vector<float>> g_stage_hc;
 
+// CASCADE_HC_DEV=0: hand the stream between local stages through the host, with a wait per stage (the old path, whose
+// per-stage times are compute times)
+static bool g_hc_dev_used = false;
+
+// link each local stage to the next one on the device (on) or go back to the host path; true if any pair is linked
+static bool stage_links(std::vector<stage> & st, bool on) {
+    static const bool allowed = getenv("CASCADE_HC_DEV") == nullptr || atoi(getenv("CASCADE_HC_DEV")) != 0;
+    on = on && allowed && !g_early;
+    bool any = false;
+    for (size_t s = 0; s + 1 < st.size(); ++s) {
+        if (st[s].rem || !st[s].ctx) {
+            continue;
+        }
+        const bool link = on && !st[s + 1].rem && st[s + 1].ctx;
+        if (st[s].linked != link) {
+            st[s].linked = llama_cascade_hc_link(st[s].ctx, link ? st[s + 1].ctx : nullptr) && link;
+        }
+        any |= st[s].linked;
+    }
+    return any;
+}
+
 // decode tokens [pos0, pos0 + n) through all stages, the last stage outputs logits of the last token
 static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token> & toks, llama_pos pos0, int n_ubatch, int32_t n_hc, bool all_out = false) {
     g_stage_hc.assign(st.size(), {});
     std::vector<float> hc;
+    // a decode step: local stages hand the stream on the device and the host waits once, at the last stage
+    g_hc_dev_used = stage_links(st, toks.size() <= 64 && (int) toks.size() <= n_ubatch);
     for (size_t off = 0; off < toks.size(); off += n_ubatch) {
         const int n = (int) std::min<size_t>(n_ubatch, toks.size() - off);
         const bool last_chunk = off + n == toks.size();
@@ -351,7 +387,7 @@ static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token>
             for (int i = 0; i < n; ++i) {
                 batch.add(toks[off + i], pos0 + (llama_pos) (off + i), 0, (last_stage || g_early) && last_chunk && (i == n - 1 || (all_out && last_stage)));
             }
-            if (s > 0) {
+            if (s > 0 && !st[s - 1].linked) {
                 llama_cascade_set_hc(st[s].ctx, hc.data(), n);
             }
             const auto t0 = clk::now();
@@ -359,7 +395,9 @@ static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token>
                 LOG_ERR("cascade: stage %zu decode failed at pos %d (n = %d)\n", s, pos0 + (int) off, n);
                 return false;
             }
-            if (!last_stage) {
+            if (st[s].linked) {
+                // compute is queued, the next stage's device waits for it
+            } else if (!last_stage) {
                 int32_t n_out = 0;
                 const float * out = llama_cascade_get_hc(st[s].ctx, &n_out);
                 if (!out || n_out != n) {
@@ -387,6 +425,7 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
         const std::function<bool(size_t off, int n)> & on_last = nullptr,
         const std::function<void(int s, size_t end)> & on_chunk = nullptr,
         const std::function<bool(int s, size_t end)> & want_state = nullptr) {
+    stage_links(st, false);
     const int n_st = (int) st.size();
     const int n_chunks = (int) ((toks.size() + n_ubatch - 1)/n_ubatch);
     std::vector<std::vector<std::vector<float>>> out(n_st, std::vector<std::vector<float>>(n_chunks));

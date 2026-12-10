@@ -466,6 +466,9 @@ public:
     llm_graph_input_cascade_hc(const llama_cparams & cparams) { take(cparams); }
 
     void set_input(const llama_ubatch * ubatch) override {
+        if (dev_in) {
+            return;
+        }
         GGML_ASSERT(hc_in && "cascade stage: llama_cascade_set_hc() was not called before llama_decode()");
         if (hc_in_n != (int32_t) ubatch->n_tokens) {
             GGML_ABORT("cascade stage [%d, %d): %d input rows but the ubatch has %u tokens",
@@ -475,7 +478,7 @@ public:
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        if (hc->ne[1] != (int64_t) params.ubatch.n_tokens) {
+        if (hc->ne[1] != (int64_t) params.ubatch.n_tokens || params.cparams.cascade_hc_dev_in != dev_in) {
             return false;
         }
         take(params.cparams);
@@ -490,8 +493,10 @@ private:
         hc_in_n  = cp.cascade_hc_in_n;
         il_begin = cp.cascade_il_begin;
         il_end   = cp.cascade_il_end;
+        dev_in   = cp.cascade_hc_dev_in;
     }
 
+    const ggml_tensor * dev_in = nullptr;
     const float * hc_in    = nullptr;
     int32_t       hc_in_n  = 0;
     int32_t       il_begin = 0;
@@ -560,6 +565,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         inp_hc->hc = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd*hc, n_tokens);
         ggml_set_input(inp_hc->hc);
         cb(inp_hc->hc, "cascade_hc_in", -1);
+        res->t_cascade_in = inp_hc->hc;
         res_hc = ggml_reshape_3d(ctx0, inp_hc->hc, n_embd, hc, n_tokens);
         res->add_input(std::move(inp_hc));
     }

@@ -1230,6 +1230,10 @@ struct ggml_backend_sched {
     int cur_copy;
     int next_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
+    // events of other schedulers the next graph waits for on its devices, see ggml_backend_sched_add_wait_event
+    ggml_backend_event_t wait_events[4];
+    int n_wait_events;
+    bool waited[GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor ** graph_inputs;
     int n_graph_inputs;
     int graph_inputs_capacity;
@@ -2158,6 +2162,21 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
 }
 
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
+static void ggml_backend_sched_wait_events(ggml_backend_sched_t sched, int backend_id) {
+    if (sched->n_wait_events == 0 || backend_id < 0 || sched->waited[backend_id]) {
+        return;
+    }
+    ggml_backend_t backend = sched->backends[backend_id];
+    for (int i = 0; i < sched->n_wait_events; i++) {
+        if (backend->iface.event_wait != NULL) {
+            ggml_backend_event_wait(backend, sched->wait_events[i]);
+        } else {
+            ggml_backend_event_synchronize(sched->wait_events[i]);
+        }
+    }
+    sched->waited[backend_id] = true;
+}
+
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2201,6 +2220,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         ggml_backend_synchronize(split_backend);
     }
 
+    ggml_backend_sched_wait_events(sched, ggml_backend_sched_backend_id(sched, input_backend));
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
         return false;
@@ -2325,6 +2345,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     const bool tracing = ctr.f != nullptr;
     const int64_t t_graph0 = tracing ? cascade_trace::now_us() : 0;
     std::vector<int64_t> by_dev;
+    for (int i = 0; i < sched->n_backends; i++) {
+        sched->waited[i] = false;
+    }
     if (tracing) {
         by_dev.assign(sched->n_backends, 0);
         ctr.buf.clear();
@@ -2375,6 +2398,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_synchronize(split_backend);
             t_copied = cascade_trace::now_us();
         }
+
+        // after the host inputs are copied: a device wait queued earlier would make their synchronize above wait too
+        ggml_backend_sched_wait_events(sched, split_backend_id);
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
@@ -2446,6 +2472,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         prev_backend_id = split_backend_id;
     }
+    sched->n_wait_events = 0;
 
     if (tracing) {
         std::string & b = ctr.buf;
@@ -2675,6 +2702,12 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
         // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
         sched->next_copy = 0;
     }
+}
+
+void ggml_backend_sched_add_wait_event(ggml_backend_sched_t sched, ggml_backend_event_t event) {
+    GGML_ASSERT(sched && event);
+    GGML_ASSERT(sched->n_wait_events < (int) (sizeof(sched->wait_events)/sizeof(sched->wait_events[0])));
+    sched->wait_events[sched->n_wait_events++] = event;
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {

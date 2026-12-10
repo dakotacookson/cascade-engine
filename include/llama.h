@@ -612,6 +612,11 @@ extern "C" {
     LLAMA_API void    llama_cascade_set_hc(struct llama_context * ctx, const float * data, int32_t n_tokens);
     // output stream of the last llama_decode of a stage with cascade_il_end < n_layer: [n_tokens][n_hc], or NULL
     LLAMA_API const float * llama_cascade_get_hc(struct llama_context * ctx, int32_t * n_tokens);
+    // device handoff between two local stages of one model (dst starts where src ends): until unlinked, src writes the
+    // stream of each decode (at most 64 tokens) to a buffer on dst's first device and dst reads it there, ordered by
+    // device events, with no host copy or wait. llama_cascade_get_hc of src then returns NULL and dst needs no
+    // llama_cascade_set_hc. dst NULL unlinks. False if not possible: the host path stays.
+    LLAMA_API bool    llama_cascade_hc_link(struct llama_context * src, struct llama_context * dst);
 
     // run-ahead support: the recurrent memory can only roll back inside the last ubatch, so a stage that runs a guessed
     // token in its own ubatch saves its recurrent state first (needs n_seq_max >= 2 and kv_unified).

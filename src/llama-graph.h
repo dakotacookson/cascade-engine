@@ -264,6 +264,7 @@ private:
 
     const float * h_in   = nullptr;
     int32_t       h_in_n = 0;
+    const ggml_tensor * dev_in = nullptr;
 };
 
 class llm_graph_input_out_ids : public llm_graph_input_i {
@@ -988,6 +989,11 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.cascade_hc_dev_out != other.cparams.cascade_hc_dev_out ||
+            cparams.cascade_hc_dev_in  != other.cparams.cascade_hc_dev_in) {
+            return false;
+        }
+
         if (!samplers_equal(samplers, other.samplers)) {
             return false;
         }
@@ -1089,6 +1095,7 @@ public:
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
     ggml_tensor * t_cascade_hc  = nullptr; // [n_hc, n_tokens] stream at the end of a cascade stage that is not the last
+    ggml_tensor * t_cascade_in  = nullptr; // [n_hc, n_tokens] stream input of a cascade stage that is not the first
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1658,6 +1665,9 @@ struct llm_graph_context {
 
     // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
     void build_h_nextn_dev() const;
+
+    // cascade stage stream rows read from / written to a device buffer, see llama_cascade_hc_link()
+    void build_cascade_dev() const;
 
     //
     // dense (out)
