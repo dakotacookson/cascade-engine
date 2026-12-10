@@ -377,6 +377,7 @@ public:
     int32_t            cascade_hc_out_n = 0;
     void cascade_set_hc(const float * data, int32_t n_tokens);
     bool cascade_hc_link(llama_context * dst);
+    void cascade_set_out_topk(int32_t k) { cparams.cascade_out_topk = k > 0 ? k : 0; }
 private:
     // device handoff of the stage stream to the next stage, see llama_cascade_hc_link()
     ggml_context_ptr        ctx_hc_dev;

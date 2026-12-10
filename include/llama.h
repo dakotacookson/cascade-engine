@@ -617,6 +617,8 @@ extern "C" {
     // device events, with no host copy or wait. llama_cascade_get_hc of src then returns NULL and dst needs no
     // llama_cascade_set_hc. dst NULL unlinks. False if not possible: the host path stays.
     LLAMA_API bool    llama_cascade_hc_link(struct llama_context * src, struct llama_context * dst);
+    // GPU top-k of the logits for the next decodes, as cparams.cascade_out_topk (0: full logits rows)
+    LLAMA_API void    llama_cascade_set_out_topk(struct llama_context * ctx, int32_t k);
 
     // run-ahead support: the recurrent memory can only roll back inside the last ubatch, so a stage that runs a guessed
     // token in its own ubatch saves its recurrent state first (needs n_seq_max >= 2 and kv_unified).

@@ -4937,6 +4937,10 @@ bool llama_cascade_hc_link(llama_context * src, llama_context * dst) {
     return src->cascade_hc_link(dst);
 }
 
+void llama_cascade_set_out_topk(llama_context * ctx, int32_t k) {
+    ctx->cascade_set_out_topk(k);
+}
+
 bool llama_cascade_rs_save(llama_context * ctx, llama_seq_id seq_src, llama_seq_id seq_dst) {
     if (auto * rec = dynamic_cast<llama_memory_recurrent *>(ctx->get_memory())) {
         rec->seq_rm(seq_dst, -1, -1);

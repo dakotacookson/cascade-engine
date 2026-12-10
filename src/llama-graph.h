@@ -994,6 +994,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.cascade_out_topk != other.cparams.cascade_out_topk) {
+            return false;
+        }
+
         if (!samplers_equal(samplers, other.samplers)) {
             return false;
         }
