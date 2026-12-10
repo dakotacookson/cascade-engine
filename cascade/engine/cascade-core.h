@@ -44,13 +44,17 @@ struct stage {
 };
 
 // a remote rollback does not wait for its reply: a failure comes back with the next reply
-// a remote stage has one sequence: seq must be 0 for it
 static bool stage_seq_rm(stage & s, llama_pos p0, llama_seq_id seq = 0) {
-    return s.rem ? s.rem->post(cnet::OP_SEQ_RM, p0) : llama_memory_seq_rm(llama_get_memory(s.ctx), seq, p0, -1);
+    return s.rem ? s.rem->post(cnet::OP_SEQ_RM, p0, seq) : llama_memory_seq_rm(llama_get_memory(s.ctx), seq, p0, -1);
 }
 
 static bool stage_kv_rm(stage & s, llama_pos p0, llama_seq_id seq = 0) {
-    return s.rem ? s.rem->post(cnet::OP_KV_RM, p0) : llama_cascade_kv_rm(s.ctx, seq, p0);
+    return s.rem ? s.rem->post(cnet::OP_KV_RM, p0, seq) : llama_cascade_kv_rm(s.ctx, seq, p0);
+}
+
+// drop one whole sequence
+static bool stage_seq_clear(stage & s, llama_seq_id seq) {
+    return s.rem ? s.rem->post(cnet::OP_SEQ_CLEAR, 0, seq) : llama_memory_seq_rm(llama_get_memory(s.ctx), seq, -1, -1);
 }
 
 static void stage_clear(stage & s) {
@@ -64,7 +68,7 @@ static void stage_clear(stage & s) {
 // partial sequence state; a remote stage keeps it and returns a handle
 static std::vector<uint8_t> stage_state_get(stage & s, llama_seq_id seq = 0) {
     if (s.rem) {
-        return s.rem->state_get();
+        return s.rem->state_get(seq);
     }
     std::vector<uint8_t> b(llama_state_seq_get_size_ext(s.ctx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
     b.resize(llama_state_seq_get_data_ext(s.ctx, b.data(), b.size(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
@@ -73,15 +77,16 @@ static std::vector<uint8_t> stage_state_get(stage & s, llama_seq_id seq = 0) {
 
 static bool stage_state_set(stage & s, const std::vector<uint8_t> & b, llama_seq_id seq = 0) {
     if (s.rem) {
-        return s.rem->state_set(b);
+        return s.rem->state_set(b, seq);
     }
     return llama_state_seq_set_data_ext(s.ctx, b.data(), b.size(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == b.size();
 }
 
 // a middle stage on another machine: the input rows go out, its output rows come back
-static bool stage_remote_decode(stage & s, const llama_token * toks, llama_pos pos0, int n, const float * hc, const float ** out) {
+static bool stage_remote_decode(stage & s, const llama_token * toks, llama_pos pos0, int n, const float * hc, const float ** out,
+        llama_seq_id seq = 0) {
     const auto t0 = clk::now();
-    if (!s.rem->decode(toks, pos0, n, hc)) {
+    if (!s.rem->decode(toks, pos0, n, hc, seq)) {
         LOG_ERR("cascade: remote stage [%d, %d) decode failed at pos %d (n = %d)\n", s.il_begin, s.il_end, pos0, n);
         return false;
     }
@@ -345,7 +350,7 @@ static bool chain_decode(std::vector<stage> & st, const std::vector<llama_token>
             if (st[s].rem) {
                 const auto t0 = clk::now();
                 const float * out = nullptr;
-                if (last_stage || s == 0 || !stage_remote_decode(st[s], toks.data() + off, pos0 + (llama_pos) off, n, hc.data(), &out)) {
+                if (last_stage || s == 0 || !stage_remote_decode(st[s], toks.data() + off, pos0 + (llama_pos) off, n, hc.data(), &out, seq)) {
                     return false;
                 }
                 hc.assign(out, out + (size_t) n*n_hc);
@@ -430,7 +435,7 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
                 const int n = (int) std::min<size_t>(n_ubatch, toks.size() - off);
                 const bool snap = on_chunk && want_state && want_state(s, off + n);
                 const auto t0 = clk::now();
-                const bool ok = R.send_decode(toks.data() + off, pos0 + (llama_pos) off, n, out[s - 1][c].data(), snap);
+                const bool ok = R.send_decode(toks.data() + off, pos0 + (llama_pos) off, n, out[s - 1][c].data(), snap, seq);
                 ms_send += ms_since(t0);
                 std::vector<float>().swap(out[s - 1][c]);
                 if (!ok) {
@@ -503,7 +508,7 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
                 if (st[s].rem) {
                     const auto t0 = clk::now();
                     const float * o = nullptr;
-                    if (last_stage || s == 0 || !stage_remote_decode(st[s], toks.data() + off, pos0 + (llama_pos) off, n, out[s - 1][c].data(), &o)) {
+                    if (last_stage || s == 0 || !stage_remote_decode(st[s], toks.data() + off, pos0 + (llama_pos) off, n, out[s - 1][c].data(), &o, seq)) {
                         failed = true;
                         cv.notify_all();
                         break;
@@ -572,9 +577,9 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
     return !failed;
 }
 
-// one decode step of several sequences, one token each, through local stages; the last stage outputs logits for
-// every row (batch index i = row i). The rows must be in increasing sequence order: a multi-sequence ubatch keeps
-// the sequences in the order they first appear in the batch, and the stream rows follow the ubatch order.
+// one decode step of several sequences through the stages; the last stage outputs logits for every row (batch index
+// i = row i). The rows must be grouped by sequence, in increasing sequence order, the same count for each sequence:
+// such a batch is one ubatch in batch order, and the stream rows follow the ubatch order.
 static bool chain_step(std::vector<stage> & st, const std::vector<llama_token> & toks, const std::vector<llama_pos> & pos,
         const std::vector<llama_seq_id> & seqs, int32_t n_hc) {
     const int n = (int) toks.size();
@@ -583,8 +588,15 @@ static bool chain_step(std::vector<stage> & st, const std::vector<llama_token> &
     for (size_t s = 0; s < st.size(); ++s) {
         const bool last_stage = s + 1 == st.size();
         if (st[s].rem) {
-            LOG_ERR("cascade: a remote stage takes one sequence only\n");
-            return false;
+            const auto t0 = clk::now();
+            if (last_stage || s == 0 || !st[s].rem->decode_multi(toks.data(), pos.data(), seqs.data(), n, hc.data())) {
+                LOG_ERR("cascade: remote stage [%d, %d) decode of %d rows failed\n", st[s].il_begin, st[s].il_end, n);
+                return false;
+            }
+            st[s].rem->ms_net += ms_since(t0);
+            hc.assign(st[s].rem->rows.begin(), st[s].rem->rows.end());
+            st[s].ms += ms_since(t0);
+            continue;
         }
         common_batch batch(st[s].ctx);
         for (int i = 0; i < n; ++i) {
@@ -624,10 +636,11 @@ struct mtp_state {
 };
 
 // add entries (tok[i] at pos0 + i, state row h[i]) to the MTP context, output on the last one; returns false on error
-static bool mtp_feed(mtp_state & m, const std::vector<llama_token> & toks, llama_pos pos0, const std::vector<const float *> & h, bool out_last) {
+static bool mtp_feed(mtp_state & m, const std::vector<llama_token> & toks, llama_pos pos0, const std::vector<const float *> & h, bool out_last,
+        llama_seq_id seq = 0) {
     common_batch batch(m.ctx);
     for (size_t i = 0; i < toks.size(); ++i) {
-        const int32_t idx = batch.add(toks[i], pos0 + (llama_pos) i, 0, out_last && i + 1 == toks.size());
+        const int32_t idx = batch.add(toks[i], pos0 + (llama_pos) i, seq, out_last && i + 1 == toks.size());
         batch.set_embd_state(idx, { h[i], 1, (size_t) m.n_embd });
     }
     if (llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
