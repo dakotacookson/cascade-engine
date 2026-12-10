@@ -340,8 +340,17 @@ a 256 MiB BAR1), and on aibox1 the two 3060s sit on Gen3 x1 and x2 links. Measur
 <sup>5</sup> Measured while the desktop was in use.
 
 A layer split moves one small row per stage boundary, so narrow links barely matter to it; tensor parallel moves data
-at every layer, so on links like these it is expected to lose. Stock tensor parallel is being measured on aibox1;
-results will go here. Memory clocks sit one step below maximum under CUDA load (P2 state); locking them would add
+at every layer, so on links like these it loses. Measured on aibox1, Qwen4, MTP 2 drafts, KV q8_0:
+
+| Qwen4, aibox1, decode / prompt reading (t/s) | 2K prompt | 32K prompt |
+|:---|---:|---:|
+| stock llama.cpp, tensor parallel (`-sm tensor`) | 55.8 / 380 | 51.8 / 713 |
+| stock llama.cpp, layer split | 86.8 / 780 | 74.7 / 1,358 |
+| **Cascade** | **94.6 / 1,646** | **96.5 / 2,800** |
+
+Tensor parallel decodes 31-36% slower than stock's own layer split here, and Cascade is 1.7-1.9x faster than it.
+Without direct card-to-card copies and with x1/x2 links, the sums at every layer cost more than the parallel work
+saves. Memory clocks sit one step below maximum under CUDA load (P2 state); locking them would add
 about 2% and needs root.
 
 ### Older cards: the Tesla P100
@@ -708,7 +717,7 @@ Mostly older gaming hardware in a home lab.
 - [x] GPU handoff between local stages, draft top-k on the GPU: 92.1 t/s at 253K
 - [ ] Draft acceptance on the dense 27B (7% behind stock at 32K)
 - [ ] Tuner: pick the main machine, measure the network
-- [ ] Tensor parallel inside a box: measure stock, then decide
+- [x] Stock tensor parallel measured: 31-36% slower than layer split on this rig (no P2P, x1/x2 links)
 - [ ] MoE expert kernels and prompt reading on the P100
 - [ ] 512K on one box with q4_0
 - [ ] Racetrack decode across boxes
