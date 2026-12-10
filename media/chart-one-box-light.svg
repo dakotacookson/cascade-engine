@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="406" viewBox="0 0 860 406" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="One machine: 3080 Ti + 2x 3060 (36 GB): Decode speed, tokens/s, higher is better">
+<rect width="860" height="406" rx="8" fill="#ffffff"/>
+<text x="24" y="34" font-size="17" font-weight="600" fill="#191919">One machine: 3080 Ti + 2x 3060 (36 GB)</text>
+<text x="24" y="56" font-size="13" fill="#666666">Decode speed, tokens/s, higher is better</text>
+<rect x="24" y="68" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="42" y="78.5" font-size="13" fill="#191919">Cascade</text>
+<rect x="122" y="68" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="140" y="78.5" font-size="13" fill="#191919">stock llama.cpp</text>
+<line x1="200.0" y1="88" x2="200.0" y2="376" stroke="#e6e6e6" stroke-width="1"/>
+<text x="200.0" y="392" font-size="11" text-anchor="middle" fill="#666666">0</text>
+<line x1="284.3" y1="88" x2="284.3" y2="376" stroke="#e6e6e6" stroke-width="1"/>
+<text x="284.3" y="392" font-size="11" text-anchor="middle" fill="#666666">50</text>
+<line x1="368.6" y1="88" x2="368.6" y2="376" stroke="#e6e6e6" stroke-width="1"/>
+<text x="368.6" y="392" font-size="11" text-anchor="middle" fill="#666666">100</text>
+<line x1="452.9" y1="88" x2="452.9" y2="376" stroke="#e6e6e6" stroke-width="1"/>
+<text x="452.9" y="392" font-size="11" text-anchor="middle" fill="#666666">150</text>
+<line x1="537.1" y1="88" x2="537.1" y2="376" stroke="#e6e6e6" stroke-width="1"/>
+<text x="537.1" y="392" font-size="11" text-anchor="middle" fill="#666666">200</text>
+<line x1="621.4" y1="88" x2="621.4" y2="376" stroke="#e6e6e6" stroke-width="1"/>
+<text x="621.4" y="392" font-size="11" text-anchor="middle" fill="#666666">250</text>
+<line x1="705.7" y1="88" x2="705.7" y2="376" stroke="#e6e6e6" stroke-width="1"/>
+<text x="705.7" y="392" font-size="11" text-anchor="middle" fill="#666666">300</text>
+<line x1="790.0" y1="88" x2="790.0" y2="376" stroke="#e6e6e6" stroke-width="1"/>
+<text x="790.0" y="392" font-size="11" text-anchor="middle" fill="#666666">350</text>
+<text x="188" y="106.0" font-size="13" font-weight="600" text-anchor="end" fill="#191919">Qwen4 35B-A3B</text>
+<text x="188" y="122.0" font-size="12" text-anchor="end" fill="#666666">~250K context</text>
+<path d="M200.0,92.0 H351.8 Q355.8,92.0 355.8,96.0 V104.0 Q355.8,108.0 351.8,108.0 H200.0 Z" fill="#257de0"/>
+<text x="361.8" y="104.5" font-size="12" font-weight="600" fill="#191919">92.4  (1.9x)</text>
+<path d="M200.0,110.0 H278.9 Q282.9,110.0 282.9,114.0 V122.0 Q282.9,126.0 278.9,126.0 H200.0 Z" fill="#f47230"/>
+<text x="288.9" y="122.5" font-size="12" fill="#666666">49.2</text>
+<text x="188" y="162.0" font-size="13" font-weight="600" text-anchor="end" fill="#191919">Qwen4 35B-A3B</text>
+<text x="188" y="178.0" font-size="12" text-anchor="end" fill="#666666">32K context</text>
+<path d="M200.0,148.0 H358.7 Q362.7,148.0 362.7,152.0 V160.0 Q362.7,164.0 358.7,164.0 H200.0 Z" fill="#257de0"/>
+<text x="368.7" y="160.5" font-size="12" font-weight="600" fill="#191919">96.5  (1.3x)</text>
+<path d="M200.0,166.0 H321.9 Q325.9,166.0 325.9,170.0 V178.0 Q325.9,182.0 321.9,182.0 H200.0 Z" fill="#f47230"/>
+<text x="331.9" y="178.5" font-size="12" fill="#666666">74.7</text>
+<text x="188" y="218.0" font-size="13" font-weight="600" text-anchor="end" fill="#191919">Qwen3.8 27B dense</text>
+<text x="188" y="234.0" font-size="12" text-anchor="end" fill="#666666">32K context</text>
+<path d="M200.0,204.0 H254.8 Q258.8,204.0 258.8,208.0 V216.0 Q258.8,220.0 254.8,220.0 H200.0 Z" fill="#257de0"/>
+<text x="264.8" y="216.5" font-size="12" font-weight="600" fill="#191919">34.9  (0.9x)</text>
+<path d="M200.0,222.0 H259.2 Q263.2,222.0 263.2,226.0 V234.0 Q263.2,238.0 259.2,238.0 H200.0 Z" fill="#f47230"/>
+<text x="269.2" y="234.5" font-size="12" fill="#666666">37.5</text>
+<text x="188" y="274.0" font-size="13" font-weight="600" text-anchor="end" fill="#191919">Qwen3.5 4B</text>
+<text x="188" y="290.0" font-size="12" text-anchor="end" fill="#666666">32K context</text>
+<path d="M200.0,260.0 H449.2 Q453.2,260.0 453.2,264.0 V272.0 Q453.2,276.0 449.2,276.0 H200.0 Z" fill="#257de0"/>
+<text x="459.2" y="272.5" font-size="12" font-weight="600" fill="#191919">150.2  (2.0x)</text>
+<path d="M200.0,278.0 H323.9 Q327.9,278.0 327.9,282.0 V290.0 Q327.9,294.0 323.9,294.0 H200.0 Z" fill="#f47230"/>
+<text x="333.9" y="290.5" font-size="12" fill="#666666">75.9</text>
+<text x="188" y="330.0" font-size="13" font-weight="600" text-anchor="end" fill="#191919">LFM3 2B</text>
+<text x="188" y="346.0" font-size="12" text-anchor="end" fill="#666666">32K context</text>
+<path d="M200.0,316.0 H733.4 Q737.4,316.0 737.4,320.0 V328.0 Q737.4,332.0 733.4,332.0 H200.0 Z" fill="#257de0"/>
+<text x="743.4" y="328.5" font-size="12" font-weight="600" fill="#191919">318.8  (1.9x)</text>
+<path d="M200.0,334.0 H484.8 Q488.8,334.0 488.8,338.0 V346.0 Q488.8,350.0 484.8,350.0 H200.0 Z" fill="#f47230"/>
+<text x="494.8" y="346.5" font-size="12" fill="#666666">171.3</text>
+<line x1="200" y1="88" x2="200" y2="376" stroke="#666666" stroke-width="1"/>
+</svg>

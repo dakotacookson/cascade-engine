@@ -1,0 +1,96 @@
+# Cascade Engine: settings
+
+
+Every cascade setting is a command-line flag, so it goes straight into a farm or llama-swap model config next to
+the usual `llama-server` flags. `llama-cascade-server --help` lists them. Each flag sets an environment variable of
+the same meaning (`--cascade-gpu-topk` -> `CASCADE_GPU_TOPK`); the variables still work, and a flag wins over one.
+On/off flags take `on` or `off`.
+
+| Flag | Default | What it does |
+|:---|:---|:---|
+| **Layout** | | |
+| `--cascade-gpu-layers DEV=A-B,...` | | layers per card (`CUDA0`, `ROCm1`, `Vulkan0`, ... as `--list-devices` shows them), any card order; writes the matching `--device`, `-ot` and `--tensor-split` |
+| `--cascade-ts A,B,C` | | tensor split when `-ts` is not given (the tuner's `--cascade-gpu-layers` is the measured way) |
+| `--cascade-split B1,B2,...` | | stage boundaries in layers |
+| `--cascade-remote I=HOST:PORT,...` | | stages run by another machine |
+| `--cascade-remote-wait SEC` | 900 | how long to wait for a remote stage at start |
+| `--cascade-skip-tensors REGEX` | | weights this process never reads (layers another machine runs) |
+| `--cascade-net-f16 on\|off` | off | send stream rows as f16 (smaller, not bit-exact) |
+| `--cascade-net-window N` | 2 | network requests in flight per stage |
+| `--cascade-pipe-lead N` | 4 | prompt chunks a stage may run ahead of the next |
+| `--cascade-pp on\|off` | | allow pipeline parallelism with tensor overrides |
+| `--cascade-ple-host on\|off` | on | keep the per-layer token table in host memory |
+| `--cascade-input-net on\|off` | on | host memory for graph inputs a stage leaves unused, so filling them cannot crash (the probe always on) |
+| **Stage server** (`--cascade-stage`) | | |
+| `--cascade-stage-layers BEGIN,END` | | layers this machine runs |
+| `--cascade-stage-listen HOST:PORT` | 0.0.0.0:47500 | where it listens |
+| `--cascade-stage-rs N` | 2 | recurrent state slots |
+| `--cascade-stage-max-states N` | 64 | saved states kept |
+| `--cascade-stage-firewall on\|off` | on | Windows: add a firewall rule for this program and port (asks for admin rights if needed) |
+| **Speculative decoding** | | |
+| `--cascade-mtp N` | from `--spec-draft-n-max` | MTP draft tokens per step, 0 off |
+| `--cascade-load-mtp on\|off` | on | load the MTP head even when drafting is off |
+| `--cascade-mtp-ubatch N` | 64 | ubatch of the draft context |
+| `--cascade-draft-vocab N` | 65536 for Qwen4, full otherwise | vocabulary rows the draft head scores; the tuner measures the best value per model |
+| `--cascade-spec-min-p P` | 0 | stop a draft below this probability |
+| `--cascade-spec-sample on\|off` | on | sampled (not greedy) verification |
+| `--cascade-spec-cost on\|off` | off | size drafts by measured step cost |
+| `--cascade-mtp-rank on\|off` | off | log the rank of each drafted token |
+| **Sampling and cache** | | |
+| `--cascade-gpu-topk N` | 64 | candidates picked on the GPU; 0 copies all logits |
+| `--cascade-ckpt-every N` | 16384 | prompt tokens between state checkpoints |
+| `--cascade-ckpt-max N` | 16 | checkpoints kept |
+| `--cascade-kpool-gpu`, `--cascade-kpool-view` | on | index pool on the GPU |
+| `--cascade-warmup on\|off` | on | warm-up pass at start |
+| `--cascade-early on\|off` | off | early-exit guess from each stage |
+| `CASCADE_HC_DEV=0` (variable only) | on | hand decode rows between local stages through the host instead of on the GPU; the step log then shows each stage's own compute time |
+| **Probe** (`--cascade-probe`) | | |
+| `--cascade-probe-out FILE` | stdout | where the report goes (a crash list goes to `FILE.skip`) |
+| `--cascade-probe-text FILE` | built-in sample | text the draft head is measured on (use your own workload for the best choice) |
+| **Older cards** | | |
+| `--p100-kernels on\|off` | on | FP16 matvec kernels on the Tesla P100 (only that card) |
+| `--p100-norm-fusion on\|off` | on | P100 norm + matvec fusion |
+| `--p100-act-cache on\|off` | on | P100 activation reuse between matvecs |
+| `--cuda-graphs-pascal on\|off` | off | CUDA graphs on Pascal cards (P100, GTX 10) |
+| **Other CUDA** | | |
+| `--cuda-p2p on\|off` | | direct copies between cards |
+| `--cuda-li-dec on\|off` | on | indexer decode kernel |
+| `--cuda-compact-chunked on\|off` | on | chunked attention over the selected keys |
+| `--cuda-cascade-fusion on\|off` | off | extra op fusion (sigmoid-mul-add, scale-silu) |
+| `--cuda-get-rows-full-block on\|off` | off | 256-thread `get_rows` blocks |
+| **Profiling and the harness** | | |
+| `--cascade-prof A:B` | | CUDA profiler from step A to step B |
+| `--cascade-host-prof on\|off` | off | host-side timing log |
+| `CASCADE_TRACE=FILE` (variable only) | | per-split timings as JSON lines; serializes the cards, so slower |
+| `--cascade-nseq N`, `--cascade-serve MODE` | | `llama-cascade-run` only |
+
+The P100 flags only change what runs on a P100; every other card runs exactly what it ran before. The `--cuda-*`
+and `--p100-*` flags do nothing on other backends.
+
+**Modes.** The first argument picks what `llama-cascade-server` runs; the rest are the usual flags:
+
+| Mode | What it runs |
+|:---|:---|
+| (none) | the OpenAI-compatible server |
+| `--cascade-stage` | a stage server for another machine's engine (same as `llama-cascade-stage`) |
+| `--cascade-probe` | the probe: measures this machine and writes a report for the tuner |
+| `--cascade-run` | the test harness (same as `llama-cascade-run`) |
+
+**Tuner** (`cascade-plan.py MAIN.json [REPORT=HOST:PORT ...]`):
+
+| Option | Default | What it does |
+|:---|:---|:---|
+| `--at N` | the probe's `--ctx-size` | cache fill to plan for |
+| `--draft N` | 2 (0 when the model has no MTP head) | draft tokens per step |
+| `--reserve-gb G` | 0.5 | memory left free on every card |
+| `--net-ms MS` | 2.1 | network cost per remote stage per step: round trip plus rows sent (see [2b](../README.md#2b-let-the-tuner-pick-the-layout)) |
+| `--measure-net` | | measure each remote `HOST:PORT` with TCP connects and use that, plus the rows' transfer time, instead of `--net-ms` |
+| `--net-gbps G` | this machine's network card (Linux) | with `--measure-net`: link speed for the rows' transfer time |
+| `--max-orders N` | 2000 | card orders tried one by one; above this a local search runs instead |
+| `--ctx-size N` | the probe's | context the server will run with; the cache is scaled to it |
+| `--cards M=DEV[+DEV],...` | every card | only these cards (`M`: 0 for the main machine, 1.. for the others in order) |
+| `--accept P` | 0.75 | draft acceptance assumed when choosing the draft vocabulary, only for probe reports that did not measure it |
+| `--use-all` | | only layouts that give layers to every listed machine |
+| `--scripts DIR` | | write `main.sh` (or `.cmd`) and one stage script per machine |
+| `--bin PATH` | the probed binary | engine binary the scripts run |
+| `--json` | | also print the plan as JSON |
