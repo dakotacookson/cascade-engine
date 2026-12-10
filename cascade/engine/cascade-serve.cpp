@@ -1631,8 +1631,8 @@ static std::string compat_reason(const common_params_sampling & s, int out_k) {
     if (s.mirostat != 0) {
         return "mirostat";
     }
-    if (out_k > 0 && s.n_probs > out_k) {
-        return "n_probs " + std::to_string(s.n_probs);
+    if (out_k > 0 && s.n_probs > 0) {
+        return "logprobs"; // probabilities over the whole vocabulary, as stock reports them
     }
     if (!s.reasoning_budget_start.empty() && !s.reasoning_budget_end.empty() &&
             (s.grammar_lazy || s.reasoning_budget_tokens >= 0 || s.reasoning_control)) {
