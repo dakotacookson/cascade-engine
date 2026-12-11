@@ -12,6 +12,7 @@
 #include "cascade-net.h"
 
 #include <atomic>
+#include <memory>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -156,6 +157,69 @@ struct request {
 struct reply_msg {
     cnet::rep_hdr r{};
     std::vector<uint8_t> body;
+    bool fwd = false;      // not a reply: the request passed on to the next stage of a chain
+    cnet::req_hdr fh{};    // its header
+};
+
+// one engine connection, and the link from the stage before this one when it is chained
+struct session {
+    bqueue<request> requests;
+    bqueue<reply_msg> replies;
+    std::mutex m;
+    std::vector<std::thread> readers;
+    std::vector<int> fds;
+    uint64_t max_bytes = 0;
+
+    // reads requests from fd into the queue until it closes; the engine's connection closing ends the session, a
+    // chain link closing (the engine took the chain apart) does not
+    void add_reader(int fd, bool ends_session) {
+        std::lock_guard<std::mutex> lk(m);
+        fds.push_back(fd);
+        readers.emplace_back([this, fd, ends_session] {
+            for (;;) {
+                request q;
+                if (!cnet::recv_all(fd, &q.h, sizeof(q.h))) {
+                    break;
+                }
+                // a request carries at most a full batch of token ids and f32 rows
+                if (q.h.bytes > max_bytes) {
+                    LOG_ERR("cascade-stage: request of %llu bytes refused\n", (unsigned long long) q.h.bytes);
+                    break;
+                }
+                q.in.resize(q.h.bytes);
+                if (q.h.bytes && !cnet::recv_all(fd, q.in.data(), q.h.bytes)) {
+                    break;
+                }
+                const bool bye = q.h.op == cnet::OP_BYE;
+                if (!requests.push(std::move(q)) || bye) {
+                    break;
+                }
+            }
+            if (ends_session) {
+                requests.close();
+            }
+        });
+    }
+    void stop() {
+        requests.close();
+        replies.close();
+        std::vector<std::thread> rs;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            for (int fd : fds) {
+                ::shutdown(fd, SHUT_RDWR);
+            }
+            rs.swap(readers);
+        }
+        for (auto & t : rs) {
+            t.join();
+        }
+        std::lock_guard<std::mutex> lk(m);
+        for (size_t i = 1; i < fds.size(); ++i) {
+            cnet::close_socket(fds[i]); // fds[0], the engine's, is closed by the accept loop
+        }
+        fds.clear();
+    }
 };
 
 struct stage_host {
@@ -168,6 +232,7 @@ struct stage_host {
     size_t max_states = 64;
     std::vector<float> rows;
     int32_t sticky = 0; // the failure of a request that had no reply
+    int next_fd = -1;   // chained: the link to the next stage, which gets every request after this one ran it
     bool kv_unified_1 = false; // the flags' kv_unified, used with one sequence
 
     uint64_t save_state(llama_seq_id seq) {
@@ -322,10 +387,63 @@ struct stage_host {
                     llama_state_seq_set_data_ext(ctx, it->second.data(), it->second.size(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == it->second.size();
                 status = set ? 0 : 1;
             } break;
+            case cnet::OP_CHAIN: {
+                if (next_fd >= 0) {
+                    cnet::close_socket(next_fd);
+                    next_fd = -1;
+                }
+                const std::string next(q.in.begin(), q.in.end());
+                if (!next.empty()) {
+                    next_fd = cnet::dial(next);
+                    cnet::req_hdr j{cnet::OP_JOIN, 0, 0, 0, 0};
+                    if (next_fd < 0 || !cnet::send_v(next_fd, &j, sizeof(j))) {
+                        LOG_ERR("cascade-stage: cannot reach the next stage at %s\n", next.c_str());
+                        if (next_fd >= 0) {
+                            cnet::close_socket(next_fd);
+                        }
+                        next_fd = -1;
+                        status = 11;
+                    } else {
+                        LOG_INF("cascade-stage: chained to the next stage at %s\n", next.c_str());
+                    }
+                }
+            } break;
+            case cnet::OP_PING:
+                break;
+            case cnet::OP_FAIL:
+                status = q.h.a;
+                break;
             case cnet::OP_BYE:
                 return false;
             default:
                 status = 9;
+        }
+        // chained: the request goes on to the next stage instead of a reply (the last stage replies to the engine)
+        if (next_fd >= 0 && q.h.op != cnet::OP_HELLO && q.h.op != cnet::OP_CHAIN) {
+            reply_msg f;
+            f.fwd = true;
+            f.fh  = q.h;
+            if (status != 0) {
+                f.fh.op = cnet::OP_FAIL;
+                f.fh.a  = status;
+                f.fh.bytes = 0;
+            } else if (q.h.op == cnet::OP_DECODE) {
+                // the token part of the request, then this stage's output rows (the state handle stays here: every
+                // stage of a chain numbers its states the same way)
+                const size_t tok_bytes = (size_t) q.h.n*sizeof(llama_token)*((q.h.flags & cnet::F_MULTI) ? 3 : 1);
+                size_t rb = m.body.size();
+                if ((q.h.flags & cnet::F_SNAP) && !(q.h.flags & cnet::F_MULTI) && rb >= 8) {
+                    rb -= 8;
+                }
+                f.body.reserve(tok_bytes + rb);
+                f.body.insert(f.body.end(), q.in.begin(), q.in.begin() + tok_bytes);
+                f.body.insert(f.body.end(), m.body.begin(), m.body.begin() + rb);
+                f.fh.bytes = f.body.size();
+            } else {
+                f.body = std::move(q.in);
+            }
+            replies.push(std::move(f));
+            return true;
         }
         if (q.h.flags & cnet::F_NOREPLY) {
             if (status != 0 && sticky == 0) {
@@ -351,53 +469,36 @@ struct stage_host {
         return true;
     }
 
-    // the next request is read while this one computes, the last reply is sent meanwhile too
-    void serve(int fd) {
-        const uint64_t max_req_bytes = (uint64_t) llama_n_batch(ctx)*(3*sizeof(llama_token) + (uint64_t) n_hc*sizeof(float)) + 64;
-        bqueue<request> requests;
-        bqueue<reply_msg> replies;
-        std::thread reader([&] {
-            for (;;) {
-                request q;
-                if (!cnet::recv_all(fd, &q.h, sizeof(q.h))) {
-                    break;
-                }
-                // a request carries at most a full batch of token ids and f32 rows
-                if (q.h.bytes > max_req_bytes) {
-                    LOG_ERR("cascade-stage: request of %llu bytes refused\n", (unsigned long long) q.h.bytes);
-                    break;
-                }
-                q.in.resize(q.h.bytes);
-                if (q.h.bytes && !cnet::recv_all(fd, q.in.data(), q.h.bytes)) {
-                    break;
-                }
-                const bool bye = q.h.op == cnet::OP_BYE;
-                if (!requests.push(std::move(q)) || bye) {
-                    break;
-                }
-            }
-            requests.close();
-        });
+    // the next request is read while this one computes, the last reply is sent meanwhile too. The accept loop read
+    // the first request; a chain link joins later through the session
+    void serve(session & S, int fd, request first) {
+        S.max_bytes = (uint64_t) llama_n_batch(ctx)*(3*sizeof(llama_token) + (uint64_t) n_hc*sizeof(float)) + 64;
+        S.requests.push(std::move(first));
+        S.add_reader(fd, true);
         std::thread writer([&] {
             reply_msg m;
-            while (replies.pop(m)) {
-                if (!cnet::send_v(fd, &m.r, sizeof(m.r), m.body.data(), m.body.size())) {
+            while (S.replies.pop(m)) {
+                const bool ok = m.fwd ? next_fd >= 0 && cnet::send_v(next_fd, &m.fh, sizeof(m.fh), m.body.data(), m.body.size())
+                                      : cnet::send_v(fd, &m.r, sizeof(m.r), m.body.data(), m.body.size());
+                if (!ok) {
                     break;
                 }
             }
-            replies.close();
+            S.replies.close();
         });
         request q;
-        while (requests.pop(q)) {
-            if (!handle(q, replies)) {
+        while (S.requests.pop(q)) {
+            if (!handle(q, S.replies)) {
                 break;
             }
         }
-        replies.close();
-        requests.close();
-        ::shutdown(fd, SHUT_RDWR);
-        reader.join();
+        S.replies.close();
         writer.join();
+        S.stop();
+        if (next_fd >= 0) {
+            cnet::close_socket(next_fd);
+            next_fd = -1;
+        }
     }
 };
 
@@ -471,19 +572,60 @@ int cascade_stage_main(int argc, char ** argv) {
         return 1;
     }
     LOG_INF("cascade-stage: READY, listening on %s\n", listen_on.c_str());
+    std::mutex am;
+    std::shared_ptr<session> active;
+    std::thread sess;
     for (;;) {
         const int fd = (int) ::accept(ls, nullptr, nullptr);
         if (fd < 0) {
             continue;
         }
         cnet::tune(fd);
+        request first;
+        if (!cnet::recv_all(fd, &first.h, sizeof(first.h)) || first.h.bytes > (1u << 20)) {
+            cnet::close_socket(fd);
+            continue;
+        }
+        first.in.resize(first.h.bytes);
+        if (first.h.bytes && !cnet::recv_all(fd, first.in.data(), first.h.bytes)) {
+            cnet::close_socket(fd);
+            continue;
+        }
+        if (first.h.op == cnet::OP_JOIN) {
+            // the stage before this one in a chain: its requests feed the running session
+            std::lock_guard<std::mutex> lk(am);
+            if (active) {
+                LOG_INF("cascade-stage: the stage before this one joined (chain)\n");
+                active->add_reader(fd, false);
+            } else {
+                cnet::close_socket(fd);
+            }
+            continue;
+        }
+        if (sess.joinable()) {
+            sess.join(); // the engine before this one leaves first
+        }
         llama_memory_clear(llama_get_memory(sh.ctx), true);
         sh.states.clear();
-        LOG_INF("cascade-stage: engine connected\n");
+        sh.next_id = 1; // a chain's stages number their states alike from the start
         sh.sticky = 0;
-        sh.serve(fd);
-        cnet::close_socket(fd);
-        LOG_INF("cascade-stage: engine disconnected\n");
+        auto S = std::make_shared<session>();
+        {
+            std::lock_guard<std::mutex> lk(am);
+            active = S;
+        }
+        LOG_INF("cascade-stage: engine connected\n");
+        sess = std::thread([&sh, &am, &active, S, fd, first = std::move(first)]() mutable {
+            sh.serve(*S, fd, std::move(first));
+            {
+                std::lock_guard<std::mutex> lk(am);
+                if (active == S) {
+                    active.reset();
+                }
+            }
+            cnet::close_socket(fd);
+            LOG_INF("cascade-stage: engine disconnected\n");
+        });
     }
 }
 

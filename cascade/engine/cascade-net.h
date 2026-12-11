@@ -41,6 +41,7 @@ typedef SSIZE_T ssize_t;
 #include <chrono>
 #include <cstdlib>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <cstdint>
@@ -67,7 +68,7 @@ static void close_socket(int fd) { ::close(fd); }
 #endif
 
 // both sides must speak the same version: HELLO carries it, a mismatch is refused
-static const uint32_t PROTO_VERSION = 2;
+static const uint32_t PROTO_VERSION = 3;
 
 enum op : uint32_t {
     OP_HELLO     = 1, // a = wanted n_ctx (0 = keep; the stage rebuilds its context to fit); payload: u32 version, u32 sequences;
@@ -82,6 +83,12 @@ enum op : uint32_t {
     OP_STATE_SET = 7, // payload: u64 handle
     OP_BYE       = 8,
     OP_SEQ_CLEAR = 9, // drop the whole sequence
+    // chains (two or more remote stages in a row): the engine sends to the first stage, each stage runs a request and
+    // passes it on (a DECODE with its own output rows), the last one replies to the engine
+    OP_CHAIN     = 10, // payload: "host:port" of the next stage, which this stage dials and joins; empty: leave the chain
+    OP_JOIN      = 11, // the first message of a stage on its link to the next one; no reply
+    OP_PING      = 12, // nothing to do; reply empty (passed on in a chain)
+    OP_FAIL      = 13, // a stage before this one failed with status a: the last stage replies with it
 };
 
 // flags in the request header
@@ -323,6 +330,8 @@ static bool unpack_rows(const uint8_t * src, size_t bytes, size_t n, bool f16, f
 // the engine side of one remote stage
 struct remote_stage {
     int fd = -1;
+    int fd_rx = -1;              // a chain: replies come from its last stage's connection, requests go to fd
+    std::vector<int> members;    // a chain: the connections of its stages after the first, closed with it
     int32_t n_hc = 0, il_begin = 0, il_end = 0;
     uint32_t n_ctx = 0;
     uint32_t n_seq = 1;
@@ -337,14 +346,21 @@ struct remote_stage {
     std::vector<uint8_t> snap;   // the handle of the last F_SNAP reply, taken by state_get
 
     ~remote_stage() {
+        req_hdr h{OP_BYE, 0, 0, F_NOREPLY, 0};
         if (fd >= 0) {
-            req_hdr h{OP_BYE, 0, 0, F_NOREPLY, 0};
             send_v(fd, &h, sizeof(h));
             close_socket(fd);
         }
+        for (int m : members) {
+            send_v(m, &h, sizeof(h));
+            close_socket(m);
+        }
     }
 
+    int rx() const { return fd_rx >= 0 ? fd_rx : fd; }
+
     bool recv_reply(rep_hdr & r) {
+        const int fd = rx();
         if (!recv_all(fd, &r, sizeof(r))) {
             return false;
         }
@@ -354,6 +370,26 @@ struct remote_stage {
         }
         wire.resize(r.bytes);
         return r.bytes == 0 || recv_all(fd, wire.data(), r.bytes);
+    }
+
+    // median round trip of an empty request, ms (through the whole chain for a chain)
+    double ping_ms(int n = 9) {
+        std::vector<double> t;
+        for (int i = 0; i < n; ++i) {
+            rep_hdr r{};
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!call(OP_PING, 0, 0, nullptr, 0, nullptr, 0, r) || r.status != 0) {
+                return -1;
+            }
+            t.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        std::sort(t.begin(), t.end());
+        return t[t.size()/2];
+    }
+
+    bool chain_to(const std::string & next) {
+        rep_hdr r{};
+        return call(OP_CHAIN, 0, 0, next.data(), next.size(), nullptr, 0, r) && r.status == 0;
     }
 
     bool call(uint32_t op, int32_t a, uint32_t n, const void * p1, size_t b1, const void * p2, size_t b2, rep_hdr & r, int32_t seq = 0) {
@@ -494,5 +530,68 @@ struct remote_stage {
         return handle.size() == 8 && call(OP_STATE_SET, 0, 0, handle.data(), 8, nullptr, 0, r, seq) && r.status == 0;
     }
 };
+
+// Two or more remote stages next to each other (connected, in layer order) as one stage: requests go to the first,
+// each stage runs them and passes them on, the last replies. One network trip per stage instead of two (there and
+// back for each). mode 1 always; mode 2 (auto) keeps the chain only when an empty request through it is faster than
+// one to each stage in turn, as measured here. Returns null when the stages stay apart; why says what was found.
+static std::shared_ptr<remote_stage> make_chain(std::vector<std::shared_ptr<remote_stage>> & mem,
+        const std::vector<std::string> & addrs, int mode, std::string & why) {
+    char b[256];
+    for (size_t k = 0; k + 1 < mem.size(); ++k) {
+        if (mem[k]->il_end != mem[k + 1]->il_begin) {
+            why = "the stages are not next to each other";
+            return nullptr;
+        }
+    }
+    double star = 0;
+    for (auto & m : mem) {
+        const double t = m->ping_ms();
+        if (t < 0) {
+            why = "a stage did not answer";
+            return nullptr;
+        }
+        star += t;
+    }
+    for (size_t k = 0; k + 1 < mem.size(); ++k) {
+        if (!mem[k]->chain_to(addrs[k + 1])) {
+            for (size_t u = 0; u < k; ++u) {
+                mem[u]->chain_to("");
+            }
+            why = "stage " + addrs[k] + " cannot reach " + addrs[k + 1];
+            return nullptr;
+        }
+    }
+    auto c = std::make_shared<remote_stage>();
+    c->fd       = mem.front()->fd;
+    c->fd_rx    = mem.back()->fd;
+    c->n_hc     = mem.front()->n_hc;
+    c->il_begin = mem.front()->il_begin;
+    c->il_end   = mem.back()->il_end;
+    c->n_seq    = mem.front()->n_seq;
+    c->f16      = mem.front()->f16;
+    c->n_ctx    = mem.front()->n_ctx;
+    for (auto & m : mem) {
+        c->n_ctx = std::min(c->n_ctx, m->n_ctx);
+    }
+    const double chain = c->ping_ms();
+    snprintf(b, sizeof(b), "empty request through the chain %.2f ms, to each stage in turn %.2f ms", chain, star);
+    why = b;
+    if (chain < 0 || (mode == 2 && chain >= star)) {
+        c->fd = -1; // still owned by mem
+        c->fd_rx = -1;
+        for (size_t k = 0; k + 1 < mem.size(); ++k) {
+            mem[k]->chain_to("");
+        }
+        return nullptr;
+    }
+    for (size_t k = 1; k < mem.size(); ++k) {
+        c->members.push_back(mem[k]->fd);
+    }
+    for (auto & m : mem) {
+        m->fd = -1; // the chain owns the connections now
+    }
+    return c;
+}
 
 } // namespace cnet

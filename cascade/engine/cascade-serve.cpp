@@ -146,6 +146,7 @@ struct engine {
     int   look_n     = 12; // n-gram that must match the end of the text
     int   look_short = 4;  // without a look_n match, a second try with this shorter n-gram (0 = none)
     bool  spec_pipe  = true; // lookup drafts: the first stages start on the next draft batch while the last checks this one
+    bool  spec_stream = false; // pipelined drafts go to a remote stage without waiting for the replies before (chains always)
     llama_token tok_im_start = LLAMA_TOKEN_NULL;
 
     // prompt cache, one per sequence
@@ -250,6 +251,7 @@ struct engine {
         n_look = (int) params.speculative.ngram_simple.size_m;
         look_n = std::max<int>(1, params.speculative.ngram_simple.size_n);
         spec_pipe = env_int("CASCADE_SPEC_PIPE", 1) != 0;
+        spec_stream = env_int("CASCADE_SPEC_STREAM", 0) != 0;
         look_short = std::max(0, env_int("CASCADE_LOOKUP_SHORT", 4));
         if (look_short >= look_n) {
             look_short = 0;
@@ -278,25 +280,67 @@ struct engine {
                 s.il_begin = bounds[i];
                 s.il_end   = bounds[i + 1];
                 if (remote.count((int) i)) {
-                    if (i == 0 || i + 2 == bounds.size()) {
-                        LOG_ERR("cascade-serve: stage %zu cannot be remote, only a middle stage can\n", i);
+                    // remote stages next to each other: [i, j]
+                    size_t j = i;
+                    while (j + 2 < bounds.size() && remote.count((int) j + 1)) {
+                        j++;
+                    }
+                    if (i == 0 || j + 2 == bounds.size()) {
+                        LOG_ERR("cascade-serve: stage %zu cannot be remote, only a middle stage can\n", i == 0 ? i : j);
                         return false;
                     }
-                    s.rem = std::make_shared<cnet::remote_stage>();
-                    s.rem->f16 = rows_f16;
-                    // the stage server may still be loading (CASCADE_REMOTE_WAIT seconds); it resizes its window to ours
-                    if (!s.rem->connect(remote[(int) i], cp.n_ctx, env_int("CASCADE_REMOTE_WAIT", 900), (uint32_t) n_par)) {
-                        LOG_ERR("cascade-serve: cannot reach the stage server at %s\n", remote[(int) i].c_str());
-                        return false;
+                    std::vector<std::shared_ptr<cnet::remote_stage>> mem;
+                    std::vector<std::string> addrs;
+                    for (size_t k = i; k <= j; ++k) {
+                        auto r = std::make_shared<cnet::remote_stage>();
+                        r->f16 = rows_f16;
+                        const std::string & a = remote[(int) k];
+                        const int b0 = bounds[k], b1 = bounds[k + 1];
+                        // the stage server may still be loading (CASCADE_REMOTE_WAIT seconds); it resizes its window to ours
+                        if (!r->connect(a, cp.n_ctx, env_int("CASCADE_REMOTE_WAIT", 900), (uint32_t) n_par)) {
+                            LOG_ERR("cascade-serve: cannot reach the stage server at %s\n", a.c_str());
+                            return false;
+                        }
+                        if (r->n_hc != n_hc || r->il_begin != b0 || r->il_end != b1 || r->n_ctx < cp.n_ctx) {
+                            LOG_ERR("cascade-serve: the stage server at %s has layers [%d, %d), n_hc %d, n_ctx %u; this stage needs [%d, %d), n_hc %d, n_ctx %u\n",
+                                    a.c_str(), r->il_begin, r->il_end, r->n_hc, r->n_ctx, b0, b1, n_hc, cp.n_ctx);
+                            return false;
+                        }
+                        mem.push_back(r);
+                        addrs.push_back(a);
                     }
-                    if (s.rem->n_hc != n_hc || s.rem->il_begin != s.il_begin || s.rem->il_end != s.il_end || s.rem->n_ctx < cp.n_ctx) {
-                        LOG_ERR("cascade-serve: the stage server at %s has layers [%d, %d), n_hc %d, n_ctx %u; this stage needs [%d, %d), n_hc %d, n_ctx %u\n",
-                                remote[(int) i].c_str(), s.rem->il_begin, s.rem->il_end, s.rem->n_hc, s.rem->n_ctx, s.il_begin, s.il_end, n_hc, cp.n_ctx);
-                        return false;
+                    // --cascade-chain: auto (default) chains them when that measures faster, on always, off never
+                    const char * cm = getenv("CASCADE_CHAIN");
+                    const std::string cms = cm && *cm ? cm : "auto";
+                    const int mode = cms == "off" || cms == "0" ? 0 : (cms == "on" || cms == "1" ? 1 : 2);
+                    std::shared_ptr<cnet::remote_stage> chain;
+                    if (mem.size() > 1 && mode != 0) {
+                        std::string why;
+                        chain = cnet::make_chain(mem, addrs, mode, why);
+                        LOG_INF("cascade-serve: stages %zu-%zu %s a chain: %s\n", i, j, chain ? "run as" : "do not run as", why.c_str());
                     }
-                    st.push_back(s);
-                    LOG_INF("cascade-serve: stage %zu = layers [%d, %d) on %s%s\n", i, s.il_begin, s.il_end, remote[(int) i].c_str(),
-                            rows_f16 ? " (f16 rows)" : "");
+                    if (chain) {
+                        s.il_end = bounds[j + 1];
+                        s.rem = chain;
+                        st.push_back(s);
+                        std::string list;
+                        for (const auto & a : addrs) {
+                            list += (list.empty() ? "" : " -> ") + a;
+                        }
+                        LOG_INF("cascade-serve: stage %zu = layers [%d, %d) on the chain %s%s\n", i, s.il_begin, s.il_end, list.c_str(),
+                                rows_f16 ? " (f16 rows)" : "");
+                    } else {
+                        for (size_t k = i; k <= j; ++k) {
+                            stage r;
+                            r.il_begin = bounds[k];
+                            r.il_end   = bounds[k + 1];
+                            r.rem      = mem[k - i];
+                            st.push_back(r);
+                            LOG_INF("cascade-serve: stage %zu = layers [%d, %d) on %s%s\n", k, r.il_begin, r.il_end, addrs[k - i].c_str(),
+                                    rows_f16 ? " (f16 rows)" : "");
+                        }
+                    }
+                    i = j;
                     continue;
                 }
                 llama_context_params c = cp;
@@ -783,6 +827,86 @@ struct engine {
         });
         // the middle stages
         for (int s = 1; s + 1 < n_st; ++s) {
+            if (st[s].rem && (st[s].rem->fd_rx >= 0 || spec_stream)) {
+                // a remote stage streams: batches go out as they come and the replies are read in order, so a chain's
+                // stages (or the network and the remote card) work on several batches at once. A batch sent before a
+                // rejection cannot be called back: its reply is read and dropped.
+                auto fl   = std::make_shared<std::deque<pbatch>>(); // sent, reply not read yet (under pm)
+                auto done = std::make_shared<bool>(false);          // the sender stopped
+                th.emplace_back([&, s, fl, done]() {
+                    llama_pos np = p;
+                    double ms = 0;
+                    for (;;) {
+                        pbatch b;
+                        {
+                            std::unique_lock<std::mutex> lk(pm);
+                            pcv.wait(lk, [&] { return stop || failed || !inq[s].empty(); });
+                            if (stop || failed) {
+                                *done = true;
+                                st[s].ms += ms;
+                                pcv.notify_all();
+                                return;
+                            }
+                            b = std::move(inq[s].front());
+                            inq[s].pop_front();
+                            if (b.epoch != epoch) {
+                                continue;
+                            }
+                        }
+                        const auto t0 = clk::now();
+                        const int n = (int) b.t.size();
+                        if ((b.pos < np && !stage_seq_rm(st[s], b.pos)) ||
+                                !st[s].rem->send_decode(b.t.data(), b.pos, n, b.rows.data(), false, 0)) {
+                            LOG_ERR("cascade-serve: remote stage [%d, %d) send failed at pos %d\n", st[s].il_begin, st[s].il_end, b.pos);
+                            std::lock_guard<std::mutex> lk(pm);
+                            *done = true;
+                            failed = true;
+                            pcv.notify_all();
+                            return;
+                        }
+                        np = b.pos + n;
+                        ms += ms_since(t0);
+                        std::vector<float>().swap(b.rows);
+                        std::lock_guard<std::mutex> lk(pm);
+                        fl->push_back(std::move(b));
+                        pcv.notify_all();
+                    }
+                });
+                th.emplace_back([&, s, fl, done]() {
+                    double ms = 0;
+                    for (;;) {
+                        pbatch b;
+                        {
+                            std::unique_lock<std::mutex> lk(pm);
+                            // after a stop the replies of what was sent are still read, so the connection stays in step
+                            pcv.wait(lk, [&] { return failed || !fl->empty() || *done; });
+                            if (failed || fl->empty()) {
+                                st[s].ms += ms;
+                                return;
+                            }
+                            b = std::move(fl->front());
+                            fl->pop_front();
+                        }
+                        const auto t0 = clk::now();
+                        const int n = (int) b.t.size();
+                        if (!st[s].rem->recv_decode(n)) {
+                            LOG_ERR("cascade-serve: remote stage [%d, %d) failed at pos %d\n", st[s].il_begin, st[s].il_end, b.pos);
+                            fail();
+                            std::lock_guard<std::mutex> lk(pm);
+                            st[s].ms += ms;
+                            return;
+                        }
+                        ms += ms_since(t0);
+                        b.rows.assign(st[s].rem->rows.begin(), st[s].rem->rows.end());
+                        std::lock_guard<std::mutex> lk(pm);
+                        if (b.epoch == epoch && !stop) {
+                            inq[s + 1].push_back(std::move(b));
+                            pcv.notify_all();
+                        }
+                    }
+                });
+                continue;
+            }
             th.emplace_back([&, s]() {
                 llama_pos np = p;
                 for (;;) {
