@@ -31,6 +31,7 @@
 // CASCADE_PROMPT_SPAN (prompt chunks per step when no slot is generating, default 8).
 
 #include "cascade-args.h"
+#include "cascade-load.h"
 #include "cascade-core.h"
 
 #include "build-info.h"
@@ -2308,6 +2309,7 @@ int main(int argc, char ** argv) {
     if (!cargs.ok || !common_params_parse(cargs.argc(), cargs.argv(), params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+    cascade_network_load(params);
     llama_backend_init();
     llama_numa_init(params.numa);
 

@@ -8,6 +8,7 @@
 // the window or ask for more sequences (the engine's --parallel slots; the context is rebuilt, the model stays loaded).
 
 #include "cascade-args.h"
+#include "cascade-load.h"
 #include "cascade-core.h"
 #include "cascade-net.h"
 
@@ -509,6 +510,7 @@ int cascade_stage_main(int argc, char ** argv) {
     if (!cargs.ok || !common_params_parse(cargs.argc(), cargs.argv(), params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+    cascade_network_load(params);
     llama_backend_init();
     llama_numa_init(params.numa);
     params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };

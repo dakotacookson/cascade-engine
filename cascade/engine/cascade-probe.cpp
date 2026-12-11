@@ -4,6 +4,7 @@
 // Run it on every machine with the flags that machine will serve with (model, -ngl, devices, --ctx-size, cache types).
 
 #include "cascade-args.h"
+#include "cascade-load.h"
 
 #include "arg.h"
 #include "common.h"
@@ -431,6 +432,7 @@ int cascade_probe_main(int argc, char ** argv) {
     if (!cargs.ok || !common_params_parse(cargs.argc(), cargs.argv(), params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+    cascade_network_load(params);
     const char * out_path = getenv("CASCADE_PROBE_OUT");
     cascade_setenv("CASCADE_INPUT_NET", "1"); // the probe runs stages any model may leave inputs unused in
     llama_backend_init();

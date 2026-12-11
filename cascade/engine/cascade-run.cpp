@@ -10,6 +10,7 @@
 // usage: llama-cascade-run -m model.gguf [llama.cpp flags] -f prompt.txt -n 64
 
 #include "cascade-args.h"
+#include "cascade-load.h"
 #include "cascade-core.h"
 
 #include <memory>
@@ -1711,6 +1712,7 @@ int cascade_run_main(int argc, char ** argv) {
     if (!cargs.ok || !common_params_parse(cargs.argc(), cargs.argv(), params, LLAMA_EXAMPLE_COMMON)) {
         return 1;
     }
+    cascade_network_load(params);
     llama_backend_init();
     llama_numa_init(params.numa);
 
