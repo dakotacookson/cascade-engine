@@ -697,15 +697,13 @@ def main():
                          "least time on the busiest card, for pipelined drafts (--cascade-spec-pipe), where every card "
                          "works at once and the slowest one sets the pace")
     ap.add_argument("--bin", default=None, help="engine binary the scripts run (default: the one each machine was probed with)")
-    ap.add_argument("--main", choices=("first", "auto"), default="first",
-                    help="first: the first report is the main machine (the default). auto: try each machine as the main "
-                         "one (it holds the first and last layers, the output head and the MTP head) and keep the "
-                         "fastest layout that fits; every report then needs its =HOST:PORT")
+    ap.add_argument("--main", choices=("first", "auto"), default="auto",
+                    help="auto (the default): try each machine as the main one (it holds the first and last layers, the "
+                         "output head and the MTP head) and keep the fastest layout that fits; needs every report as "
+                         "report.json=HOST:PORT, else the first report is the main machine. first: always the first")
     args = ap.parse_args()
     try:
-        if args.main == "auto" and len(args.reports) > 1:
-            if any("=" not in r for r in args.reports):
-                raise PlanError("--main auto: give every report as report.json=HOST:PORT")
+        if args.main == "auto" and len(args.reports) > 1 and all("=" in r for r in args.reports):
             import contextlib, copy, io
             best = None
             for i in range(len(args.reports)):
