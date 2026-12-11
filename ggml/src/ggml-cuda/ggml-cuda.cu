@@ -4900,6 +4900,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_comm_init_rank;
     }
 #endif // GGML_USE_NCCL
+    if (strcmp(name, "ggml_backend_cuda_fa_gemm_calls") == 0) {
+        return (void *)ggml_cuda_fa_gemm_calls; // int64_t (void): attention ops run as GEMM attention so far
+    }
     if (strcmp(name, "ggml_backend_cuda_get_device_cc") == 0) {
         return (void *)ggml_backend_cuda_get_device_cc; // int (int device): compute capability, e.g. 600 for a P100
     }

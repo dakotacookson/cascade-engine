@@ -681,7 +681,8 @@ int cascade_probe_main(int argc, char ** argv) {
         // a pre-Volta card is timed with and without GEMM attention; the context is sized for the standard kernels,
         // which need the larger scratch
         const int cc = probe_cuda_cc(model, dev);
-        const bool ab_gemm = cc > 0 && cc < 700 && !(kind & 1);
+        bool ab_gemm = cc > 0 && cc < 700 && !(kind & 1);
+        int  gemm_missed = 0; // fills in a row where this layer's attention did not take the GEMM path
         cascade_setenv("GGML_CUDA_FA_GEMM_DEVICES", "none");
         llama_context * ctx = llama_init_from_model(model, c);
         if (!ctx) {
@@ -760,7 +761,25 @@ int cascade_probe_main(int argc, char ** argv) {
                     llama_cascade_dev_info(model, dev, name, sizeof(name), desc, sizeof(desc), &fr, &tot);
                     sscanf(name, "CUDA%d", &idx);
                     cascade_setenv("GGML_CUDA_FA_GEMM_DEVICES", std::to_string(idx).c_str());
-                    pts.back().ms_pp_gemm = time_chunk();
+                    // one chunk first: if the attention did not take the GEMM path (too little cache yet, or an op it
+                    // declines, like sparse attention) there is nothing to compare; two such fills in a row and the
+                    // layer is not tried again
+                    static auto gemm_calls = [] {
+                        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+                        return reg ? (int64_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fa_gemm_calls") : nullptr;
+                    }();
+                    const int64_t n0 = gemm_calls ? gemm_calls() : -1;
+                    ok = step(n_ubatch);
+                    if (ok && (!gemm_calls || gemm_calls() > n0)) {
+                        const auto a = pclock::now();
+                        ok = step(n_ubatch);
+                        if (ok) {
+                            pts.back().ms_pp_gemm = std::chrono::duration<double, std::milli>(pclock::now() - a).count();
+                        }
+                        gemm_missed = 0;
+                    } else if (ok && ++gemm_missed >= 2) {
+                        ab_gemm = false;
+                    }
                     cascade_setenv("GGML_CUDA_FA_GEMM_DEVICES", "none");
                 }
             }

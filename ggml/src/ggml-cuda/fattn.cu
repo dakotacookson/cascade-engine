@@ -1,6 +1,8 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-gemm.cuh"
+
+#include <atomic>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -1035,6 +1037,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 //   GGML_CUDA_FA_GEMM_DEVICES=0,2 | none: the cards that use it, as the cascade probe measured them (overrides the rest;
 //     read on every call, so the probe can time a card both ways)
 //   GGML_CUDA_FA_GEMM: unset or 1 = sm_60 (GP100) only, 2 = every pre-Volta card, 0 = off
+static std::atomic<int64_t> g_fa_gemm_calls{0};
+
+int64_t ggml_cuda_fa_gemm_calls() {
+    return g_fa_gemm_calls.load(std::memory_order_relaxed);
+}
+
 static bool ggml_cuda_fa_gemm_use(const int device, const ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[device].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_VOLTA) {
@@ -1162,6 +1170,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             GGML_LOG_INFO("%s: device %d: GEMM attention for long prompt batches (pre-Volta, fattn-gemm.cu)\n", __func__, ctx.device);
         }
         ggml_cuda_flash_attn_ext_gemm(ctx, dst);
+        g_fa_gemm_calls.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
