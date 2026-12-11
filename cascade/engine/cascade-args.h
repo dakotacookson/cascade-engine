@@ -37,7 +37,7 @@ static const cascade_flag cascade_flags[] = {
     { "--cascade-ts",              "CASCADE_TS",               'v', "A,B,C  tensor split when --tensor-split is not given (no default: without a layout flag llama.cpp splits)" },
     { "--cascade-gpu-layers",      nullptr,                    'v', "DEV=A-B,...  layers per card: writes the matching -ot and --tensor-split (cascade-plan.py picks it from measured cards)" },
     { "--cascade-skip-tensors",    "CASCADE_SKIP_TENSORS",     'v', "REGEX  host tensors left unread (layers another machine runs)" },
-    { "--cascade-net-f16",         "CASCADE_NET_F16",          'b', "on|off  send stream rows as f16 (not bit-exact, default off)" },
+    { "--cascade-net-f16",         "CASCADE_NET_F16",          'b', "on|off  send stream rows as f16: half the bytes, not bit-exact (default on)" },
     { "--cascade-net-window",      "CASCADE_NET_WINDOW",       'v', "N  network requests in flight per stage (default 2)" },
     { "--cascade-pipe-lead",       "CASCADE_PIPE_LEAD",        'v', "N  prompt chunks a stage may run ahead of the next (default 4)" },
     { "--cascade-pp",              "CASCADE_PP",               'b', "on|off  allow pipeline parallelism with tensor overrides" },
@@ -48,6 +48,7 @@ static const cascade_flag cascade_flags[] = {
     { "--cascade-stage-max-states","CASCADE_STAGE_MAX_STATES", 'v', "N  saved states a stage keeps (default 64)" },
     { "--cascade-stage-rs",        "CASCADE_STAGE_RS",         'v', "N  recurrent state slots per stage (default 2)" },
     { "--cascade-stage-firewall",  "CASCADE_STAGE_FIREWALL",   'b', "on|off  Windows: add a firewall rule for the stage port (default on)" },
+    { "--cascade-stage-spin-us",   "CASCADE_STAGE_SPIN_US",    'v', "US  while decode steps keep coming, stage threads hand each on without sleeping for up to this long (default 20000, 0 off)" },
     // speculative decoding
     { "--cascade-mtp",             "CASCADE_MTP",              'v', "N  MTP draft tokens per step (0 off; default from --spec-draft-n-max)" },
     { "--cascade-load-mtp",        "CASCADE_LOAD_MTP",         'b', "on|off  load the MTP head even when drafting is off (default on)" },
@@ -57,6 +58,9 @@ static const cascade_flag cascade_flags[] = {
     { "--cascade-spec-min-p",      "CASCADE_SPEC_MIN_P",       'v', "P  stop drafting below this draft probability (default 0)" },
     { "--cascade-spec-cost",       "CASCADE_SPEC_COST",        'b', "on|off  size drafts by the measured step cost (default off)" },
     { "--cascade-spec-sample",     "CASCADE_SPEC_SAMPLE",      'b', "on|off  sampled (not greedy) verification (default on)" },
+    { "--cascade-lookup",          "CASCADE_LOOKUP",           'v', "N  prompt lookup (llama.cpp ngram-simple) drafts per step without MTP, 0 off (default --spec-ngram-simple-size-m, 48)" },
+    { "--cascade-spec-pipe",       "CASCADE_SPEC_PIPE",        'b', "on|off  lookup drafts: early stages start the next draft batch while the last checks this one (default on)" },
+    { "--cascade-spec-pipe-depth", "CASCADE_SPEC_PIPE_DEPTH",  'v', "N  draft batches in flight with --cascade-spec-pipe (default: one per stage)" },
     // sampling, cache and start-up
     { "--cascade-gpu-topk",        "CASCADE_GPU_TOPK",         'v', "N  candidates picked on the GPU, 0 copies all logits (default 64)" },
     { "--cascade-ckpt-every",      "CASCADE_CKPT_EVERY",       'v', "N  prompt tokens between state checkpoints (default 16384)" },

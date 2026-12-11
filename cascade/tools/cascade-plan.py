@@ -613,13 +613,13 @@ NET_EFFICIENCY = 0.8  # TCP payload over nominal link speed (1 GbE gave 102 MB/s
 
 
 def row_bytes(rep):
-    """bytes of one hidden-state row on the wire: f32, or f16 with --cascade-net-f16 on"""
+    """bytes of one hidden-state row on the wire: f16 (the default), or f32 with --cascade-net-f16 off"""
     a = [str(x) for x in rep.get("args", [])]
-    yes = ("on", "1", "true", "yes")
-    f16 = any(x == "--cascade-net-f16" and i + 1 < len(a) and a[i + 1] in yes for i, x in enumerate(a))
-    f16 = f16 or any(x.startswith("--cascade-net-f16=") and x.split("=", 1)[1] in yes for x in a)
-    f16 = f16 or str(rep.get("env", {}).get("CASCADE_NET_F16", "")).lower() in yes
-    return (rep.get("n_hc") or 0) * (2 if f16 else 4)
+    no = ("off", "0", "false", "no")
+    f32 = any(x == "--cascade-net-f16" and i + 1 < len(a) and a[i + 1] in no for i, x in enumerate(a))
+    f32 = f32 or any(x.startswith("--cascade-net-f16=") and x.split("=", 1)[1] in no for x in a)
+    f32 = f32 or str(rep.get("env", {}).get("CASCADE_NET_F16", "")).lower() in no
+    return (rep.get("n_hc") or 0) * (4 if f32 else 2)
 
 
 def measure_net(remotes, main_rep, rows, gbps_arg):
@@ -817,7 +817,8 @@ def run(args):
         return ["-m", r["model"], "-ngl", "99", "--ctx-size", str(CTX or r["n_ctx"]), "-ctk", r["cache_type_k"], "-ctv", r["cache_type_v"]]
 
     def binary(r):
-        return args.bin or r.get("bin") or "llama-cascade-server"
+        # a report from a probe that ran while its binary was rebuilt names it with " (deleted)"
+        return args.bin or str(r.get("bin") or "llama-cascade-server").removesuffix(" (deleted)")
 
     main_cmd = [binary(main_rep)] + machine_args(main_rep, fallback(main_rep))
     main_names = {c.name for c, _, _ in layout if c.machine == 0}

@@ -15,7 +15,7 @@ On/off flags take `on` or `off`.
 | `--cascade-remote I=HOST:PORT,...` | | stages run by another machine |
 | `--cascade-remote-wait SEC` | 900 | how long to wait for a remote stage at start |
 | `--cascade-skip-tensors REGEX` | | weights this process never reads (layers another machine runs) |
-| `--cascade-net-f16 on\|off` | off | send stream rows as f16 (smaller, not bit-exact) |
+| `--cascade-net-f16 on\|off` | on | send stream rows as f16: half the bytes, not bit-exact (greedy output measured identical on the 24B) |
 | `--cascade-net-window N` | 2 | network requests in flight per stage |
 | `--cascade-pipe-lead N` | 4 | prompt chunks a stage may run ahead of the next |
 | `--cascade-pp on\|off` | | allow pipeline parallelism with tensor overrides |
@@ -27,6 +27,7 @@ On/off flags take `on` or `off`.
 | `--cascade-stage-rs N` | 2 | recurrent state slots |
 | `--cascade-stage-max-states N` | 64 | saved states kept |
 | `--cascade-stage-firewall on\|off` | on | Windows: add a firewall rule for this program and port (asks for admin rights if needed) |
+| `--cascade-stage-spin-us US` | 20000 | while decode steps keep coming, the stage server hands each step between its threads without sleeping, for up to this long; 0 turns it off |
 | **Speculative decoding** | | |
 | `--cascade-mtp N` | from `--spec-draft-n-max` | MTP draft tokens per step, 0 off |
 | `--cascade-load-mtp on\|off` | on | load the MTP head even when drafting is off |
@@ -34,6 +35,9 @@ On/off flags take `on` or `off`.
 | `--cascade-draft-vocab N` | 65536 for Qwen4, full otherwise | vocabulary rows the draft head scores; the tuner measures the best value per model |
 | `--cascade-spec-min-p P` | 0 | stop a draft below this probability |
 | `--cascade-spec-sample on\|off` | on | sampled (not greedy) verification |
+| `--cascade-lookup N` | 48 | prompt lookup drafts per step for requests without MTP drafts (llama.cpp's ngram-simple: `--spec-ngram-simple-size-n` sets the match length, default 12); 0 turns it off |
+| `--cascade-spec-pipe on\|off` | on | with lookup drafts and two or more stages, the early stages start the next draft batch while the last stage checks this one |
+| `--cascade-spec-pipe-depth N` | stages | draft batches in flight with `--cascade-spec-pipe` |
 | `--cascade-spec-cost on\|off` | off | size drafts by measured step cost |
 | `--cascade-mtp-rank on\|off` | off | log the rank of each drafted token |
 | **Sampling and cache** | | |

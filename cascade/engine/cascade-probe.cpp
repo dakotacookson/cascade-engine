@@ -1175,6 +1175,11 @@ int cascade_probe_main(int argc, char ** argv) {
         const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
         if (n > 0) {
             bin.assign(exe, n);
+            // the binary was replaced (rebuilt) while this ran: the link names the old file with this suffix
+            const std::string del = " (deleted)";
+            if (bin.size() > del.size() && bin.compare(bin.size() - del.size(), del.size(), del) == 0) {
+                bin.resize(bin.size() - del.size());
+            }
         }
     }
 #endif

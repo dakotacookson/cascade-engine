@@ -263,7 +263,8 @@ struct engine {
             LOG_WRN("cascade-serve: %d slots with %d drafts each do not fit the ubatch size %d: %d drafts\n", n_par, n_draft, n_ubatch, d);
             n_draft = d;
         }
-        const bool rows_f16 = env_int("CASCADE_NET_F16", 0) != 0;
+        // rows cross the network as f16 by default: half the bytes, and greedy output measured identical
+        const bool rows_f16 = env_int("CASCADE_NET_F16", 1) != 0;
 
         for (;;) {
             bool retry_one = false;
