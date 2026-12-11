@@ -1146,8 +1146,10 @@ static void cascade_qsa_stats(ggml_backend_cuda_context & ctx, const ggml_tensor
         }
         u += " | union per " + std::to_string(g) + " queries: mean " + std::to_string((int64_t) (sum/ng)) + ", max " + std::to_string(mx);
     }
-    GGML_LOG_INFO("qsa-stats: dev %d, %lld keys, %lld queries, kept per query: median %d, max %d%s\n", ctx.device,
-                  (long long) nkv, (long long) nq, per_q[per_q.size()/2], per_q.back(), u.c_str());
+    // stderr directly: servers often hide the backend's info lines
+    fprintf(stderr, "qsa-stats: dev %d, %lld keys, %lld queries, kept per query: median %d, max %d%s\n", ctx.device,
+            (long long) nkv, (long long) nq, per_q[per_q.size()/2], per_q.back(), u.c_str());
+    fflush(stderr);
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
