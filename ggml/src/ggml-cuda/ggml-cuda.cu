@@ -4879,6 +4879,11 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// compute capability of CUDA device `device` in ggml's numbering (600 = P100), -1 if out of range; for the cascade probe
+static int ggml_backend_cuda_get_device_cc(int device) {
+    return device >= 0 && device < ggml_cuda_info().device_count ? ggml_cuda_info().devices[device].cc : -1;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -4895,6 +4900,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_comm_init_rank;
     }
 #endif // GGML_USE_NCCL
+    if (strcmp(name, "ggml_backend_cuda_get_device_cc") == 0) {
+        return (void *)ggml_backend_cuda_get_device_cc; // int (int device): compute capability, e.g. 600 for a P100
+    }
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;
     }

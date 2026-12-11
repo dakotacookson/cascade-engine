@@ -1,6 +1,10 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-gemm.cuh"
+#include <cmath>
+#include <string>
+#include <vector>
+#include <algorithm>
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
@@ -1025,17 +1029,36 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
-// cuBLAS-GEMM attention for long prompt batches on the P100 (fattn-gemm.cu, from Kmic-68's P100 fork): there the tile
-// kernel reaches ~19% of the card's f16 peak and cuBLAS 70-80%, and K/V are converted one chunk at a time instead of
-// the whole cache. GGML_CUDA_FA_GEMM: unset or 1 = sm_60 (GP100) only, 2 = every pre-Volta NVIDIA card (consumer Pascal
-// runs f16 at 1/64 rate, so this is for measuring), 0 = off.
+// cuBLAS-GEMM attention for long prompt batches on pre-Volta cards (fattn-gemm.cu, from Kmic-68's P100 fork): on a P100
+// the tile kernel reaches ~19% of the f16 peak and cuBLAS 70-80%, and K/V are converted one chunk at a time instead of
+// the whole cache.
+//   GGML_CUDA_FA_GEMM_DEVICES=0,2 | none: the cards that use it, as the cascade probe measured them (overrides the rest;
+//     read on every call, so the probe can time a card both ways)
+//   GGML_CUDA_FA_GEMM: unset or 1 = sm_60 (GP100) only, 2 = every pre-Volta card, 0 = off
 static bool ggml_cuda_fa_gemm_use(const int device, const ggml_tensor * dst) {
-    static const int mode = [] { const char * s = getenv("GGML_CUDA_FA_GEMM"); return s ? atoi(s) : 1; }();
-    if (mode == 0) {
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_VOLTA) {
         return false;
     }
-    const int cc = ggml_cuda_info().devices[device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_VOLTA || (mode == 1 && cc != GGML_CUDA_CC_PASCAL)) {
+    const char * list = getenv("GGML_CUDA_FA_GEMM_DEVICES");
+    if (list && *list) {
+        bool on = false;
+        for (const char * p = list; *p;) {
+            char * end = nullptr;
+            const long d = strtol(p, &end, 10);
+            if (end == p) {
+                break; // "none" or junk: no card
+            }
+            on = on || d == device;
+            p = *end == ',' ? end + 1 : end;
+            if (end == p) {
+                break;
+            }
+        }
+        return on && ggml_cuda_flash_attn_ext_gemm_supported(dst);
+    }
+    static const int mode = [] { const char * s = getenv("GGML_CUDA_FA_GEMM"); return s ? atoi(s) : 1; }();
+    if (mode == 0 || (mode == 1 && cc != GGML_CUDA_CC_PASCAL)) {
         return false;
     }
     return ggml_cuda_flash_attn_ext_gemm_supported(dst);
@@ -1081,8 +1104,55 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+// CASCADE_QSA_STATS=N (measuring only): every Nth sparse attention call with 128+ queries copies its selection mask to
+// the host and logs the keys each query keeps and the union of kept keys over groups of 64, 128, 256 and all queries.
+static void cascade_qsa_stats(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    static const int every = [] { const char * e = getenv("CASCADE_QSA_STATS"); return e ? atoi(e) : 0; }();
+    const ggml_tensor * mask = dst->src[3];
+    if (every <= 0 || !mask || ggml_get_op_params_i32(dst, 4) <= 0 || mask->type != GGML_TYPE_F16 || dst->src[0]->ne[1] < 128) {
+        return;
+    }
+    static int calls = 0;
+    if (calls++ % every != 0) {
+        return;
+    }
+    const int64_t nkv = mask->ne[0], nq = std::min<int64_t>(mask->ne[1], dst->src[0]->ne[1]);
+    std::vector<half> h((size_t) nkv);
+    std::vector<int> per_q;
+    std::vector<std::vector<uint8_t>> kept(nq, std::vector<uint8_t>((size_t) nkv));
+    for (int64_t q = 0; q < nq; ++q) {
+        CUDA_CHECK(cudaMemcpyAsync(h.data(), (const char *) mask->data + q*mask->nb[1], nkv*sizeof(half), cudaMemcpyDeviceToHost, ctx.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        int n = 0;
+        for (int64_t k = 0; k < nkv; ++k) {
+            const bool on = !std::isinf(__half2float(h[k]));
+            kept[q][k] = on;
+            n += on;
+        }
+        per_q.push_back(n);
+    }
+    std::sort(per_q.begin(), per_q.end());
+    std::string u;
+    for (int64_t g : { (int64_t) 64, (int64_t) 128, (int64_t) 256, nq }) {
+        double sum = 0; int64_t ng = 0, mx = 0;
+        for (int64_t q0 = 0; q0 < nq; q0 += g) {
+            int64_t n = 0;
+            for (int64_t k = 0; k < nkv; ++k) {
+                for (int64_t q = q0; q < std::min(nq, q0 + g); ++q) {
+                    if (kept[q][k]) { ++n; break; }
+                }
+            }
+            sum += n; ++ng; mx = std::max(mx, n);
+        }
+        u += " | union per " + std::to_string(g) + " queries: mean " + std::to_string((int64_t) (sum/ng)) + ", max " + std::to_string(mx);
+    }
+    GGML_LOG_INFO("qsa-stats: dev %d, %lld keys, %lld queries, kept per query: median %d, max %d%s\n", ctx.device,
+                  (long long) nkv, (long long) nq, per_q[per_q.size()/2], per_q.back(), u.c_str());
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    cascade_qsa_stats(ctx, dst);
     if (ggml_cuda_fa_gemm_use(ggml_cuda_get_device(), dst)) {
         static bool noted[GGML_CUDA_MAX_DEVICES] = {};
         if (!noted[ctx.device]) {

@@ -208,7 +208,21 @@ struct probe_point {
     double ms1, ms3;
     double ms_pp = 0; // a prompt chunk of pp_n tokens at this fill (attention over the whole cache before it)
     int    pp_n  = 0;
+    double ms_pp_gemm = -1; // the same chunk with GEMM attention (pre-Volta cards only; -1 not measured)
 };
+
+// compute capability of model device `dev` when it is a CUDA card (600 = P100), else -1
+static int probe_cuda_cc(const llama_model * model, int dev) {
+    char name[128] = {0}, desc[256] = {0};
+    size_t fr = 0, tot = 0;
+    int idx = -1;
+    if (!llama_cascade_dev_info(model, dev, name, sizeof(name), desc, sizeof(desc), &fr, &tot) || sscanf(name, "CUDA%d", &idx) != 1) {
+        return -1;
+    }
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    auto fn = reg ? (int (*)(int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_device_cc") : nullptr;
+    return fn ? fn(idx) : -1;
+}
 
 static double median(std::vector<double> v) {
     std::sort(v.begin(), v.end());
@@ -634,7 +648,7 @@ int cascade_probe_main(int argc, char ** argv) {
     }
     struct unmeasured { int dev, kind; };
     std::vector<unmeasured> missing;
-    struct measured { int dev, kind, layer; size_t kv_bytes, compute_bytes; std::vector<int> pos; std::vector<double> ms1, ms3; bool mem_est = false; std::vector<double> ms_pp; std::vector<int> pp_n; };
+    struct measured { int dev, kind, layer; size_t kv_bytes, compute_bytes; std::vector<int> pos; std::vector<double> ms1, ms3; bool mem_est = false; std::vector<double> ms_pp; std::vector<int> pp_n; std::vector<double> ms_pp_gemm; };
     std::vector<measured> got;
 
     std::vector<int> fills;
@@ -664,6 +678,11 @@ int cascade_probe_main(int argc, char ** argv) {
         c.cascade_il_begin = il;
         c.cascade_il_end   = il + 1;
         c.cascade_out_topk = 0;
+        // a pre-Volta card is timed with and without GEMM attention; the context is sized for the standard kernels,
+        // which need the larger scratch
+        const int cc = probe_cuda_cc(model, dev);
+        const bool ab_gemm = cc > 0 && cc < 700 && !(kind & 1);
+        cascade_setenv("GGML_CUDA_FA_GEMM_DEVICES", "none");
         llama_context * ctx = llama_init_from_model(model, c);
         if (!ctx) {
             LOG_WRN("cascade-probe: layer %d cannot run alone\n", il);
@@ -719,20 +738,35 @@ int cascade_probe_main(int argc, char ** argv) {
             pts.push_back({ target, median(t1), median(t3) });
             // prompt reading: one chunk of a full ubatch at this fill, timed twice (the first warms its graph). Its
             // attention looks back over the whole cache, which is what makes long prompts slow on some cards.
-            if (ok && pos + 2*n_ubatch < n_ctx) {
-                std::vector<double> tp;
-                for (int r = 0; r < 2 && ok; ++r) {
-                    const auto a = pclock::now();
-                    ok = step(n_ubatch);
-                    tp.push_back(std::chrono::duration<double, std::milli>(pclock::now() - a).count());
-                }
+            if (ok && pos + (ab_gemm ? 4 : 2)*n_ubatch < n_ctx) {
+                auto time_chunk = [&]() {
+                    std::vector<double> tp;
+                    for (int r = 0; r < 2 && ok; ++r) {
+                        const auto a = pclock::now();
+                        ok = step(n_ubatch);
+                        tp.push_back(std::chrono::duration<double, std::milli>(pclock::now() - a).count());
+                    }
+                    return ok ? tp.back() : -1.0;
+                };
+                const double t_std = time_chunk();
                 if (ok) {
-                    pts.back().ms_pp = tp.back();
+                    pts.back().ms_pp = t_std;
                     pts.back().pp_n  = n_ubatch;
                 }
+                if (ok && ab_gemm) {
+                    char name[128] = {0}, desc[256] = {0};
+                    size_t fr = 0, tot = 0;
+                    int idx = -1;
+                    llama_cascade_dev_info(model, dev, name, sizeof(name), desc, sizeof(desc), &fr, &tot);
+                    sscanf(name, "CUDA%d", &idx);
+                    cascade_setenv("GGML_CUDA_FA_GEMM_DEVICES", std::to_string(idx).c_str());
+                    pts.back().ms_pp_gemm = time_chunk();
+                    cascade_setenv("GGML_CUDA_FA_GEMM_DEVICES", "none");
+                }
             }
-            LOG_INF("cascade-probe: card %d, layer %d (kind %d), fill %d: %.3f ms (1 token), %.3f ms (3 tokens), %.2f ms (%d-token prompt chunk)\n",
-                    dev, il, kind, target, pts.back().ms1, pts.back().ms3, pts.back().ms_pp, pts.back().pp_n);
+            LOG_INF("cascade-probe: card %d, layer %d (kind %d), fill %d: %.3f ms (1 token), %.3f ms (3 tokens), %.2f ms (%d-token prompt chunk)%s\n",
+                    dev, il, kind, target, pts.back().ms1, pts.back().ms3, pts.back().ms_pp, pts.back().pp_n,
+                    pts.back().ms_pp_gemm >= 0 ? (", " + std::to_string(pts.back().ms_pp_gemm).substr(0, 7) + " ms with GEMM attention").c_str() : "");
         }
         llama_free(ctx);
         if (!ok) {
@@ -749,6 +783,7 @@ int cascade_probe_main(int argc, char ** argv) {
             m.ms3.push_back(q.ms3);
             m.ms_pp.push_back(q.ms_pp);
             m.pp_n.push_back(q.pp_n);
+            m.ms_pp_gemm.push_back(q.ms_pp_gemm);
         }
         got.push_back(m);
         done = true;
@@ -791,6 +826,7 @@ int cascade_probe_main(int argc, char ** argv) {
         for (auto & v : m.ms1) { v *= r; }
         for (auto & v : m.ms3) { v *= r; }
         for (auto & v : m.ms_pp) { v *= r; }
+        for (auto & v : m.ms_pp_gemm) { if (v >= 0) v *= r; }
         // memory belongs to the kind, not to the layer the time came from: take it from this kind on another card
         m.mem_est = true;
         for (size_t i = 0; i < n_measured; ++i) {
@@ -906,7 +942,8 @@ int cascade_probe_main(int argc, char ** argv) {
         for (size_t i = 0; i < m.pos.size(); ++i) {
             p += (p.empty() ? "" : ", ") + std::string("{\"pos\": ") + std::to_string(m.pos[i]) + ", \"ms1\": " + std::to_string(m.ms1[i]) +
                  ", \"ms3\": " + std::to_string(m.ms3[i]) +
-                 (i < m.pp_n.size() && m.pp_n[i] > 0 ? ", \"ms_pp\": " + std::to_string(m.ms_pp[i]) + ", \"pp_n\": " + std::to_string(m.pp_n[i]) : std::string()) + "}";
+                 (i < m.pp_n.size() && m.pp_n[i] > 0 ? ", \"ms_pp\": " + std::to_string(m.ms_pp[i]) + ", \"pp_n\": " + std::to_string(m.pp_n[i]) : std::string()) +
+                 (i < m.ms_pp_gemm.size() && m.ms_pp_gemm[i] >= 0 ? ", \"ms_pp_gemm\": " + std::to_string(m.ms_pp_gemm[i]) : std::string()) + "}";
         }
         costs += (costs.empty() ? "" : ",\n") + std::string("    {\"dev\": ") + std::to_string(m.dev) + ", \"kind\": " + std::to_string(m.kind) +
                  ", \"layer\": " + std::to_string(m.layer < 0 ? -1 - m.layer : m.layer) + ", \"estimated\": " + (m.layer < 0 ? "true" : "false") +

@@ -19,6 +19,7 @@ import copy
 import itertools
 import json
 import math
+import re
 import os
 import socket
 import statistics
@@ -367,8 +368,34 @@ def machine_args(rep, fallback):
     return out
 
 
+def gemm_cards(rep):
+    """the CUDA indices of this machine's cards where the probe measured GEMM attention faster for prompt chunks (at the
+    largest fill it timed both ways), or None when no card was timed both ways"""
+    names = {d["dev"]: d["name"] for d in rep.get("devices", [])}
+    best, timed = {}, False
+    for c in rep.get("costs", []):
+        pts = [p for p in c.get("points", []) if p.get("ms_pp_gemm", -1) >= 0 and p.get("ms_pp", 0) > 0]
+        if not pts:
+            continue
+        timed = True
+        p = max(pts, key=lambda q: q["pos"])
+        best[c["dev"]] = best.get(c["dev"], True) and p["ms_pp_gemm"] < p["ms_pp"]
+    if not timed:
+        return None
+    out = []
+    for dev, on in sorted(best.items()):
+        m = re.match(r"CUDA(\d+)$", names.get(dev, ""))
+        if on and m:
+            out.append(m.group(1))
+    return out
+
+
 def machine_env(rep):
-    return {k: v for k, v in rep.get("env", {}).items() if k not in LAYOUT_ENV}
+    env = {k: v for k, v in rep.get("env", {}).items() if k not in LAYOUT_ENV}
+    g = gemm_cards(rep)
+    if g is not None:
+        env["GGML_CUDA_FA_GEMM_DEVICES"] = ",".join(g) if g else "none"  # measured per card by the probe
+    return env
 
 
 def ranges_re(idx):
@@ -832,6 +859,9 @@ def run(args):
             t = 0.0
             for il in all_layers[all_layers.index(a):all_layers.index(b) + 1]:
                 ms = layer_cost(c.rep, c.dev, kinds[il], args.at // 2, "ms_pp")
+                mg = layer_cost(c.rep, c.dev, kinds[il], args.at // 2, "ms_pp_gemm")
+                if ms is not None and mg is not None and mg >= 0:
+                    ms = min(ms, mg)  # the faster of the two attention paths the probe timed
                 if ms is None:
                     return None
                 t += ms
