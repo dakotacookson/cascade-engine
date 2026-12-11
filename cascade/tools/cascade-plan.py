@@ -211,11 +211,17 @@ def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
     card indices in `must`, which hold at least one layer).
     returns (ms, [(card, first, last), ...]) or None if it does not fit"""
     n = len(layers)
-    INF = float("inf")
-    # best[i][j]: cost of placing layers[:j] on cards[:i]
+    INF = (float("inf"), float("inf"))
+    balance = getattr(args, "objective", "time") == "balance"
+
+    def add(cost, ms):
+        # time: the stages run one after another, their sum. balance: pipelined, the slowest stage sets the pace
+        return (max(cost[0], ms), cost[1] + ms) if balance else (cost[0] + ms, cost[1] + ms)
+
+    # best[i][j]: cost of placing layers[:j] on cards[:i], as (objective, sum of stage times)
     best = [[INF] * (n + 1) for _ in range(len(cards) + 1)]
     back: list = [[None] * (n + 1) for _ in range(len(cards) + 1)]
-    best[0][0] = 0.0
+    best[0][0] = (0.0, 0.0)
     for i, card in enumerate(cards):
         for j in range(n + 1):
             if best[i][j] == INF:
@@ -238,8 +244,9 @@ def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
                 if mem + compute + extra > card.cap:
                     break
                 ms += c
-                if best[i][j] + ms < best[i + 1][k]:
-                    best[i + 1][k], back[i + 1][k] = best[i][j] + ms, (j, k)
+                cand = add(best[i][j], ms)
+                if cand < best[i + 1][k]:
+                    best[i + 1][k], back[i + 1][k] = cand, (j, k)
     if best[len(cards)][n] == INF:
         return None
     out, j = [], n
@@ -248,7 +255,7 @@ def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
         if k is not None:
             out.append((cards[i - 1], layers[prev], layers[k - 1]))
         j = prev
-    return best[len(cards)][n], list(reversed(out))
+    return best[len(cards)][n][1], list(reversed(out))
 
 
 DRAFT_MARGIN = 1.03  # a cut draft vocabulary must beat the full one by this much: a wrong cut costs more than a right one gains
@@ -667,6 +674,10 @@ def main():
     ap.add_argument("--cards", default=None,
                     help="only these cards: M=DEV[+DEV],... with M 0 for the main machine, 1.. for the others in order")
     ap.add_argument("--use-all", action="store_true", help="only layouts that give layers to every listed machine")
+    ap.add_argument("--objective", choices=("time", "balance"), default="time",
+                    help="time: the least total time per decode step (cards take turns; the default). balance: the "
+                         "least time on the busiest card, for pipelined drafts (--cascade-spec-pipe), where every card "
+                         "works at once and the slowest one sets the pace")
     ap.add_argument("--bin", default=None, help="engine binary the scripts run (default: the one each machine was probed with)")
     args = ap.parse_args()
     try:
@@ -742,11 +753,27 @@ def run(args):
     all_layers = list(range(n_layer))
     halves = shared_main_card(main_cards[0]) if len(main_cards) == 1 else None
 
+    def card_loads(layout, nets):
+        """ms per decode step on each physical card: its stages add up, a remote machine's round trip counts on it"""
+        loads = {}
+        for c, a, b in layout:
+            key = (c.machine, c.name)
+            t = c.stage_ms(args) + sum(c.cost(kinds[il], args)[0] for il in all_layers[all_layers.index(a):all_layers.index(b) + 1])
+            loads[key] = loads.get(key, 0.0) + t
+        for m, ms in nets.items():
+            for key in loads:
+                if key[0] == m:
+                    loads[key] += ms / max(1, sum(1 for k in loads if k[0] == m))
+        return loads
+
+    def score(total, layout, nets):
+        return max(card_loads(layout, nets).values()) if args.objective == "balance" else total
+
     def evaluate(machines, card_orders, order, cut):
         """the plan for one order of the cards, or None; no machines: the main machine alone"""
         if not machines:
             r = assign(list(order), all_layers, kinds, wbytes, args, head_bytes)
-            return (r[0], r[1], []) if r else None
+            return (score(r[0], r[1], {}), r[1], []) if r else None
         nm = len(machines)
         middle = [c for co in card_orders for c in co]
         cards = list(order[:cut]) + middle + list(order[cut:])
@@ -768,7 +795,8 @@ def run(args):
             spans.append((m, own[0][0], own[-1][1] + 1))
         if split_ok is not None and any(x not in split_ok for _, a, b in spans for x in (a, b)):
             return None  # the probe found the model cannot be split at one of these boundaries
-        return (ms + (args.net_ms * nm if net is None else sum(net[m] for m in machines)), layout, spans)
+        nets = {m + 1: (args.net_ms if net is None else net[m]) for m in machines}
+        return (score(ms + sum(nets.values()), layout, nets), layout, spans)
 
     # one machine: every order of the main cards. Then the main machine around one or more remote machines (each a
     # middle stage): every subset and order of the remote machines, every order of each machine's cards, every cut of
@@ -804,7 +832,13 @@ def run(args):
 
     print(f"model {main_rep['arch']}, {n_layer} layers, planned at a cache fill of {args.at} tokens, "
           f"{args.draft + 1 if args.draft else 1}-token steps")
-    print(f"predicted layer time per decode step: {ms:.2f} ms (best of {len(plans)} distinct layouts)\n")
+    if args.objective == "balance":
+        loads = card_loads(layout, {m + 1: (args.net_ms if net is None else net[m]) for m in range(len(remote_cards))
+                                    if any(c.machine == m + 1 for c, _, _ in layout)})
+        print(f"predicted busiest card per decode step, pipelined: {ms:.2f} ms; one step after another: "
+              f"{sum(loads.values()):.2f} ms (best of {len(plans)} distinct layouts)\n")
+    else:
+        print(f"predicted layer time per decode step: {ms:.2f} ms (best of {len(plans)} distinct layouts)\n")
     for card, a, b in layout:
         print(f"  layers {a:3d}-{b:<3d} on machine {card.machine} {card.name:8s} {card.desc}")
 
