@@ -38,6 +38,7 @@ On/off flags take `on` or `off`.
 | `--cascade-lookup N` | 48 | prompt lookup drafts per step for requests without MTP drafts (llama.cpp's ngram-simple: `--spec-ngram-simple-size-n` sets the match length, default 12); 0 turns it off |
 | `--cascade-lookup-short N` | 4 | without a full-length lookup match, a second try with this shorter match (after an edit the full one needs 12 unchanged tokens); 0 turns it off |
 | `--cascade-spec-stream auto\|on\|off` | auto | pipelined drafts go to a lone remote stage without waiting for each reply; auto does it when the stage's measured round trip is at least `CASCADE_SPEC_STREAM_MS` (0.25 ms): 6% slower on one machine (0.06 ms), 4% faster over 1 GbE (0.5 ms); chains always stream |
+| `--cascade-mtp-cache same\|f16` | same | cache type of the MTP draft layer. f16 takes less memory at long context than a quantized cache plus the f16 copy its batches need, but its drafts read twice the bytes; the planner picks f16 only when a layout needs the memory |
 | `--cascade-chain auto\|on\|off` | auto | remote stages next to each other pass each step along and the last one replies (one network trip per box, not two); auto keeps it only when it measures faster |
 | `--cascade-spec-pipe on\|off` | on | with lookup drafts and two or more stages, the early stages start the next draft batch while the last stage checks this one |
 | `--cascade-spec-pipe-depth N` | stages | draft batches in flight with `--cascade-spec-pipe` |

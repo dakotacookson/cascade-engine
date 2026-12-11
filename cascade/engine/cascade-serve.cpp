@@ -405,6 +405,17 @@ struct engine {
             draft_k      = spec_min_p > 0.0f ? 0 : out_k;
             c.cascade_out_topk = draft_k;
             c.n_ubatch   = std::min<uint32_t>(c.n_ubatch, (uint32_t) env_int("CASCADE_MTP_UBATCH", 64)); // its compute buffer must fit next to the last stage at 262K
+            // --cascade-mtp-cache f16: the draft layer's cache in f16. With a quantized cache its batches work from an
+            // f16 copy of the whole cache, so f16 takes less at its peak (the copy is the cache); its drafts read twice
+            // the bytes of q8. The planner asks for it only when a layout needs the memory.
+            {
+                const char * mc = getenv("CASCADE_MTP_CACHE");
+                if (mc && std::string(mc) == "f16") {
+                    c.type_k = GGML_TYPE_F16;
+                    c.type_v = GGML_TYPE_F16;
+                    LOG_INF("cascade-serve: the MTP draft layer keeps its cache in f16\n");
+                }
+            }
             // the draft head may score only the first K token ids (cheaper per draft). How much that costs in kept drafts
             // depends on the model's draft head, so the tuner measures it per model and passes --cascade-draft-vocab.
             // Without it: 65536 for Qwen4, the model this was tuned on; the full vocabulary for every other model.
@@ -567,6 +578,18 @@ struct engine {
 
         std::vector<float> h_prev = a > 0 && !sq.h_last.empty() ? sq.h_last : m.zero;
         size_t from = a;
+        // a long prompt read logs its progress every 30 s (once the last stage has the chunk)
+        const auto t_read = clk::now();
+        auto t_log = t_read;
+        auto progress = [&](size_t done) {
+            if (L - a < 32768 || ms_since(t_log) < 30000.0) {
+                return;
+            }
+            t_log = clk::now();
+            const double s_el = ms_since(t_read)/1000.0;
+            LOG_INF("cascade-serve: prompt: read %zu of %zu new tokens (%.0f%%), %.0f t/s, %.1f min so far\n",
+                    done - a, L - a, 100.0*(double) (done - a)/(double) (L - a), (double) (done - a)/s_el, s_el/60.0);
+        };
         for (size_t c : cuts) {
             if (c <= from) {
                 continue;
@@ -609,8 +632,18 @@ struct engine {
                 }
             }
             std::function<void(int, size_t)> on_chunk = nullptr;
+            if (L - a >= 32768 && pend.empty()) {
+                on_chunk = [&](int s, size_t end) {
+                    if (s + 1 == (int) st.size()) {
+                        progress(base + end);
+                    }
+                };
+            }
             if (!pend.empty()) {
                 on_chunk = [&](int s, size_t end) {
+                    if (s + 1 == (int) st.size()) {
+                        progress(base + end);
+                    }
                     const int i = pend_at[(end - 1)/n_ubatch];
                     if (i < 0) {
                         return;
@@ -626,6 +659,8 @@ struct engine {
             std::function<bool(int, size_t)> want_state = nullptr;
             if (!pend.empty()) {
                 want_state = [&](int, size_t end) { return pend_at[(end - 1)/n_ubatch] >= 0; };
+            } else if (on_chunk) {
+                want_state = [](int, size_t) { return false; }; // progress only: remote stages keep streaming
             }
             if (!pipe_decode(st, seg, (llama_pos) from, n_ubatch, n_hc, feed, on_chunk, want_state)) {
                 return false;

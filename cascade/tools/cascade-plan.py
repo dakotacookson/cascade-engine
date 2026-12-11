@@ -139,7 +139,7 @@ def head_weights(rep):
     return b
 
 
-def head_cost(rep, with_mtp=True, out_rows=None):
+def head_cost(rep, with_mtp=True, out_rows=None, mtp_f16=False):
     """device memory the output end takes on its card: the head weights, the MTP block's one-layer cache and the f32
     logits of the rows the server keeps (slots x (drafts + 1), as it sizes them; a full prompt batch when unknown)"""
     b = head_weights(rep)
@@ -151,7 +151,10 @@ def head_cost(rep, with_mtp=True, out_rows=None):
         if CTX:
             kv = kv * CTX // rep["n_ctx"]
         bpe = CACHE_BPE.get(rep.get("cache_type_k", "f16"), 2.0)
-        b += kv + (int(kv * 2.0 / bpe) if bpe < 2.0 else 0) + 128 * 2**20
+        if mtp_f16 and bpe < 2.0:
+            b += int(kv * 2.0 / bpe) + 128 * 2**20  # --cascade-mtp-cache f16: the f16 cache, no copy
+        else:
+            b += kv + (int(kv * 2.0 / bpe) if bpe < 2.0 else 0) + 128 * 2**20
     if v:
         b += (out_rows or rep["n_ubatch"]) * v["n_vocab"] * 4
     return b
@@ -866,6 +869,19 @@ def run(args):
               f"the fastest-first order, so a better layout may exist (raise --max-orders to try them all)\n")
     if args.use_all:
         plans = [p for p in plans if len(p[2]) == len(remote_cards)]
+    bpe = CACHE_BPE.get(main_rep.get("cache_type_k", "f16"), 2.0)
+    if not plans and args.draft > 0 and bpe < 2.0 and not getattr(args, "mtp_f16", False):
+        # nothing fits: the MTP draft layer's cache in f16 takes less on the last card at its peak (no f16 copy)
+        args.mtp_f16 = True
+        head_bytes = head_cost(main_rep, True, out_rows=max(args.draft, 16) + 1, mtp_f16=True)
+        if total <= args.max_orders:
+            plans = exhaustive(evaluate, main_cards, remote_cards, halves, args)
+        else:
+            plans, tried = local_search(evaluate, main_cards, remote_cards, halves, args)
+        if args.use_all:
+            plans = [p for p in plans if len(p[2]) == len(remote_cards)]
+        if plans:
+            print("the layouts fit only with the MTP draft layer's cache in f16: --cascade-mtp-cache f16\n")
     if not plans:
         raise PlanError("no layout fits: lower --ctx-size, use a smaller cache type, or add a machine")
     plans.sort(key=lambda p: p[0])
@@ -965,6 +981,8 @@ def run(args):
         print(f"  flag:  --cascade-draft-vocab {k}")
         if main_name in scripts:
             scripts[main_name][1].extend(["--cascade-draft-vocab", str(k)])
+    if getattr(args, "mtp_f16", False) and main_name in scripts:
+        scripts[main_name][1].extend(["--cascade-mtp-cache", "f16"])
     if len(plans) > 1:
         print("\nnext best:")
         for p in plans[1:4]:
