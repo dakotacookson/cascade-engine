@@ -170,6 +170,7 @@ struct session {
     std::vector<std::thread> readers;
     std::vector<int> fds;
     uint64_t max_bytes = 0;
+    std::atomic<bool> bye{false}; // the engine said goodbye: a clean end, not a failure
 
     // reads requests from fd into the queue until it closes; the engine's connection closing ends the session, a
     // chain link closing (the engine took the chain apart) does not
@@ -191,8 +192,11 @@ struct session {
                 if (q.h.bytes && !cnet::recv_all(fd, q.in.data(), q.h.bytes)) {
                     break;
                 }
-                const bool bye = q.h.op == cnet::OP_BYE;
-                if (!requests.push(std::move(q)) || bye) {
+                const bool is_bye = q.h.op == cnet::OP_BYE;
+                if (is_bye && ends_session) {
+                    bye = true;
+                }
+                if (!requests.push(std::move(q)) || is_bye) {
                     break;
                 }
             }
@@ -573,6 +577,7 @@ int cascade_stage_main(int argc, char ** argv) {
         LOG_ERR("cascade-stage: cannot listen on %s\n", listen_on.c_str());
         return 1;
     }
+    const bool keep = [] { const char * e = getenv("CASCADE_STAGE_KEEP"); return e && atoi(e) != 0; }();
     LOG_INF("cascade-stage: READY, listening on %s\n", listen_on.c_str());
     std::mutex am;
     std::shared_ptr<session> active;
@@ -617,7 +622,7 @@ int cascade_stage_main(int argc, char ** argv) {
             active = S;
         }
         LOG_INF("cascade-stage: engine connected\n");
-        sess = std::thread([&sh, &am, &active, S, fd, first = std::move(first)]() mutable {
+        sess = std::thread([&sh, &am, &active, S, fd, keep, first = std::move(first)]() mutable {
             sh.serve(*S, fd, std::move(first));
             {
                 std::lock_guard<std::mutex> lk(am);
@@ -626,7 +631,16 @@ int cascade_stage_main(int argc, char ** argv) {
                 }
             }
             cnet::close_socket(fd);
-            LOG_INF("cascade-stage: engine disconnected\n");
+            if (keep) {
+                LOG_INF("cascade-stage: engine disconnected\n");
+                return;
+            }
+            // without --cascade-stage-keep the stage ends with its engine: when any machine of a run fails, the engine
+            // exits, its connections close, and every stage exits here
+            const bool clean = S->bye;
+            fprintf(stderr, "cascade-stage: the engine %s: exiting\n", clean ? "disconnected" : "connection was lost");
+            fflush(stderr);
+            std::_Exit(clean ? 0 : 1);
         });
     }
 }

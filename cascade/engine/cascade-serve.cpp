@@ -327,6 +327,19 @@ struct engine {
                         chain = cnet::make_chain(mem, addrs, mode, why);
                         LOG_INF("cascade-serve: stages %zu-%zu %s a chain: %s\n", i, j, chain ? "run as" : "do not run as", why.c_str());
                     }
+                    {
+                        // a stage that exits or loses its machine between requests ends this engine too
+                        std::vector<int> fds;
+                        for (const auto & r : chain ? std::vector<std::shared_ptr<cnet::remote_stage>>{ chain } : mem) {
+                            for (int fd : { r->fd, r->fd_rx }) {
+                                if (fd >= 0) fds.push_back(fd);
+                            }
+                            fds.insert(fds.end(), r->members.begin(), r->members.end());
+                        }
+                        std::sort(fds.begin(), fds.end());
+                        fds.erase(std::unique(fds.begin(), fds.end()), fds.end());
+                        cnet::watch_closed(fds, cascade_stage_lost);
+                    }
                     if (chain) {
                         s.il_end = bounds[j + 1];
                         s.rem = chain;
@@ -905,6 +918,7 @@ struct engine {
                         if ((b.pos < np && !stage_seq_rm(st[s], b.pos)) ||
                                 !st[s].rem->send_decode(b.t.data(), b.pos, n, b.rows.data(), false, 0)) {
                             LOG_ERR("cascade-serve: remote stage [%d, %d) send failed at pos %d\n", st[s].il_begin, st[s].il_end, b.pos);
+                            cascade_stage_lost();
                             std::lock_guard<std::mutex> lk(pm);
                             *done = true;
                             failed = true;
@@ -938,6 +952,7 @@ struct engine {
                         const int n = (int) b.t.size();
                         if (!st[s].rem->recv_decode(n)) {
                             LOG_ERR("cascade-serve: remote stage [%d, %d) failed at pos %d\n", st[s].il_begin, st[s].il_end, b.pos);
+                            cascade_stage_lost();
                             fail();
                             std::lock_guard<std::mutex> lk(pm);
                             st[s].ms += ms;

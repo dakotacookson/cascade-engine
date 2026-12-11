@@ -82,12 +82,21 @@ static bool stage_state_set(stage & s, const std::vector<uint8_t> & b, llama_seq
     return llama_state_seq_set_data_ext(s.ctx, b.data(), b.size(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == b.size();
 }
 
+// a stage on another machine failed (its connection dropped or it answered with an error): the whole run ends, like a
+// llama.cpp RPC run. Exiting closes this engine's connections, so every other stage server exits too.
+[[noreturn]] static void cascade_stage_lost() {
+    fprintf(stderr, "cascade: a stage server failed: stopping this engine and, through its connections, every stage\n");
+    fflush(stderr);
+    std::_Exit(1);
+}
+
 // a middle stage on another machine: the input rows go out, its output rows come back
 static bool stage_remote_decode(stage & s, const llama_token * toks, llama_pos pos0, int n, const float * hc, const float ** out,
         llama_seq_id seq = 0) {
     const auto t0 = clk::now();
     if (!s.rem->decode(toks, pos0, n, hc, seq)) {
         LOG_ERR("cascade: remote stage [%d, %d) decode failed at pos %d (n = %d)\n", s.il_begin, s.il_end, pos0, n);
+        cascade_stage_lost();
         return false;
     }
     s.rem->ms_net += ms_since(t0);
@@ -440,6 +449,7 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
                 std::vector<float>().swap(out[s - 1][c]);
                 if (!ok) {
                     LOG_ERR("cascade: remote stage [%d, %d) send failed at chunk %d\n", st[s].il_begin, st[s].il_end, c);
+                    cascade_stage_lost();
                     failed = true;
                     ::shutdown(R.fd, SHUT_RDWR);
                     cv.notify_all();
@@ -466,6 +476,7 @@ static bool pipe_decode(std::vector<stage> & st, const std::vector<llama_token> 
             const auto t0 = clk::now();
             if (!R.recv_decode(n)) {
                 LOG_ERR("cascade: remote stage [%d, %d) failed at chunk %d (pos %d)\n", st[s].il_begin, st[s].il_end, c, pos0 + (int) off);
+                cascade_stage_lost();
                 failed = true;
                 cv.notify_all();
                 break;
@@ -591,6 +602,7 @@ static bool chain_step(std::vector<stage> & st, const std::vector<llama_token> &
             const auto t0 = clk::now();
             if (last_stage || s == 0 || !st[s].rem->decode_multi(toks.data(), pos.data(), seqs.data(), n, hc.data())) {
                 LOG_ERR("cascade: remote stage [%d, %d) decode of %d rows failed\n", st[s].il_begin, st[s].il_end, n);
+                cascade_stage_lost();
                 return false;
             }
             st[s].rem->ms_net += ms_since(t0);

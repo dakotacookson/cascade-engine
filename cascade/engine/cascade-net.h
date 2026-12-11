@@ -28,6 +28,7 @@ typedef SSIZE_T ssize_t;
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -328,6 +329,39 @@ static bool unpack_rows(const uint8_t * src, size_t bytes, size_t n, bool f16, f
 }
 
 // the engine side of one remote stage
+// watches the connections to stage servers for a close while nothing is in flight too: on_lost runs once when one of
+// them closes or fails (a stage exited or its machine went away). It only asks the socket's state, never reads.
+static void watch_closed(std::vector<int> fds, void (*on_lost)()) {
+    std::thread([fds, on_lost] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            for (int fd : fds) {
+#ifdef _WIN32
+                WSAPOLLFD p = { (SOCKET) fd, POLLRDNORM, 0 };
+                const int r = WSAPoll(&p, 1, 0);
+                const bool lost = r < 0 || (r > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL)));
+#else
+                pollfd p = { fd, POLLIN
+#ifdef POLLRDHUP
+                    | POLLRDHUP
+#endif
+                    , 0 };
+                const int r = ::poll(&p, 1, 0);
+                const bool lost = r < 0 || (r > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL
+#ifdef POLLRDHUP
+                    | POLLRDHUP
+#endif
+                    )));
+#endif
+                if (lost) {
+                    on_lost();
+                    return;
+                }
+            }
+        }
+    }).detach();
+}
+
 struct remote_stage {
     int fd = -1;
     int fd_rx = -1;              // a chain: replies come from its last stage's connection, requests go to fd

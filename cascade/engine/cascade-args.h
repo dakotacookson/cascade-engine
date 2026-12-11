@@ -50,6 +50,7 @@ static const cascade_flag cascade_flags[] = {
     { "--cascade-stage-listen",    "CASCADE_STAGE_LISTEN",     'v', "HOST:PORT  stage listen address (default 0.0.0.0:47500)" },
     { "--cascade-stage-max-states","CASCADE_STAGE_MAX_STATES", 'v', "N  saved states a stage keeps (default 64)" },
     { "--cascade-stage-rs",        "CASCADE_STAGE_RS",         'v', "N  recurrent state slots per stage (default 2)" },
+    { "--cascade-stage-keep",      "CASCADE_STAGE_KEEP",       'b', "on|off  keep serving after the engine disconnects, for the next engine (default off: the stage exits with its engine, so a failure anywhere ends every machine's process)" },
     { "--cascade-stage-firewall",  "CASCADE_STAGE_FIREWALL",   'b', "on|off  Windows: add a firewall rule for the stage port (default on)" },
     { "--cascade-stage-spin-us",   "CASCADE_STAGE_SPIN_US",    'v', "US  while decode steps keep coming, stage threads hand each on without sleeping for up to this long (default 20000, 0 off)" },
     // speculative decoding
