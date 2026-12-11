@@ -225,7 +225,7 @@ llama-cascade-server --cascade-stage -m model.gguf -ngl 99 --ctx-size 262144 --f
   --cascade-skip-tensors '^blk\.([0-9]|1[0-7]|3[3-9]|40)\.|^output\.' \
   --cascade-gpu-layers CUDA0=18-22,CUDA1=23-26,CUDA2=27-32 \
   --cache-type-k f16 --cache-type-v f16 --no-host --no-repack \
-  -ot 'blk\.([0-9]|1[0-7]|3[3-9]|40)\.=CPU' -ot 'output\.=CPU'
+  -ot '^blk\.([0-9]|1[0-7]|3[3-9]|40)\.=CPU' -ot '^output\.=CPU'
 ```
 
 On the main box, tell the server which stage is remote:

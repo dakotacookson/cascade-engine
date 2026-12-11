@@ -844,19 +844,19 @@ def run(args):
         print(f"  main:   --cascade-split {','.join(map(str, bounds))} "
               f"--cascade-remote {','.join(f'{stage_of[m]}={remotes[m][1]}' for m, _, _ in split)} \\")
         print(f"          --cascade-gpu-layers {main_layers} \\")
-        print(f"          --cascade-skip-tensors '^blk\\.({ranges_re(remote_set)})\\.' -ot 'blk\\.({ranges_re(remote_set)})\\.=CPU'")
+        print(f"          --cascade-skip-tensors '^blk\\.({ranges_re(remote_set)})\\.' -ot '^blk\\.({ranges_re(remote_set)})\\.=CPU'")
         scripts[main_name] = (machine_env(main_rep), main_cmd + [
             "--cascade-split", ",".join(map(str, bounds)),
             "--cascade-remote", ",".join(f"{stage_of[m]}={remotes[m][1]}" for m, _, _ in split)] + gpu_layers_main() + [
             "--cascade-skip-tensors", f"^blk\\.({ranges_re(remote_set)})\\.",
-            "-ot", f"blk\\.({ranges_re(remote_set)})\\.=CPU"])
+            "-ot", f"^blk\\.({ranges_re(remote_set)})\\.=CPU"])
         for m, a, b in split:
             host = remotes[m][1]
             rest = set(range(n_layer + 1)) - set(range(a, b))  # +1: the MTP block sits past the last layer
             print(f"  stage on {host}: --cascade-stage-layers {a},{b} --cascade-stage-listen 0.0.0.0:{host.rpartition(':')[2]} "
                   f"--cascade-gpu-layers {gpu_layers(m + 1)} \\")
             print(f"          --cascade-skip-tensors '^blk\\.({ranges_re(rest)})\\.|^output\\.' "
-                  f"-ot 'blk\\.({ranges_re(rest)})\\.=CPU' -ot 'output\\.=CPU'")
+                  f"-ot '^blk\\.({ranges_re(rest)})\\.=CPU' -ot '^output\\.=CPU'")
             r = remotes[m][0]
             ext = ".cmd" if is_windows(r) else ".sh"
             stage_base[host] = 2 + len(machine_args(r, fallback(r)))
@@ -865,7 +865,7 @@ def run(args):
                 "--cascade-stage-listen", f"0.0.0.0:{host.rpartition(':')[2]}",
                 "--cascade-gpu-layers", gpu_layers(m + 1),
                 "--cascade-skip-tensors", f"^blk\\.({ranges_re(rest)})\\.|^output\\.",
-                "-ot", f"blk\\.({ranges_re(rest)})\\.=CPU", "-ot", "output\\.=CPU"])
+                "-ot", f"^blk\\.({ranges_re(rest)})\\.=CPU", "-ot", "^output\\.=CPU"])
     k, rows, measured = pick_draft_vocab(main_rep, ms, args.draft, args.accept)
     if rows:
         v = main_rep["vocab"]
