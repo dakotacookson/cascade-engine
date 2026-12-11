@@ -12,6 +12,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h> // before windows.h, which would bring the old winsock.h that cascade-net.h's winsock2.h clashes with
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <sys/mount.h>
