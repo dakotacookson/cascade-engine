@@ -170,6 +170,12 @@ def shared_main_card(card):
 class Card:
     def __init__(self, machine, rep, dev):
         self.machine, self.rep, self.dev = machine, rep, dev
+
+    def reserve(self, args):
+        """memory left free on this card: --reserve-gb, plus half of what the card held before the probe loaded the
+        model (a desktop, other programs), up to 1.5 GB more, since that use changes while a server runs"""
+        d = next((x for x in self.rep["devices"] if x["dev"] == self.dev), {})
+        return args.reserve_gb * GB + min(0.5 * d.get("idle_used", 0), 1.5 * GB)
         d = next(x for x in rep["devices"] if x["dev"] == dev)
         self.name = d["name"]
         self.desc = d["desc"]
@@ -227,7 +233,7 @@ def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
             if best[i][j] == INF:
                 continue
             # card i holds layers[j:k]
-            mem = args.reserve_gb * GB
+            mem = card.reserve(args)
             ms = card.stage_ms(args)  # a card that holds layers runs one stage step per decode step
             compute = 0
             if i not in must and best[i][j] < best[i + 1][j]:

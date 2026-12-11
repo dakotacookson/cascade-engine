@@ -442,11 +442,60 @@ int cascade_probe_main(int argc, char ** argv) {
     // measure the draft head
     params.load_mtp = getenv("CASCADE_LOAD_MTP") == nullptr || atoi(getenv("CASCADE_LOAD_MTP")) != 0;
 
-    auto ir = common_init_from_params(params, /*model_only*/ true);
-    llama_model * model = ir ? ir->model() : nullptr;
-    if (!model) {
-        LOG_ERR("cascade-probe: failed to load the model\n");
-        return 1;
+    // what each card already holds before the model loads (a desktop, other programs): the planner keeps more free
+    // on such a card, since that use grows and shrinks while a server runs
+    std::map<std::string, size_t> idle_used;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            size_t f = 0, t = 0;
+            ggml_backend_dev_memory(d, &f, &t);
+            idle_used[ggml_backend_dev_name(d)] = t > f ? t - f : 0;
+        }
+    }
+    // a model too big for this machine's cards as asked is loaded again with fewer layers on the cards, an eighth of
+    // them fewer each time, the rest on the CPU (llama.cpp's fit does not run when -ot placements are given). The
+    // cards' timings and memory are what the planner reads, and a stage machine only ever holds the layers that fit.
+    auto runs = [&](llama_model * m) {
+        llama_context_params c = common_context_params_to_llama(params);
+        c.n_ctx = 512;
+        c.n_seq_max = 1;
+        c.n_rs_seq = 2;
+        llama_context * x = llama_init_from_model(m, c);
+        if (!x) {
+            return false;
+        }
+        const llama_vocab * v = llama_model_get_vocab(m);
+        const llama_token t = llama_vocab_bos(v) >= 0 ? llama_vocab_bos(v) : 0;
+        common_batch b1(x);
+        b1.add(t, 0, 0, true);
+        const bool ok = llama_process(x, LLAMA_PROCESS_TYPE_DECODE, b1.get()) == 0;
+        llama_free(x);
+        return ok;
+    };
+    common_init_result_ptr ir;
+    llama_model * model = nullptr;
+    int refit = 0; // layers on the cards when the probe had to cut them, 0 when it ran as asked
+    for (;;) {
+        ir = common_init_from_params(params, /*model_only*/ true);
+        model = ir ? ir->model() : nullptr;
+        if (model && runs(model)) {
+            break;
+        }
+        const int nl = model ? llama_model_n_layer(model) : 0;
+        int ngl = params.n_gpu_layers >= 0 && params.n_gpu_layers <= nl ? params.n_gpu_layers : nl;
+        ngl -= std::max(1, nl/8);
+        if (nl <= 0 || ngl < 1) {
+            LOG_ERR("cascade-probe: the model does not %s on this machine\n", model ? "run" : "load");
+            return 1;
+        }
+        LOG_WRN("cascade-probe: the model does not run on this machine's cards as asked: trying again with %d of its "
+                "%d layers on the cards, the rest on the CPU\n", ngl, nl);
+        ir.reset();
+        model = nullptr;
+        params.fit_params = false;
+        params.n_gpu_layers = ngl;
+        refit = ngl;
     }
     const int n_layer = llama_model_n_layer(model);
     const int n_hc    = llama_cascade_n_hc(model);
@@ -1134,7 +1183,8 @@ int cascade_probe_main(int argc, char ** argv) {
             break;
         }
         devs += (devs.empty() ? "" : ",\n") + std::string("    {\"dev\": ") + std::to_string(i) + ", \"name\": " + jstr(name) +
-                ", \"desc\": " + jstr(desc) + ", \"free_with_model\": " + std::to_string(fr) + ", \"total\": " + std::to_string(tot) + "}";
+                ", \"desc\": " + jstr(desc) + ", \"free_with_model\": " + std::to_string(fr) + ", \"total\": " + std::to_string(tot) +
+                ", \"idle_used\": " + std::to_string(idle_used.count(name) ? idle_used[name] : 0) + "}";
     }
     std::string layers;
     for (int il = 0; il < n_layer; ++il) {
@@ -1193,6 +1243,7 @@ int cascade_probe_main(int argc, char ** argv) {
     const char * os = "linux";
 #endif
     const std::string json = std::string("{\n  \"bin\": ") + jstr(bin) + ",\n  \"os\": " + jstr(os) + ",\n  \"args\": [" + jargs + "],\n  \"env\": {" + jenv + "},\n  \"arch\": " + jstr(arch) + ",\n  \"model\": " + jstr(params.model.path) +
+        ",\n  \"refit_gpu_layers\": " + std::to_string(refit) +
         ",\n  \"n_layer\": " + std::to_string(n_layer) + ",\n  \"n_hc\": " + std::to_string(n_hc) + ",\n  \"n_ctx\": " + std::to_string(n_ctx) +
         ",\n  \"n_ubatch\": " + std::to_string(n_ubatch) + ",\n  \"cache_type_k\": " + jstr(ggml_type_name(params.cache_type_k)) +
         ",\n  \"cache_type_v\": " + jstr(ggml_type_name(params.cache_type_v)) + ",\n  \"other_weight_bytes\": " + std::to_string(other) +
