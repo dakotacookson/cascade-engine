@@ -277,6 +277,9 @@ struct engine {
                 c.cascade_il_begin = s.il_begin;
                 c.cascade_il_end   = s.il_end;
                 c.cascade_out_topk = i + 2 == bounds.size() ? out_k : 0;
+                // at most one row per slot plus its drafts: the output head's buffers are sized for this many
+                // rows instead of a whole ubatch (n_ubatch x n_vocab logits), as llama-server does
+                c.n_outputs_max = (uint32_t) std::max(1, n_par*(n_draft + 1));
                 // n_rs_seq 0 crashed on the first request (the batch reached a stage in a different split); every
                 // tested configuration has at least 2
                 c.n_rs_seq = std::max(n_draft, 2);
