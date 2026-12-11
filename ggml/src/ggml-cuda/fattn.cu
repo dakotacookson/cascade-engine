@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
+#include "fattn-gemm.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
@@ -1024,6 +1025,22 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+// cuBLAS-GEMM attention for long prompt batches on the P100 (fattn-gemm.cu, from Kmic-68's P100 fork): there the tile
+// kernel reaches ~19% of the card's f16 peak and cuBLAS 70-80%, and K/V are converted one chunk at a time instead of
+// the whole cache. GGML_CUDA_FA_GEMM: unset or 1 = sm_60 (GP100) only, 2 = every pre-Volta NVIDIA card (consumer Pascal
+// runs f16 at 1/64 rate, so this is for measuring), 0 = off.
+static bool ggml_cuda_fa_gemm_use(const int device, const ggml_tensor * dst) {
+    static const int mode = [] { const char * s = getenv("GGML_CUDA_FA_GEMM"); return s ? atoi(s) : 1; }();
+    if (mode == 0) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_VOLTA || (mode == 1 && cc != GGML_CUDA_CC_PASCAL)) {
+        return false;
+    }
+    return ggml_cuda_flash_attn_ext_gemm_supported(dst);
+}
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -1033,6 +1050,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
+
+    if (ggml_cuda_fa_gemm_use(device, dst)) {
+        return ggml_nbytes(dst); // the GEMM path converts K/V a chunk at a time from its own pool scratch
+    }
 
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
 
@@ -1062,6 +1083,15 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_cuda_fa_gemm_use(ggml_cuda_get_device(), dst)) {
+        static bool noted[GGML_CUDA_MAX_DEVICES] = {};
+        if (!noted[ctx.device]) {
+            noted[ctx.device] = true;
+            GGML_LOG_INFO("%s: device %d: GEMM attention for long prompt batches (pre-Volta, fattn-gemm.cu)\n", __func__, ctx.device);
+        }
+        ggml_cuda_flash_attn_ext_gemm(ctx, dst);
+        return;
+    }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");

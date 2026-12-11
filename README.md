@@ -349,7 +349,7 @@ for Qwen4 that Cascade extends comes from upstream pull request #33682.
 | [GP100 FP16 matrix-vector kernels](https://github.com/qr0n/p100-llama-cpp) | qr0n | MIT | **Code**: `ggml/src/ggml-cuda/mmvq-gp100.cu`, `mmvq-gp100.cuh` and the hooks that call them, adapted to Cascade's tree and gated to the P100. The copyright notice is kept in both files. |
 | [Qwen3.6 P100 patches](https://github.com/Mrinohk/qwen36-p100-patches) | Mrinohk | MIT | Studied (staged Q8_0 / Q6_K loads, persistent MoE kernels); no code taken yet |
 | [llama.cpp P100 patches](https://github.com/shinbunbun/llama-cpp-p100-patches) | shinbunbun | MIT | Studied; no code taken yet |
-| [Pre-Volta long-context flash attention](https://github.com/Kmic-68/llama.cpp) | Kmic-68 | MIT | Studied; no code taken yet |
+| [Pre-Volta long-context flash attention](https://github.com/Kmic-68/llama.cpp) | Kmic-68 | MIT | **Code**: `ggml/src/ggml-cuda/fattn-gemm.cu`, `fattn-gemm.cuh` (cuBLAS-GEMM attention for long prompt batches on the P100), without the pre-built SASS; gated to sm_60, declines sparse and indexed-bias attention. The copyright notice is kept in the file. |
 | [P100 Q8 optimization](https://github.com/KaneQuah/p100-optimization-q8) | KaneQuah | MIT | Studied; no code taken yet |
 
 Anything taken from these later will be listed here with its notice kept in the files it lands in.
