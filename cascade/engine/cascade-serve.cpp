@@ -147,7 +147,8 @@ struct engine {
     int   look_n     = 12; // n-gram that must match the end of the text
     int   look_short = 4;  // without a look_n match, a second try with this shorter n-gram (0 = none)
     bool  spec_pipe  = true; // lookup drafts: the first stages start on the next draft batch while the last checks this one
-    bool  spec_stream = false; // pipelined drafts go to a remote stage without waiting for the replies before (chains always)
+    int   spec_stream = 2; // pipelined drafts go to a remote stage without waiting for each reply: 0 off, 1 on, 2 auto
+                           // (chains always; a lone stage when its round trip is long enough to be worth hiding)
     llama_token tok_im_start = LLAMA_TOKEN_NULL;
 
     // prompt cache, one per sequence
@@ -252,7 +253,11 @@ struct engine {
         n_look = (int) params.speculative.ngram_simple.size_m;
         look_n = std::max<int>(1, params.speculative.ngram_simple.size_n);
         spec_pipe = env_int("CASCADE_SPEC_PIPE", 1) != 0;
-        spec_stream = env_int("CASCADE_SPEC_STREAM", 0) != 0;
+        {
+            const char * v = getenv("CASCADE_SPEC_STREAM");
+            const std::string sv = v && *v ? v : "auto";
+            spec_stream = sv == "0" || sv == "off" ? 0 : (sv == "1" || sv == "on" ? 1 : 2);
+        }
         look_short = std::max(0, env_int("CASCADE_LOOKUP_SHORT", 4));
         if (look_short >= look_n) {
             look_short = 0;
@@ -307,6 +312,8 @@ struct engine {
                                     a.c_str(), r->il_begin, r->il_end, r->n_hc, r->n_ctx, b0, b1, n_hc, cp.n_ctx);
                             return false;
                         }
+                        r->rtt_ms = r->ping_ms();
+                        LOG_INF("cascade-serve: %s answers an empty request in %.2f ms\n", a.c_str(), r->rtt_ms);
                         mem.push_back(r);
                         addrs.push_back(a);
                     }
@@ -828,7 +835,11 @@ struct engine {
         });
         // the middle stages
         for (int s = 1; s + 1 < n_st; ++s) {
-            if (st[s].rem && (st[s].rem->fd_rx >= 0 || spec_stream)) {
+            // a draft rejected after its batch went out costs that batch's remote compute; streaming pays when the
+            // round trip it hides is longer: measured 0.06 ms on one machine (6% slower streamed), 0.5 ms over 1 GbE
+            // (4% faster)
+            if (st[s].rem && (st[s].rem->fd_rx >= 0 || spec_stream == 1 ||
+                    (spec_stream == 2 && st[s].rem->rtt_ms >= (getenv("CASCADE_SPEC_STREAM_MS") ? atof(getenv("CASCADE_SPEC_STREAM_MS")) : 0.25)))) {
                 // a remote stage streams: batches go out as they come and the replies are read in order, so a chain's
                 // stages (or the network and the remote card) work on several batches at once. A batch sent before a
                 // rejection cannot be called back: its reply is read and dropped.

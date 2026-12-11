@@ -336,6 +336,7 @@ struct remote_stage {
     uint32_t n_ctx = 0;
     uint32_t n_seq = 1;
     bool f16 = false;
+    double rtt_ms = -1;          // median empty round trip measured at startup (through the whole chain for a chain)
     std::vector<float> rows;     // the last DECODE reply
     std::vector<uint8_t> wire;   // scratch of the receiving side
     std::vector<uint8_t> out;    // scratch of the sending side

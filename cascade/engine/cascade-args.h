@@ -38,7 +38,7 @@ static const cascade_flag cascade_flags[] = {
     { "--cascade-gpu-layers",      nullptr,                    'v', "DEV=A-B,...  layers per card: writes the matching -ot and --tensor-split (cascade-plan.py picks it from measured cards)" },
     { "--cascade-skip-tensors",    "CASCADE_SKIP_TENSORS",     'v', "REGEX  host tensors left unread (layers another machine runs)" },
     { "--cascade-net-f16",         "CASCADE_NET_F16",          'b', "on|off  send stream rows as f16: half the bytes, not bit-exact (default on)" },
-    { "--cascade-spec-stream",     "CASCADE_SPEC_STREAM",      'b', "on|off  pipelined drafts stream to a lone remote stage without waiting for each reply (chains always stream; default off)" },
+    { "--cascade-spec-stream",     "CASCADE_SPEC_STREAM",      'v', "auto|on|off  pipelined drafts stream to a lone remote stage without waiting for each reply; auto: when its measured round trip is at least CASCADE_SPEC_STREAM_MS (0.25 ms); chains always stream (default auto)" },
     { "--cascade-chain",           "CASCADE_CHAIN",            'v', "auto|on|off  remote stages next to each other pass each step on to the next and the last replies (one trip per stage, not two); auto: only when measured faster (default auto)" },
     { "--cascade-net-window",      "CASCADE_NET_WINDOW",       'v', "N  network requests in flight per stage (default 2)" },
     { "--cascade-pipe-lead",       "CASCADE_PIPE_LEAD",        'v', "N  prompt chunks a stage may run ahead of the next (default 4)" },
