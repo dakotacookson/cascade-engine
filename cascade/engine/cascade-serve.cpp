@@ -144,6 +144,7 @@ struct engine {
     int   draft_k    = 0; // GPU top-k of the draft head, 0 for its whole row
     int   n_look     = 0; // prompt lookup (llama.cpp's ngram-simple): at most this many drafts per step, no MTP drafts
     int   look_n     = 12; // n-gram that must match the end of the text
+    bool  spec_pipe  = true; // lookup drafts: the first stages start on the next draft batch while the last checks this one
     llama_token tok_im_start = LLAMA_TOKEN_NULL;
 
     // prompt cache, one per sequence
@@ -247,6 +248,7 @@ struct engine {
         // request without MTP drafts; CASCADE_LOOKUP=0 turns it off
         n_look = (int) params.speculative.ngram_simple.size_m;
         look_n = std::max<int>(1, params.speculative.ngram_simple.size_n);
+        spec_pipe = env_int("CASCADE_SPEC_PIPE", 1) != 0;
         n_look = std::max(0, env_int("CASCADE_LOOKUP", n_look));
         const bool recurrent = llama_model_is_recurrent(model) || llama_model_is_hybrid(model);
         if (recurrent) {
@@ -637,6 +639,281 @@ struct engine {
     }
 
     // one request on slot 0 (--parallel 1).
+    // Pipelined lookup drafts, two or more stages, one sequence. Stage 0 drafts the next batch from the text so far
+    // plus the guesses still in flight (as if they are kept) and starts on it while the later stages work on the
+    // batches before it; the last stage (this thread) checks every guess in order, against the row before it. A rejected
+    // guess: the batches behind it are dropped, drafting restarts from the corrected token, and each stage rolls back when
+    // it next gets a batch starting below where it stopped. Without a draft the pipeline drains and the last row samples
+    // the next token, as in the plain loop. In: seq (text, the last token not decoded yet, at position p).
+    template <typename EmitF, typename PickF>
+    bool pipe_generate(std::vector<llama_token> & seq, llama_token & x, llama_pos & p, bool & go, EmitF & emit, gen_stats & gs,
+            picker & pick, PickF & pick_row, bool ssamp, int k_out, const common_ngram_simple_config & look_cfg, int k_look) {
+        struct pbatch {
+            std::vector<llama_token> t;
+            llama_pos pos = 0;
+            uint64_t epoch = 0;
+            std::vector<float> rows;
+        };
+        const int n_st = (int) st.size();
+        const int depth = std::max(2, env_int("CASCADE_SPEC_PIPE_DEPTH", n_st));
+        stage_links(st, false);
+
+        std::mutex pm;
+        std::condition_variable pcv;
+        std::vector<std::deque<pbatch>> inq(n_st);
+        bool stop = false, failed = false, starved = false, restart = true;
+        uint64_t epoch = 0;
+        int in_flight = 0;
+        int k_cur = std::min(k_look, 8);
+        std::vector<llama_token> head = seq; // tokens by position: the text, then the guesses sent
+        llama_pos sent = p;                  // positions below this went to stage 0
+
+        const auto fail = [&]() {
+            std::lock_guard<std::mutex> lk(pm);
+            failed = true;
+            pcv.notify_all();
+        };
+        // one stage on one batch: rolls back first when the batch starts below where the stage stopped
+        const auto run_stage = [&](int s, pbatch & b, llama_pos & np, bool last_stage) -> bool {
+            const int n = (int) b.t.size();
+            const auto t0 = clk::now();
+            if (b.pos < np && !stage_seq_rm(st[s], b.pos)) {
+                LOG_ERR("cascade-serve: stage %d could not roll back to pos %d\n", s, b.pos);
+                return false;
+            }
+            if (st[s].rem) {
+                const float * o = nullptr;
+                if (!stage_remote_decode(st[s], b.t.data(), b.pos, n, b.rows.data(), &o, 0)) {
+                    return false;
+                }
+                b.rows.assign(o, o + (size_t) n*n_hc);
+            } else {
+                common_batch batch(st[s].ctx);
+                for (int i = 0; i < n; ++i) {
+                    batch.add(b.t[i], b.pos + i, 0, last_stage);
+                }
+                if (s > 0) {
+                    llama_cascade_set_hc(st[s].ctx, b.rows.data(), n);
+                }
+                if (llama_process(st[s].ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                    LOG_ERR("cascade-serve: pipelined stage %d decode failed at pos %d\n", s, b.pos);
+                    return false;
+                }
+                if (last_stage) {
+                    llama_synchronize(st[s].ctx);
+                } else {
+                    int32_t n_out = 0;
+                    const float * o = llama_cascade_get_hc(st[s].ctx, &n_out);
+                    if (!o || n_out != n) {
+                        return false;
+                    }
+                    b.rows.assign(o, o + (size_t) n*n_hc);
+                }
+            }
+            np = b.pos + n;
+            st[s].ms += ms_since(t0);
+            return true;
+        };
+
+        std::vector<std::thread> th;
+        // stage 0: drafts and starts each batch
+        th.emplace_back([&]() {
+            llama_pos np = p;
+            for (;;) {
+                pbatch b;
+                {
+                    std::unique_lock<std::mutex> lk(pm);
+                    for (;;) {
+                        if (stop || failed) {
+                            return;
+                        }
+                        if (restart || (!starved && in_flight < depth)) {
+                            break;
+                        }
+                        pcv.wait(lk);
+                    }
+                    const llama_pos lim = (llama_pos) n_ctx - 1; // positions below lim, as the plain loop
+                    if (restart) {
+                        b.t = { head[sent] };
+                    }
+                    std::vector<llama_token> hist(head.begin(), head.end() - 1);
+                    std::vector<llama_token> d = common_ngram_simple_draft(look_cfg, hist, head.back());
+                    const int room = (int) (lim - sent - (llama_pos) b.t.size());
+                    d.resize(std::min<size_t>(d.size(), (size_t) std::max(0, std::min(k_cur, room))));
+                    if (d.empty() && !restart) {
+                        starved = true; // nothing to guess: the last stage samples once the batches in flight are checked
+                        pcv.notify_all();
+                        continue;
+                    }
+                    restart = false;
+                    b.t.insert(b.t.end(), d.begin(), d.end());
+                    head.insert(head.end(), d.begin(), d.end());
+                    b.pos = sent;
+                    sent += (llama_pos) b.t.size();
+                    b.epoch = epoch;
+                    in_flight++;
+                }
+                if (!run_stage(0, b, np, n_st == 1)) {
+                    fail();
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(pm);
+                if (b.epoch == epoch) {
+                    inq[1].push_back(std::move(b));
+                    pcv.notify_all();
+                }
+            }
+        });
+        // the middle stages
+        for (int s = 1; s + 1 < n_st; ++s) {
+            th.emplace_back([&, s]() {
+                llama_pos np = p;
+                for (;;) {
+                    pbatch b;
+                    {
+                        std::unique_lock<std::mutex> lk(pm);
+                        pcv.wait(lk, [&] { return stop || failed || !inq[s].empty(); });
+                        if (stop || failed) {
+                            return;
+                        }
+                        b = std::move(inq[s].front());
+                        inq[s].pop_front();
+                        if (b.epoch != epoch) {
+                            continue;
+                        }
+                    }
+                    if (!run_stage(s, b, np, false)) {
+                        fail();
+                        return;
+                    }
+                    std::lock_guard<std::mutex> lk(pm);
+                    if (b.epoch == epoch) {
+                        inq[s + 1].push_back(std::move(b));
+                        pcv.notify_all();
+                    }
+                }
+            });
+        }
+
+        // the last stage checks, in this thread (emit calls back into the request)
+        const int L = n_st - 1;
+        llama_pos np_last = p;
+        std::vector<std::pair<int, double>> P_next; // distribution of the next position (speculative sampling)
+        llama_token t_next = -1;                    // the target's own token for the next position (matching)
+        bool ok = true;
+        const auto restart_at = [&](llama_token t) {
+            // t is the confirmed token at position seq.size() - 1, not decoded yet; under pm
+            head = seq;
+            sent = (llama_pos) seq.size() - 1;
+            epoch++;
+            in_flight = 0;
+            for (auto & q : inq) {
+                q.clear();
+            }
+            starved = false;
+            restart = true;
+            x = t;
+            pcv.notify_all();
+        };
+        while (go && (llama_pos) seq.size() < (llama_pos) n_ctx) {
+            pbatch b;
+            {
+                std::unique_lock<std::mutex> lk(pm);
+                pcv.wait(lk, [&] { return failed || !inq[L].empty() || (starved && in_flight == 0); });
+                if (failed) {
+                    ok = false;
+                    break;
+                }
+                if (inq[L].empty()) {
+                    // drained without a guess: the next token comes from the last row, as in the plain loop
+                    const llama_token t = ssamp ? (llama_token) pick.sample(P_next) : t_next;
+                    seq.push_back(t);
+                    emit(t, tok_prob());
+                    restart_at(t);
+                    continue;
+                }
+                b = std::move(inq[L].front());
+                inq[L].pop_front();
+                if (b.epoch != epoch) {
+                    continue;
+                }
+            }
+            if (!run_stage(L, b, np_last, true)) {
+                ok = false;
+                fail();
+                break;
+            }
+            gs.n_steps++;
+            const int n = (int) b.t.size();
+            int n_guess = 0, n_kept = 0;
+            bool rejected = false;
+            for (int i = 0; i < n && go; ++i) {
+                const llama_pos q = b.pos + i;
+                const llama_token t = b.t[i];
+                if (q >= (llama_pos) seq.size()) {
+                    // a guess: checked against the row before it
+                    n_guess++;
+                    int r = -1;
+                    bool keep;
+                    if (ssamp) {
+                        keep = spec_accept(pick, P_next, {{t, 1.0}}, t, r);
+                    } else {
+                        keep = t == t_next;
+                        r = t_next;
+                    }
+                    if (!keep) {
+                        seq.push_back(r);
+                        emit(r, tok_prob());
+                        rejected = true;
+                        std::lock_guard<std::mutex> lk(pm);
+                        k_cur = std::max(std::min(2, k_look), n_kept + 1);
+                        restart_at(r);
+                        break;
+                    }
+                    n_kept++;
+                    seq.push_back(t);
+                    emit(t, tok_prob());
+                }
+                if (ssamp) {
+                    const float * lg = llama_get_logits_ith(last, i);
+                    P_next = pick.probs(k_out > 0 ? pick.top_of_topk(lg, k_out) : pick.top_of(lg, n_vocab));
+                } else {
+                    t_next = pick_row(i);
+                }
+            }
+            gs.n_draft += n_guess;
+            gs.n_acc   += n_kept;
+            if (!rejected) {
+                std::lock_guard<std::mutex> lk(pm);
+                in_flight = std::max(0, in_flight - 1);
+                if (n_guess > 0) {
+                    k_cur = std::min(k_look, 2*k_cur);
+                }
+                pcv.notify_all();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(pm);
+            stop = true;
+            pcv.notify_all();
+        }
+        for (auto & t : th) {
+            t.join();
+        }
+        if (!ok || failed) {
+            return false;
+        }
+        // decoded: positions below seq.size() - 1; drop the guesses still in the stages
+        p = (llama_pos) seq.size() - 1;
+        x = seq.back();
+        for (auto & s : st) {
+            if (!stage_seq_rm(s, p)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // smpl: the request needs llama.cpp's own sampler (grammar, penalties, ...): the last stage returns full logits rows
     // for it and there are no drafts. n_probs > 0: each token comes with its logprobs, no drafts either.
     bool generate(const std::vector<llama_token> & prompt, picker & pick, int n_max,
@@ -736,7 +1013,14 @@ struct engine {
             const bool ssamp = spec_sample && pick.temp > 0.0f;
             const common_ngram_simple_config look_cfg = { (uint16_t) look_n, (uint16_t) std::max(k_look, 1) };
             int k_cur = k_look;
-            while (go && p + 1 < (llama_pos) n_ctx) {
+            const bool use_pipe = k_look > 0 && !feed_mtp && st.size() >= 2 && spec_pipe &&
+                    !llama_model_is_recurrent(model) && !llama_model_is_hybrid(model);
+            if (use_pipe) {
+                if (!pipe_generate(seq, x, p, go, emit, gs, pick, pick_row, ssamp, k_out, look_cfg, k_look)) {
+                    clear();
+                    return false;
+                }
+            } else while (go && p + 1 < (llama_pos) n_ctx) {
                 std::vector<llama_token> d;
                 if (k_look > 0) {
                     seq.pop_back(); // the drafter takes the history and the last sampled token apart
