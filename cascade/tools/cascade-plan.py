@@ -139,9 +139,9 @@ def head_weights(rep):
     return b
 
 
-def head_cost(rep, with_mtp=True):
+def head_cost(rep, with_mtp=True, out_rows=None):
     """device memory the output end takes on its card: the head weights, the MTP block's one-layer cache and the f32
-    logits of a full prompt batch"""
+    logits of the rows the server keeps (slots x (drafts + 1), as it sizes them; a full prompt batch when unknown)"""
     b = head_weights(rep)
     v = rep.get("vocab")
     if with_mtp and rep.get("n_mtp_layers", 0):
@@ -153,7 +153,7 @@ def head_cost(rep, with_mtp=True):
         bpe = CACHE_BPE.get(rep.get("cache_type_k", "f16"), 2.0)
         b += kv + (int(kv * 2.0 / bpe) if bpe < 2.0 else 0) + 128 * 2**20
     if v:
-        b += rep["n_ubatch"] * v["n_vocab"] * 4
+        b += (out_rows or rep["n_ubatch"]) * v["n_vocab"] * 4
     return b
 
 
@@ -697,8 +697,36 @@ def main():
                          "least time on the busiest card, for pipelined drafts (--cascade-spec-pipe), where every card "
                          "works at once and the slowest one sets the pace")
     ap.add_argument("--bin", default=None, help="engine binary the scripts run (default: the one each machine was probed with)")
+    ap.add_argument("--main", choices=("first", "auto"), default="first",
+                    help="first: the first report is the main machine (the default). auto: try each machine as the main "
+                         "one (it holds the first and last layers, the output head and the MTP head) and keep the "
+                         "fastest layout that fits; every report then needs its =HOST:PORT")
     args = ap.parse_args()
     try:
+        if args.main == "auto" and len(args.reports) > 1:
+            if any("=" not in r for r in args.reports):
+                raise PlanError("--main auto: give every report as report.json=HOST:PORT")
+            import contextlib, copy, io
+            best = None
+            for i in range(len(args.reports)):
+                a = copy.deepcopy(args)
+                a.reports = [args.reports[i]] + [r for k, r in enumerate(args.reports) if k != i]
+                a.trial, a.scripts, a.json = True, None, False
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        run(a)
+                    ms = a.best_ms
+                except PlanError:
+                    ms = None
+                host = args.reports[i].partition("=")[2]
+                print(f"main machine {host}: " + (f"{ms:.2f} ms per step" if ms is not None else "no layout fits"))
+                if ms is not None and (best is None or ms < best[0]):
+                    best = (ms, [args.reports[i]] + [r for k, r in enumerate(args.reports) if k != i])
+            if best is None:
+                raise PlanError("no layout fits with any machine as the main one: lower --ctx-size, use a smaller "
+                                "cache type, or add a machine")
+            print(f"main machine: {best[1][0].partition('=')[2]}\n")
+            args.reports = best[1]
         run(args)
     except PlanError as e:
         sys.exit(str(e))
@@ -710,11 +738,15 @@ def run(args):
         sys.stdout = sys.stderr  # --json: stdout carries only the JSON plan
     args.ms_key = "ms3" if args.draft > 0 else "ms1"
 
-    main_rep = load(args.reports[0])
+    main_rep = load(args.reports[0].partition("=")[0])
     if args.draft > 0 and not main_rep.get("n_mtp_layers", 0):
         args.draft = 0  # no draft head: every step is one token
         args.ms_key = "ms1"
     remotes, paths = [], [args.reports[0]]
+    main_rep_path = args.reports[0].partition("=")[0]
+    if main_rep_path != args.reports[0]:
+        main_rep = load(main_rep_path)
+        args.reports[0] = main_rep_path
     for r in args.reports[1:]:
         path, _, host = r.partition("=")
         remotes.append((load(path), host or "HOST:47500"))
@@ -753,7 +785,8 @@ def run(args):
         raise PlanError(f"{paths[0]}: the report does not list every layer: {OLD_PROBE}")
     # output head and MTP block sit with the last layers on the main machine; the MTP block also keeps a one-layer
     # cache at n_ctx. Embeddings are left out: llama.cpp keeps the token embeddings on the host.
-    head_bytes = head_cost(main_rep, args.draft > 0)
+    # the server keeps slots x (drafts + 1) output rows, drafts being MTP or prompt lookup (up to 16 by default)
+    head_bytes = head_cost(main_rep, args.draft > 0, out_rows=max(args.draft, 16) + 1)
 
     # layer boundaries the probe checked can be machine boundaries (older reports: any)
     split_ok = set(main_rep["split_ok"]) if "split_ok" in main_rep else None
@@ -847,6 +880,9 @@ def run(args):
             uniq.append(p)
     plans = uniq
     ms, layout, split = plans[0]
+    args.best_ms = ms
+    if getattr(args, "trial", False):
+        return
 
     print(f"model {main_rep['arch']}, {n_layer} layers, planned at a cache fill of {args.at} tokens, "
           f"{args.draft + 1 if args.draft else 1}-token steps")
