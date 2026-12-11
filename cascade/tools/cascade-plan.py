@@ -68,6 +68,8 @@ def validate(rep, path):
     for l in rep["layers"]:
         need(l, ["il", "kind", "weight_bytes", "dev"], "a layer")
     devs = {d["dev"] for d in rep["devices"]}
+    # a probe that had to keep layers on the CPU (refit_gpu_layers) timed them there as dev -1: not a card to plan on
+    rep["costs"] = [c for c in rep["costs"] if c["dev"] >= 0]
     bad = sorted({c["dev"] for c in rep["costs"]} - devs)
     if bad:
         raise PlanError(f"{path}: costs for card(s) {bad} that the report does not list: {OLD_PROBE}")
@@ -124,6 +126,10 @@ def kind_at_probe(rep, dev, kind):
     return 0, 0
 
 
+CACHE_BPE = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "q8_0": 1.0625, "q5_1": 0.75, "q5_0": 0.6875, "q4_1": 0.625,
+             "q4_0": 0.5625, "iq4_nl": 0.5625}  # bytes per cache element
+
+
 def head_weights(rep):
     """head weights on the output card; a head tied to the token embeddings is a copy of them"""
     b = rep.get("head_weight_bytes", rep["other_weight_bytes"])
@@ -139,7 +145,13 @@ def head_cost(rep, with_mtp=True):
     b = head_weights(rep)
     v = rep.get("vocab")
     if with_mtp and rep.get("n_mtp_layers", 0):
-        b += max(c["kv_bytes"] for c in rep["costs"]) * rep["n_mtp_layers"]
+        # its cache at the server's context, and its own compute buffer: with a quantized cache, flash attention works
+        # from an f16 copy of the whole cache, so the buffer grows with the context whatever the (small) MTP batch
+        kv = max(c["kv_bytes"] for c in rep["costs"]) * rep["n_mtp_layers"]
+        if CTX:
+            kv = kv * CTX // rep["n_ctx"]
+        bpe = CACHE_BPE.get(rep.get("cache_type_k", "f16"), 2.0)
+        b += kv + (int(kv * 2.0 / bpe) if bpe < 2.0 else 0) + 128 * 2**20
     if v:
         b += rep["n_ubatch"] * v["n_vocab"] * 4
     return b
@@ -170,18 +182,18 @@ def shared_main_card(card):
 class Card:
     def __init__(self, machine, rep, dev):
         self.machine, self.rep, self.dev = machine, rep, dev
-
-    def reserve(self, args):
-        """memory left free on this card: --reserve-gb, plus half of what the card held before the probe loaded the
-        model (a desktop, other programs), up to 1.5 GB more, since that use changes while a server runs"""
-        d = next((x for x in self.rep["devices"] if x["dev"] == self.dev), {})
-        return args.reserve_gb * GB + min(0.5 * d.get("idle_used", 0), 1.5 * GB)
         d = next(x for x in rep["devices"] if x["dev"] == dev)
         self.name = d["name"]
         self.desc = d["desc"]
         self.cap = capacity(rep, dev)
         self.cache = {}
         self.sig = None
+
+    def reserve(self, args):
+        """memory left free on this card: --reserve-gb, plus half of what the card held before the probe loaded the
+        model (a desktop, other programs), up to 1.5 GB more, since that use changes while a server runs"""
+        d = next((x for x in self.rep["devices"] if x["dev"] == self.dev), {})
+        return args.reserve_gb * GB + min(0.5 * d.get("idle_used", 0), 1.5 * GB)
 
     def stage_ms(self, args):
         """fixed cost of one stage step on this card, paid once when it holds any layer (0 for older reports)"""
