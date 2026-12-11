@@ -498,7 +498,12 @@ int cascade_probe_main(int argc, char ** argv) {
         if (model && runs(model)) {
             break;
         }
-        const int nl = model ? llama_model_n_layer(model) : 0;
+        int nl = 0;
+        if (model) {
+            nl = llama_model_n_layer(model);
+        } else {
+            cascade_host_weight_bytes(params, &nl); // did not even load: the layer count from the file
+        }
         int ngl = params.n_gpu_layers >= 0 && params.n_gpu_layers <= nl ? params.n_gpu_layers : nl;
         ngl -= std::max(1, nl/8);
         if (nl <= 0 || ngl < 1) {
@@ -512,6 +517,7 @@ int cascade_probe_main(int argc, char ** argv) {
         params.fit_params = false;
         params.n_gpu_layers = ngl;
         refit = ngl;
+        cascade_network_load(params); // the layers now on the CPU may not fit in RAM
     }
     const int n_layer = llama_model_n_layer(model);
     const int n_hc    = llama_cascade_n_hc(model);

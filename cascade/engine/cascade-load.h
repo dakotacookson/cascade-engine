@@ -58,9 +58,10 @@ static size_t cascade_ram_available() {
 #endif
 }
 
-// bytes of the model's weights this process keeps in host RAM: tensors an -ot rule sends to the CPU, and the token
-// embeddings, less those --cascade-skip-tensors leaves unread
-static size_t cascade_host_weight_bytes(const common_params & params) {
+// bytes of the model's weights this process keeps in host RAM: tensors an -ot rule sends to the CPU, the token
+// embeddings, and the first layers when -ngl leaves them off the cards, less those --cascade-skip-tensors leaves
+// unread. *n_layer gets the model's layer count (0 if unknown).
+static size_t cascade_host_weight_bytes(const common_params & params, int * n_layer = nullptr) {
     std::vector<std::regex> cpu;
     for (const auto & o : params.tensor_buft_overrides) {
         if (o.pattern && o.buft && std::string(ggml_backend_buft_name(o.buft)) == "CPU") {
@@ -75,6 +76,10 @@ static size_t cascade_host_weight_bytes(const common_params & params) {
     }
     std::vector<std::string> files = { params.model.path };
     size_t total = 0;
+    int nl = 0;
+    if (n_layer) {
+        *n_layer = 0;
+    }
     for (size_t i = 0; i < files.size(); ++i) {
         gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
         gguf_context * g = gguf_init_from_file(files[i].c_str(), gp);
@@ -82,11 +87,17 @@ static size_t cascade_host_weight_bytes(const common_params & params) {
             return 0;
         }
         if (i == 0) {
+            const int64_t ka = gguf_find_key(g, "general.architecture");
+            const int64_t kb = ka >= 0 ? gguf_find_key(g, (std::string(gguf_get_val_str(g, ka)) + ".block_count").c_str()) : -1;
+            nl = kb >= 0 ? (int) gguf_get_val_u32(g, kb) : 0;
+            if (n_layer) {
+                *n_layer = nl;
+            }
             const int64_t k = gguf_find_key(g, "split.count");
             const int n = k >= 0 ? (int) gguf_get_val_u16(g, k) : 1;
             char prefix[4096];
-            if (n > 1 && llama_split_prefix(prefix, sizeof(prefix), files[0].c_str(), 1, n) > 0) {
-                for (int s = 2; s <= n; ++s) {
+            if (n > 1 && llama_split_prefix(prefix, sizeof(prefix), files[0].c_str(), 0, n) > 0) { // split numbers count from 0
+                for (int s = 1; s < n; ++s) {
                     char path[4096];
                     llama_split_path(path, sizeof(path), prefix, s, n);
                     files.push_back(path);
@@ -99,6 +110,10 @@ static size_t cascade_host_weight_bytes(const common_params & params) {
                 continue;
             }
             bool host = name == "token_embd.weight";
+            int il = -1;
+            if (params.n_gpu_layers >= 0 && params.n_gpu_layers < nl && sscanf(name.c_str(), "blk.%d.", &il) == 1) {
+                host = host || il < nl - params.n_gpu_layers; // llama.cpp keeps the first layers on the CPU
+            }
             for (const auto & r : cpu) {
                 host = host || std::regex_search(name, r);
             }
@@ -152,10 +167,17 @@ static bool cascade_on_network_share(const std::string & path) {
 #endif
 }
 
+// call again after changing the placement (the probe's retries with fewer layers on the cards): the choice is made
+// again only when it was this function's own
 static void cascade_network_load(common_params & params) {
+    static bool ours = false;
+    if (ours) {
+        params.load_mode = LLAMA_LOAD_MODE_AUTO;
+    }
     if (params.load_mode != LLAMA_LOAD_MODE_AUTO || params.model.path.empty() || !cascade_on_network_share(params.model.path)) {
         return;
     }
+    ours = true;
     const size_t host  = cascade_host_weight_bytes(params);
     const size_t avail = cascade_ram_available();
     const size_t spare = (size_t) 2 << 30; // for the cache, compute buffers and the rest of the system
