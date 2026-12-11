@@ -11,6 +11,8 @@
 #include "cascade-core.h"
 #include "cascade-net.h"
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -88,13 +90,23 @@ static int env_i(const char * name, int def) {
     return e ? atoi(e) : def;
 }
 
-// a small blocking queue with a capacity; close() wakes both sides
+// a small blocking queue with a capacity; close() wakes both sides. While requests keep coming (a decode step every
+// few ms) pop spins up to CASCADE_STAGE_SPIN_US (default 20000, 0 = off) before it sleeps: waking a sleeping thread
+// costs tens of microseconds on Linux and more on Windows, twice per step. An idle queue sleeps at once.
 template <typename T> struct bqueue {
     std::deque<T> q;
     size_t cap = 2;
     bool closed = false;
     std::mutex m;
     std::condition_variable cv;
+    std::atomic<size_t> n{0};
+    std::atomic<bool> closed_a{false};
+    std::chrono::steady_clock::time_point last_pop{};
+
+    static int spin_us() {
+        static const int us = [] { const char * e = getenv("CASCADE_STAGE_SPIN_US"); return e ? std::max(0, atoi(e)) : 20000; }();
+        return us;
+    }
 
     bool push(T v) {
         std::unique_lock<std::mutex> lk(m);
@@ -103,10 +115,19 @@ template <typename T> struct bqueue {
             return false;
         }
         q.push_back(std::move(v));
+        n.store(q.size(), std::memory_order_release);
         cv.notify_all();
         return true;
     }
     bool pop(T & v) {
+        const auto now = std::chrono::steady_clock::now();
+        if (spin_us() > 0 && n.load(std::memory_order_acquire) == 0 && now - last_pop < std::chrono::milliseconds(100)) {
+            const auto until = now + std::chrono::microseconds(spin_us());
+            while (n.load(std::memory_order_acquire) == 0 && !closed_a.load(std::memory_order_acquire) &&
+                    std::chrono::steady_clock::now() < until) {
+                std::this_thread::yield();
+            }
+        }
         std::unique_lock<std::mutex> lk(m);
         cv.wait(lk, [&] { return !q.empty() || closed; });
         if (q.empty()) {
@@ -114,12 +135,15 @@ template <typename T> struct bqueue {
         }
         v = std::move(q.front());
         q.pop_front();
+        n.store(q.size(), std::memory_order_release);
+        last_pop = std::chrono::steady_clock::now();
         cv.notify_all();
         return true;
     }
     void close() {
         std::lock_guard<std::mutex> lk(m);
         closed = true;
+        closed_a.store(true, std::memory_order_release);
         cv.notify_all();
     }
 };

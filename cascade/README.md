@@ -22,8 +22,9 @@ Environment settings read by the server: `CASCADE_SPLIT` (stage bounds), `CASCAD
 given), `CASCADE_REMOTE` (`stage=host:port` for a remote stage), `CASCADE_REMOTE_WAIT`, `CASCADE_SKIP_TENSORS`,
 `CASCADE_PIPE_LEAD`, `CASCADE_NET_WINDOW`, `CASCADE_GPU_TOPK` (default 64: the last card sends only the top
 64 candidates per token to the CPU, not the full logits; 0 turns it off), `CASCADE_INPUT_NET`, `CASCADE_TRACE`
-(per-split timing log). The stage server reads `CASCADE_STAGE_LAYERS`, `CASCADE_STAGE_LISTEN` and, on Windows,
-`CASCADE_STAGE_FIREWALL`. The full list is in the [main README](../docs/SETTINGS.md).
+(per-split timing log). The stage server reads `CASCADE_STAGE_LAYERS`, `CASCADE_STAGE_LISTEN`, `CASCADE_STAGE_SPIN_US`
+(default 20000: while decode steps keep coming, its threads hand each step on without sleeping in between; 0 turns
+it off) and, on Windows, `CASCADE_STAGE_FIREWALL`. The full list is in the [main README](../docs/SETTINGS.md).
 
 Every setting is also a command-line flag (`--help` lists them, with the variable each one sets; a flag wins over
 the variable). Examples:
