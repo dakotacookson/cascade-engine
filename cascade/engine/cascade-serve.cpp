@@ -35,6 +35,7 @@
 
 #include "build-info.h"
 #include "chat.h"
+#include "ngram-map.h"
 #include "sampling.h"
 #include "server-common.h"
 #include "server-chat.h"
@@ -141,6 +142,8 @@ struct engine {
     int   out_k      = 0;
     int   cur_k      = 0; // GPU top-k the last stage uses now: out_k, or 0 (full logits) for llama.cpp's sampler
     int   draft_k    = 0; // GPU top-k of the draft head, 0 for its whole row
+    int   n_look     = 0; // prompt lookup (llama.cpp's ngram-simple): at most this many drafts per step, no MTP drafts
+    int   look_n     = 12; // n-gram that must match the end of the text
     llama_token tok_im_start = LLAMA_TOKEN_NULL;
 
     // prompt cache, one per sequence
@@ -238,6 +241,21 @@ struct engine {
             LOG_ERR("cascade-serve: --parallel %d is more than the ubatch size %d\n", n_par, n_ubatch);
             return false;
         }
+        // prompt lookup drafts for requests without MTP drafts: one slot only. A recurrent model rolls back through
+        // per-position states, which a remote stage keeps for 2 positions only, so it drafts locally only.
+        // llama.cpp's own n-gram drafter (--spec-type ngram-simple and its --spec-ngram-simple-* sizes), on for every
+        // request without MTP drafts; CASCADE_LOOKUP=0 turns it off
+        n_look = (int) params.speculative.ngram_simple.size_m;
+        look_n = std::max<int>(1, params.speculative.ngram_simple.size_n);
+        n_look = std::max(0, env_int("CASCADE_LOOKUP", n_look));
+        const bool recurrent = llama_model_is_recurrent(model) || llama_model_is_hybrid(model);
+        if (recurrent) {
+            n_look = std::min(n_look, 8); // each draft position keeps a recurrent state for the rollback
+        }
+        n_look = std::min(n_look, n_ubatch - 1);
+        if (n_par > 1 || (!remote.empty() && recurrent)) {
+            n_look = 0;
+        }
         if (n_draft > 0 && n_par*(n_draft + 1) > n_ubatch) {
             const int d = std::max(0, n_ubatch/n_par - 1);
             LOG_WRN("cascade-serve: %d slots with %d drafts each do not fit the ubatch size %d: %d drafts\n", n_par, n_draft, n_ubatch, d);
@@ -279,10 +297,10 @@ struct engine {
                 c.cascade_out_topk = i + 2 == bounds.size() ? out_k : 0;
                 // at most one row per slot plus its drafts: the output head's buffers are sized for this many
                 // rows instead of a whole ubatch (n_ubatch x n_vocab logits), as llama-server does
-                c.n_outputs_max = (uint32_t) std::max(1, n_par*(n_draft + 1));
+                c.n_outputs_max = (uint32_t) std::max(1, n_par*(std::max(n_draft, n_look) + 1));
                 // n_rs_seq 0 crashed on the first request (the batch reached a stage in a different split); every
                 // tested configuration has at least 2
-                c.n_rs_seq = std::max(n_draft, 2);
+                c.n_rs_seq = std::max({n_draft, n_look, 2});
                 s.ctx = llama_init_from_model(model, c);
                 if (!s.ctx) {
                     if (bounds.size() > 2 && remote.empty()) {
@@ -349,6 +367,7 @@ struct engine {
         if (im.size() == 1) {
             tok_im_start = im[0];
         }
+        LOG_INF("cascade-serve: prompt lookup (ngram-simple): n %d, up to %d drafts\n", look_n, n_look);
         LOG_INF("cascade-serve: n_ctx %u, n_ubatch %d, slots %d, MTP drafts %d (min_p %.2f, cost-aware %d, draft vocab %d, speculative sampling %d), gpu top-k %d\n",
                 n_ctx, n_ubatch, n_par, n_draft, spec_min_p, spec_cost, n_vd, spec_sample, out_k);
         return true;
@@ -711,27 +730,87 @@ struct engine {
             const bool feed_mtp = m.ctx != nullptr;
             std::vector<llama_token> mt = {x};
             std::vector<std::vector<float>> mh = {sq.h_last};
+            // prompt lookup: when the last 3 tokens appeared before, the tokens that followed them are drafted and
+            // checked in one pass, kept like MTP drafts (speculative sampling keeps the output distribution)
+            const int k_look = smpl || n_probs > 0 ? 0 : n_look;
+            const bool ssamp = spec_sample && pick.temp > 0.0f;
+            const common_ngram_simple_config look_cfg = { (uint16_t) look_n, (uint16_t) std::max(k_look, 1) };
+            int k_cur = k_look;
             while (go && p + 1 < (llama_pos) n_ctx) {
-                if (!chain_decode(st, {x}, p, n_ubatch, n_hc)) {
+                std::vector<llama_token> d;
+                if (k_look > 0) {
+                    seq.pop_back(); // the drafter takes the history and the last sampled token apart
+                    d = common_ngram_simple_draft(look_cfg, seq, x);
+                    seq.push_back(x);
+                    d.resize(std::min<size_t>(d.size(), (size_t) std::max(0, std::min<int>(k_cur, (int) n_ctx - (int) p - 2))));
+                }
+                const int n_d = (int) d.size();
+                std::vector<llama_token> vt = {x};
+                vt.insert(vt.end(), d.begin(), d.end());
+                if (!chain_decode(st, vt, p, n_ubatch, n_hc, /*all_out*/ n_d > 0)) {
                     clear();
                     return false;
                 }
-                if (feed_mtp) {
-                    const float * h = llama_get_embeddings_nextn(last);
-                    if (!h) {
-                        LOG_ERR("cascade-serve: the last stage has no hidden rows\n");
-                        clear();
-                        return false;
+                int n_acc = 0;
+                llama_token bonus = -1;
+                for (int i = 0; i <= n_d; ++i) {
+                    const int row = n_d > 0 ? i : -1;
+                    if (n_d > 0 && ssamp) {
+                        const float * lg = llama_get_logits_ith(last, row);
+                        const auto P = pick.probs(k_out > 0 ? pick.top_of_topk(lg, k_out) : pick.top_of(lg, n_vocab));
+                        int r = -1;
+                        if (i < n_d && spec_accept(pick, P, {{d[i], 1.0}}, d[i], r)) {
+                            n_acc++;
+                            continue;
+                        }
+                        bonus = i < n_d ? r : pick.sample(P);
+                        break;
                     }
-                    mh.emplace_back(h, h + n_hc);
+                    const llama_token t = pick_row(row);
+                    if (i < n_d && t == d[i]) {
+                        n_acc++;
+                        continue;
+                    }
+                    bonus = t;
+                    break;
                 }
-                p++;
-                x = pick_row(-1);
-                seq.push_back(x);
+                if (n_d > 0) {
+                    gs.n_draft += n_d;
+                    gs.n_acc   += n_acc;
+                    // all kept: allow longer drafts again; otherwise at most what was kept, at least 2
+                    k_cur = n_acc == n_d ? std::min(k_look, 2*k_cur) : std::max(std::min(2, k_look), n_acc + 1);
+                    if (n_acc < n_d) {
+                        for (auto & s : st) {
+                            if (!stage_seq_rm(s, p + n_acc + 1)) {
+                                LOG_ERR("cascade-serve: stage [%d, %d) could not roll back to pos %d\n", s.il_begin, s.il_end, p + n_acc + 1);
+                                clear();
+                                return false;
+                            }
+                        }
+                    }
+                }
+                gs.n_steps++;
                 if (feed_mtp) {
-                    mt.push_back(x);
+                    for (int i = 0; i <= n_acc; ++i) {
+                        const float * h = n_d > 0 ? llama_get_embeddings_nextn_ith(last, i) : llama_get_embeddings_nextn(last);
+                        if (!h) {
+                            LOG_ERR("cascade-serve: the last stage has no hidden rows\n");
+                            clear();
+                            return false;
+                        }
+                        mh.emplace_back(h, h + n_hc);
+                    }
                 }
-                emit(x, pr);
+                for (int i = 0; i <= n_acc; ++i) {
+                    const llama_token t = i < n_acc ? d[i] : bonus;
+                    seq.push_back(t);
+                    if (feed_mtp) {
+                        mt.push_back(t);
+                    }
+                    emit(t, i < n_acc ? no_prob : pr);
+                }
+                x = bonus;
+                p += n_acc + 1;
             }
             gs.ctx_full = go;
             sq.mem.assign(seq.begin(), seq.begin() + p);
