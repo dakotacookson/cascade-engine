@@ -2,11 +2,22 @@
 // A model on a network share (SMB/CIFS, NFS, ...) is read, not memory-mapped: a mapped file's pages are fetched when
 // first touched, and one failed network read there ends the process (Windows 0xC0000006, Linux SIGBUS), while a read
 // is retried by the share's client. Only when --load-mode was left at auto.
+// Weights on a card are read in chunks and copied over either way. Weights that stay in host RAM (-ot ...=CPU, the token
+// embeddings) are copied into RAM when read, so when they would not fit in the free RAM the model is mapped after all:
+// those weights are then read from storage when used, and the system can drop their pages again.
 
 #include "common.h"
 #include "log.h"
 
+#include "ggml-backend.h"
+#include "gguf.h"
+#include "llama.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <regex>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -21,6 +32,84 @@
 #else
 #include <sys/vfs.h>
 #endif
+
+// free host RAM in bytes (what can be taken without swapping), 0 if unknown
+static size_t cascade_ram_available() {
+#ifdef _WIN32
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? (size_t) m.ullAvailPhys : 0;
+#elif defined(__APPLE__)
+    return 0;
+#else
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (!f) {
+        return 0;
+    }
+    char line[256];
+    size_t kb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "MemAvailable: %zu kB", &kb) == 1) {
+            break;
+        }
+    }
+    fclose(f);
+    return kb * 1024;
+#endif
+}
+
+// bytes of the model's weights this process keeps in host RAM: tensors an -ot rule sends to the CPU, and the token
+// embeddings, less those --cascade-skip-tensors leaves unread
+static size_t cascade_host_weight_bytes(const common_params & params) {
+    std::vector<std::regex> cpu;
+    for (const auto & o : params.tensor_buft_overrides) {
+        if (o.pattern && o.buft && std::string(ggml_backend_buft_name(o.buft)) == "CPU") {
+            cpu.emplace_back(o.pattern);
+        }
+    }
+    const char * skip_env = getenv("CASCADE_SKIP_TENSORS");
+    std::regex skip;
+    const bool has_skip = skip_env && *skip_env;
+    if (has_skip) {
+        skip = std::regex(skip_env);
+    }
+    std::vector<std::string> files = { params.model.path };
+    size_t total = 0;
+    for (size_t i = 0; i < files.size(); ++i) {
+        gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
+        gguf_context * g = gguf_init_from_file(files[i].c_str(), gp);
+        if (!g) {
+            return 0;
+        }
+        if (i == 0) {
+            const int64_t k = gguf_find_key(g, "split.count");
+            const int n = k >= 0 ? (int) gguf_get_val_u16(g, k) : 1;
+            char prefix[4096];
+            if (n > 1 && llama_split_prefix(prefix, sizeof(prefix), files[0].c_str(), 1, n) > 0) {
+                for (int s = 2; s <= n; ++s) {
+                    char path[4096];
+                    llama_split_path(path, sizeof(path), prefix, s, n);
+                    files.push_back(path);
+                }
+            }
+        }
+        for (int64_t t = 0; t < gguf_get_n_tensors(g); ++t) {
+            const std::string name = gguf_get_tensor_name(g, t);
+            if (has_skip && std::regex_search(name, skip)) {
+                continue;
+            }
+            bool host = name == "token_embd.weight";
+            for (const auto & r : cpu) {
+                host = host || std::regex_search(name, r);
+            }
+            if (host) {
+                total += gguf_get_tensor_size(g, t);
+            }
+        }
+        gguf_free(g);
+    }
+    return total;
+}
 
 static bool cascade_on_network_share(const std::string & path) {
 #ifdef _WIN32
@@ -64,8 +153,19 @@ static bool cascade_on_network_share(const std::string & path) {
 }
 
 static void cascade_network_load(common_params & params) {
-    if (params.load_mode == LLAMA_LOAD_MODE_AUTO && !params.model.path.empty() && cascade_on_network_share(params.model.path)) {
-        params.load_mode = LLAMA_LOAD_MODE_NONE;
-        LOG_INF("cascade: the model is on a network share: reading it instead of mapping it (--load-mode to override)\n");
+    if (params.load_mode != LLAMA_LOAD_MODE_AUTO || params.model.path.empty() || !cascade_on_network_share(params.model.path)) {
+        return;
     }
+    const size_t host  = cascade_host_weight_bytes(params);
+    const size_t avail = cascade_ram_available();
+    const size_t spare = (size_t) 2 << 30; // for the cache, compute buffers and the rest of the system
+    if (avail > 0 && host + spare > avail) {
+        params.load_mode = LLAMA_LOAD_MODE_MMAP;
+        LOG_INF("cascade: the model is on a network share, and the %.1f GiB of weights kept in RAM would not fit in the %.1f GiB free: "
+                "mapping it, so those weights are read from storage when used (--load-mode to override)\n", host / 1073741824.0, avail / 1073741824.0);
+        return;
+    }
+    params.load_mode = LLAMA_LOAD_MODE_NONE;
+    LOG_INF("cascade: the model is on a network share: reading it instead of mapping it (%.1f GiB of weights kept in RAM, %.1f GiB free; --load-mode to override)\n",
+            host / 1073741824.0, avail / 1073741824.0);
 }
