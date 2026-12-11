@@ -206,6 +206,8 @@ static std::map<int, size_t> layer_weight_bytes(const std::string & path) {
 struct probe_point {
     int    pos;
     double ms1, ms3;
+    double ms_pp = 0; // a prompt chunk of pp_n tokens at this fill (attention over the whole cache before it)
+    int    pp_n  = 0;
 };
 
 static double median(std::vector<double> v) {
@@ -632,7 +634,7 @@ int cascade_probe_main(int argc, char ** argv) {
     }
     struct unmeasured { int dev, kind; };
     std::vector<unmeasured> missing;
-    struct measured { int dev, kind, layer; size_t kv_bytes, compute_bytes; std::vector<int> pos; std::vector<double> ms1, ms3; bool mem_est = false; };
+    struct measured { int dev, kind, layer; size_t kv_bytes, compute_bytes; std::vector<int> pos; std::vector<double> ms1, ms3; bool mem_est = false; std::vector<double> ms_pp; std::vector<int> pp_n; };
     std::vector<measured> got;
 
     std::vector<int> fills;
@@ -715,8 +717,22 @@ int cascade_probe_main(int argc, char ** argv) {
                 }
             }
             pts.push_back({ target, median(t1), median(t3) });
-            LOG_INF("cascade-probe: card %d, layer %d (kind %d), fill %d: %.3f ms (1 token), %.3f ms (3 tokens)\n",
-                    dev, il, kind, target, pts.back().ms1, pts.back().ms3);
+            // prompt reading: one chunk of a full ubatch at this fill, timed twice (the first warms its graph). Its
+            // attention looks back over the whole cache, which is what makes long prompts slow on some cards.
+            if (ok && pos + 2*n_ubatch < n_ctx) {
+                std::vector<double> tp;
+                for (int r = 0; r < 2 && ok; ++r) {
+                    const auto a = pclock::now();
+                    ok = step(n_ubatch);
+                    tp.push_back(std::chrono::duration<double, std::milli>(pclock::now() - a).count());
+                }
+                if (ok) {
+                    pts.back().ms_pp = tp.back();
+                    pts.back().pp_n  = n_ubatch;
+                }
+            }
+            LOG_INF("cascade-probe: card %d, layer %d (kind %d), fill %d: %.3f ms (1 token), %.3f ms (3 tokens), %.2f ms (%d-token prompt chunk)\n",
+                    dev, il, kind, target, pts.back().ms1, pts.back().ms3, pts.back().ms_pp, pts.back().pp_n);
         }
         llama_free(ctx);
         if (!ok) {
@@ -731,6 +747,8 @@ int cascade_probe_main(int argc, char ** argv) {
             m.pos.push_back(q.pos);
             m.ms1.push_back(q.ms1);
             m.ms3.push_back(q.ms3);
+            m.ms_pp.push_back(q.ms_pp);
+            m.pp_n.push_back(q.pp_n);
         }
         got.push_back(m);
         done = true;
@@ -772,6 +790,7 @@ int cascade_probe_main(int argc, char ** argv) {
         m.layer = -1 - il; // negative: estimated from layer ref->layer
         for (auto & v : m.ms1) { v *= r; }
         for (auto & v : m.ms3) { v *= r; }
+        for (auto & v : m.ms_pp) { v *= r; }
         // memory belongs to the kind, not to the layer the time came from: take it from this kind on another card
         m.mem_est = true;
         for (size_t i = 0; i < n_measured; ++i) {
@@ -886,7 +905,8 @@ int cascade_probe_main(int argc, char ** argv) {
         std::string p;
         for (size_t i = 0; i < m.pos.size(); ++i) {
             p += (p.empty() ? "" : ", ") + std::string("{\"pos\": ") + std::to_string(m.pos[i]) + ", \"ms1\": " + std::to_string(m.ms1[i]) +
-                 ", \"ms3\": " + std::to_string(m.ms3[i]) + "}";
+                 ", \"ms3\": " + std::to_string(m.ms3[i]) +
+                 (i < m.pp_n.size() && m.pp_n[i] > 0 ? ", \"ms_pp\": " + std::to_string(m.ms_pp[i]) + ", \"pp_n\": " + std::to_string(m.pp_n[i]) : std::string()) + "}";
         }
         costs += (costs.empty() ? "" : ",\n") + std::string("    {\"dev\": ") + std::to_string(m.dev) + ", \"kind\": " + std::to_string(m.kind) +
                  ", \"layer\": " + std::to_string(m.layer < 0 ? -1 - m.layer : m.layer) + ", \"estimated\": " + (m.layer < 0 ? "true" : "false") +

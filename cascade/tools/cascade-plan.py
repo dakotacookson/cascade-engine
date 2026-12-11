@@ -84,7 +84,9 @@ def layer_cost(rep, dev, kind, at, ms_key):
     """ms of one layer of this kind on this card at a cache fill of `at` tokens (linear between probe points)"""
     for c in rep["costs"]:
         if c["dev"] == dev and c["kind"] == kind:
-            pts = sorted(c["points"], key=lambda p: p["pos"])
+            pts = sorted((p for p in c["points"] if ms_key in p), key=lambda p: p["pos"])
+            if not pts:
+                return None
             if len(pts) == 1 or at <= pts[0]["pos"]:
                 return pts[0][ms_key]
             for a, b in zip(pts, pts[1:]):
@@ -821,6 +823,31 @@ def run(args):
     def score(total, layout, nets):
         return max(card_loads(layout, nets).values()) if args.objective == "balance" else total
 
+    def prompt_read(layout):
+        """predicted prompt reading (tokens/s, slowest card) for a prompt that fills the cache to --at: prompt chunks
+        go through every card at once, so the card with the most chunk time sets the pace, taken at half the fill (the
+        attention part grows with it). The MTP layer reads the prompt too, on the last card. None: no chunk timings"""
+        per, n_pp = {}, None
+        for i, (c, a, b) in enumerate(layout):
+            t = 0.0
+            for il in all_layers[all_layers.index(a):all_layers.index(b) + 1]:
+                ms = layer_cost(c.rep, c.dev, kinds[il], args.at // 2, "ms_pp")
+                if ms is None:
+                    return None
+                t += ms
+            if i == len(layout) - 1 and args.draft > 0:
+                full = [k for k in set(kinds.values()) if not k & 1]
+                t += layer_cost(c.rep, c.dev, full[0], args.at // 2, "ms_pp") or 0.0 if full else 0.0
+            key = (c.machine, c.name, c.dev)
+            per[key] = per.get(key, 0.0) + t
+            for cc in c.rep["costs"]:
+                for pt in cc["points"]:
+                    n_pp = n_pp or pt.get("pp_n")
+        if not per or not n_pp:
+            return None
+        key, ms = max(per.items(), key=lambda kv: kv[1])
+        return 1000.0 * n_pp / ms, key
+
     def evaluate(machines, card_orders, order, cut):
         """the plan for one order of the cards, or None; no machines: the main machine alone"""
         if not machines:
@@ -893,6 +920,17 @@ def run(args):
             seen.add(key)
             uniq.append(p)
     plans = uniq
+    # among layouts within DRAFT_MARGIN of the fastest decode, the one that reads prompts fastest (a card weak at
+    # attention, like a P100, holding the last layers can make a long prompt read many times slower for a few % decode)
+    reads = [prompt_read(p[1]) for p in plans]
+    if reads[0] is not None:
+        near = [i for i, p in enumerate(plans) if p[0] <= plans[0][0] * DRAFT_MARGIN and reads[i] is not None]
+        best = max(near, key=lambda i: reads[i][0])
+        if best != 0:
+            print(f"picked a layout {100 * (plans[best][0] / plans[0][0] - 1):.1f}% slower to decode that reads prompts "
+                  f"{reads[best][0] / reads[0][0]:.1f}x faster\n")
+            plans.insert(0, plans.pop(best))
+            reads.insert(0, reads.pop(best))
     ms, layout, split = plans[0]
     args.best_ms = ms
     if getattr(args, "trial", False):
@@ -907,6 +945,10 @@ def run(args):
               f"{sum(loads.values()):.2f} ms (best of {len(plans)} distinct layouts)\n")
     else:
         print(f"predicted layer time per decode step: {ms:.2f} ms (best of {len(plans)} distinct layouts)\n")
+    if reads[0] is not None:
+        r, key = reads[0]
+        print(f"predicted prompt reading: ~{r:.0f} t/s averaged over a prompt filling {args.at} tokens; slowest card: "
+              f"machine {key[0]} {key[1]}\n")
     for card, a, b in layout:
         print(f"  layers {a:3d}-{b:<3d} on machine {card.machine} {card.name:8s} {card.desc}")
 
