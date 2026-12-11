@@ -738,6 +738,98 @@ int cascade_probe_main(int argc, char ** argv) {
     if (got.empty()) {
         LOG_WRN("cascade-probe: no layer could be timed alone: the planner will keep this model whole on one machine\n");
     }
+
+    // fixed cost of one stage step on each card (inputs, graph, launches, sync): a layer timed alone carries all of
+    // it. The slope over a run of layers of one kind is the cost per layer; the rest is paid once per stage.
+    std::string overhead;
+    {
+        auto time_range = [&](int b, int e, double & o1, double & o3) -> bool {
+            llama_context_params c = cp;
+            c.cascade_il_begin = b;
+            c.cascade_il_end   = e;
+            c.cascade_out_topk = 0;
+            llama_context * ctx = llama_init_from_model(model, c);
+            if (!ctx) {
+                return false;
+            }
+            int pos = 0;
+            auto step = [&](int n) -> bool {
+                common_batch batch(ctx);
+                for (int i = 0; i < n; ++i) {
+                    batch.add(tok, pos + i, 0, false);
+                }
+                if (b > 0) {
+                    llama_cascade_set_hc(ctx, hc.data(), n);
+                }
+                if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                    return false;
+                }
+                llama_synchronize(ctx);
+                pos += n;
+                return true;
+            };
+            bool ok = true;
+            while (ok && pos < fills.front()) {
+                ok = step(std::min(n_ubatch, fills.front() - pos));
+            }
+            std::vector<double> t1, t3;
+            for (int r = 0; r < 23 && ok; ++r) {
+                for (int n : { 3, 1 }) {
+                    const auto a = pclock::now();
+                    ok = ok && step(n);
+                    if (r >= 3) {
+                        (n == 3 ? t3 : t1).push_back(std::chrono::duration<double, std::milli>(pclock::now() - a).count());
+                    }
+                }
+            }
+            llama_free(ctx);
+            if (ok) {
+                o1 = median(t1);
+                o3 = median(t3);
+            }
+            return ok;
+        };
+        std::set<int> devs;
+        for (const auto & m : got) {
+            devs.insert(m.dev);
+        }
+        for (const int dev : devs) {
+            // the longest run (up to 4) of one layer kind on this card, past layer 0
+            int s = -1, k = 0;
+            for (int il = 1; il < n_layer; ++il) {
+                int n = 0;
+                while (il + n < n_layer && n < 4 && llama_cascade_layer_dev(model, il + n) == dev &&
+                       llama_cascade_layer_kind(model, il + n) == llama_cascade_layer_kind(model, il)) {
+                    ++n;
+                }
+                if (n > k) {
+                    s = il;
+                    k = n;
+                }
+            }
+            if (k < 2 || !probe_step("overhead " + std::to_string(dev))) {
+                continue;
+            }
+            double a1 = 0, a3 = 0, b1 = 0, b3 = 0;
+            if (!time_range(s, s + 1, a1, a3) || !time_range(s, s + k, b1, b3)) {
+                LOG_WRN("cascade-probe: card %d: the stage cost could not be measured\n", dev);
+                continue;
+            }
+            const double o1 = std::clamp(a1 - (b1 - a1)/(k - 1), 0.0, 0.9*a1);
+            const double o3 = std::clamp(a3 - (b3 - a3)/(k - 1), 0.0, 0.9*a3);
+            for (auto & m : got) {
+                if (m.dev == dev) {
+                    for (auto & v : m.ms1) { v = std::max(v - o1, 0.1*v); }
+                    for (auto & v : m.ms3) { v = std::max(v - o3, 0.1*v); }
+                }
+            }
+            LOG_INF("cascade-probe: card %d: %.3f ms per stage step (1 token), %.3f ms (3 tokens), from layers %d-%d\n",
+                    dev, o1, o3, s, s + k - 1);
+            overhead += (overhead.empty() ? "" : ",\n") + std::string("    {\"dev\": ") + std::to_string(dev) +
+                        ", \"ms1\": " + std::to_string(o1) + ", \"ms3\": " + std::to_string(o3) + "}";
+        }
+        g_step[0] = 0;
+    }
     std::string costs;
     for (const auto & m : got) {
         std::string p;
@@ -1104,7 +1196,7 @@ int cascade_probe_main(int argc, char ** argv) {
         ",\n  \"splits\": [" + splits + "]" +
         ",\n  \"skipped\": [" + [&] { std::string o; for (const auto & k : g_skip) { o += (o.empty() ? "" : ", ") + jstr(k); } return o; }() + "]" +
         ",\n  \"split_ok\": [" + [&] { std::string o; for (int k : split_ok) { o += (o.empty() ? "" : ", ") + std::to_string(k); } return o; }() + "]" +
-        ",\n  \"devices\": [\n" + devs + "\n  ],\n  \"layers\": [\n" + layers + "\n  ],\n  \"costs\": [\n" + costs + "\n  ]\n}\n";
+        ",\n  \"devices\": [\n" + devs + "\n  ],\n  \"layers\": [\n" + layers + "\n  ],\n  \"costs\": [\n" + costs + "\n  ],\n  \"stage_overhead\": [\n" + overhead + "\n  ]\n}\n";
     if (out_path) {
         FILE * f = fopen(out_path, "w");
         if (!f) {

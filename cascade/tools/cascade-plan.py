@@ -177,6 +177,13 @@ class Card:
         self.cache = {}
         self.sig = None
 
+    def stage_ms(self, args):
+        """fixed cost of one stage step on this card, paid once when it holds any layer (0 for older reports)"""
+        for o in self.rep.get("stage_overhead", []):
+            if o["dev"] == self.dev:
+                return o.get(args.ms_key, o["ms1"])
+        return 0.0
+
     def cost(self, kind, args):
         """(ms, (cache bytes, compute bytes)) of one layer of `kind`, or (None, None) when never probed"""
         key = (kind, args.at, args.ms_key)
@@ -191,6 +198,7 @@ class Card:
         """cards with the same signature give the same plans: same machine, model, memory and measured costs"""
         if self.sig is None:
             own = [{k: v for k, v in c.items() if k not in ("dev", "layer")} for c in self.rep["costs"] if c["dev"] == self.dev]
+            own += [{k: v for k, v in o.items() if k != "dev"} for o in self.rep.get("stage_overhead", []) if o["dev"] == self.dev]
             self.sig = (self.machine, self.desc, self.cap, json.dumps(own, sort_keys=True))
         return self.sig
 
@@ -214,7 +222,7 @@ def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
                 continue
             # card i holds layers[j:k]
             mem = args.reserve_gb * GB
-            ms = 0.0
+            ms = card.stage_ms(args)  # a card that holds layers runs one stage step per decode step
             compute = 0
             if i not in must and best[i][j] < best[i + 1][j]:
                 best[i + 1][j], back[i + 1][j] = best[i][j], (j, None)
