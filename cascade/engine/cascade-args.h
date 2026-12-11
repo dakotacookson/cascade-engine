@@ -59,6 +59,7 @@ static const cascade_flag cascade_flags[] = {
     { "--cascade-spec-cost",       "CASCADE_SPEC_COST",        'b', "on|off  size drafts by the measured step cost (default off)" },
     { "--cascade-spec-sample",     "CASCADE_SPEC_SAMPLE",      'b', "on|off  sampled (not greedy) verification (default on)" },
     { "--cascade-lookup",          "CASCADE_LOOKUP",           'v', "N  prompt lookup (llama.cpp ngram-simple) drafts per step without MTP, 0 off (default --spec-ngram-simple-size-m, 48)" },
+    { "--cascade-lookup-short",    "CASCADE_LOOKUP_SHORT",     'v', "N  without a full-length lookup match, a second try with this shorter n-gram, 0 off (default 4)" },
     { "--cascade-spec-pipe",       "CASCADE_SPEC_PIPE",        'b', "on|off  lookup drafts: early stages start the next draft batch while the last checks this one (default on)" },
     { "--cascade-spec-pipe-depth", "CASCADE_SPEC_PIPE_DEPTH",  'v', "N  draft batches in flight with --cascade-spec-pipe (default: one per stage)" },
     // sampling, cache and start-up

@@ -144,6 +144,7 @@ struct engine {
     int   draft_k    = 0; // GPU top-k of the draft head, 0 for its whole row
     int   n_look     = 0; // prompt lookup (llama.cpp's ngram-simple): at most this many drafts per step, no MTP drafts
     int   look_n     = 12; // n-gram that must match the end of the text
+    int   look_short = 4;  // without a look_n match, a second try with this shorter n-gram (0 = none)
     bool  spec_pipe  = true; // lookup drafts: the first stages start on the next draft batch while the last checks this one
     llama_token tok_im_start = LLAMA_TOKEN_NULL;
 
@@ -249,6 +250,10 @@ struct engine {
         n_look = (int) params.speculative.ngram_simple.size_m;
         look_n = std::max<int>(1, params.speculative.ngram_simple.size_n);
         spec_pipe = env_int("CASCADE_SPEC_PIPE", 1) != 0;
+        look_short = std::max(0, env_int("CASCADE_LOOKUP_SHORT", 4));
+        if (look_short >= look_n) {
+            look_short = 0;
+        }
         n_look = std::max(0, env_int("CASCADE_LOOKUP", n_look));
         const bool recurrent = llama_model_is_recurrent(model) || llama_model_is_hybrid(model);
         if (recurrent) {
@@ -370,7 +375,7 @@ struct engine {
         if (im.size() == 1) {
             tok_im_start = im[0];
         }
-        LOG_INF("cascade-serve: prompt lookup (ngram-simple): n %d, up to %d drafts\n", look_n, n_look);
+        LOG_INF("cascade-serve: prompt lookup (ngram-simple): n %d (then %d), up to %d drafts, pipelined %d\n", look_n, look_short, n_look, spec_pipe);
         LOG_INF("cascade-serve: n_ctx %u, n_ubatch %d, slots %d, MTP drafts %d (min_p %.2f, cost-aware %d, draft vocab %d, speculative sampling %d), gpu top-k %d\n",
                 n_ctx, n_ubatch, n_par, n_draft, spec_min_p, spec_cost, n_vd, spec_sample, out_k);
         return true;
@@ -640,6 +645,17 @@ struct engine {
     }
 
     // one request on slot 0 (--parallel 1).
+    // llama.cpp's ngram-simple drafter: the look_n match first, then the shorter one (after an edit the long match
+    // needs look_n tokens of unchanged text again; the short one picks up sooner)
+    std::vector<llama_token> look_draft(const common_ngram_simple_config & cfg, const std::vector<llama_token> & hist, llama_token last) const {
+        std::vector<llama_token> d = common_ngram_simple_draft(cfg, hist, last);
+        if (d.empty() && look_short > 0) {
+            const common_ngram_simple_config c2 = { (uint16_t) look_short, cfg.size_mgram };
+            d = common_ngram_simple_draft(c2, hist, last);
+        }
+        return d;
+    }
+
     // Pipelined lookup drafts, two or more stages, one sequence. Stage 0 drafts the next batch from the text so far
     // plus the guesses still in flight (as if they are kept) and starts on it while the later stages work on the
     // batches before it; the last stage (this thread) checks every guess in order, against the row before it. A rejected
@@ -738,7 +754,7 @@ struct engine {
                         b.t = { head[sent] };
                     }
                     std::vector<llama_token> hist(head.begin(), head.end() - 1);
-                    std::vector<llama_token> d = common_ngram_simple_draft(look_cfg, hist, head.back());
+                    std::vector<llama_token> d = look_draft(look_cfg, hist, head.back());
                     const int room = (int) (lim - sent - (llama_pos) b.t.size());
                     d.resize(std::min<size_t>(d.size(), (size_t) std::max(0, std::min(k_cur, room))));
                     if (d.empty() && !restart) {
@@ -1025,7 +1041,7 @@ struct engine {
                 std::vector<llama_token> d;
                 if (k_look > 0) {
                     seq.pop_back(); // the drafter takes the history and the last sampled token apart
-                    d = common_ngram_simple_draft(look_cfg, seq, x);
+                    d = look_draft(look_cfg, seq, x);
                     seq.push_back(x);
                     d.resize(std::min<size_t>(d.size(), (size_t) std::max(0, std::min<int>(k_cur, (int) n_ctx - (int) p - 2))));
                 }
