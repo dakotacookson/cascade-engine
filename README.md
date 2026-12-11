@@ -9,7 +9,7 @@
 Created by **Dakota Cookson**
 
 [![Fork of llama.cpp](https://img.shields.io/badge/fork%20of-llama.cpp-1f6feb?style=for-the-badge&logo=github)](https://github.com/ggml-org/llama.cpp)
-[![License: MIT](https://img.shields.io/badge/license-MIT-555555?style=for-the-badge)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-555555?style=for-the-badge)](LICENSE)
 [![CUDA](https://img.shields.io/badge/CUDA-RTX%2040%20%7C%2030%20%7C%2020%20%7C%20P100-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](#the-rig)
 
 <sub>Cascade Engine, by Dakota Cookson, is a fork of <a href="https://github.com/ggml-org/llama.cpp"><b>llama.cpp</b></a> by Georgi Gerganov and the ggml-org contributors.<br>Everything here stands on their work; see <a href="#built-on-llamacpp">Built on llama.cpp</a>.</sub>
@@ -333,7 +333,11 @@ and the HTTP server code Cascade builds on are all the work of Georgi Gerganov a
 [ggml-org contributors](https://github.com/ggml-org/llama.cpp/graphs/contributors). The sparse long-context path
 for Qwen4 that Cascade extends comes from upstream pull request #33682.
 
-- Cascade keeps llama.cpp's **MIT license**; see [`LICENSE`](LICENSE).
+- Cascade is licensed under the **GNU Affero General Public License v3.0**; see [`LICENSE`](LICENSE). If you run a
+  modified Cascade as a network service, you must offer its source to the people using that service.
+- The llama.cpp and ggml code it builds on stays under llama.cpp's **MIT license**, kept in
+  [`LICENSE-MIT`](LICENSE-MIT); that code is also available under MIT from upstream. Releases up to and including
+  `v2.0.0-cascade` were published under MIT and stay under MIT.
 - Cascade's own code lives in [`cascade/`](cascade/README.md), apart from upstream, so it can keep rebasing on new
   llama.cpp releases. Kernel changes are kept small and inside the existing ggml-cuda files.
 - The original llama.cpp README is kept at [`docs/llama.cpp-README.md`](docs/llama.cpp-README.md).
