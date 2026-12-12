@@ -38,6 +38,7 @@
 #include "chat.h"
 #include "ngram-map.h"
 #include "sampling.h"
+#include "speculative.h"
 #include "server-common.h"
 #include "server-chat.h"
 #include "server-schema.h"
@@ -124,6 +125,156 @@ struct job {
     explicit job(const picker & p) : pk(p) {}
 };
 
+// a separate draft model (-md): greedy drafts on this machine for requests without MTP drafts, checked by the stages
+// like prompt-lookup drafts. Its KV cache keeps the tokens it has seen and is cut back to what the target kept.
+struct draft_model {
+    llama_model   * model = nullptr;
+    llama_context * ctx   = nullptr;
+    const llama_vocab * vocab = nullptr;
+    int n_vocab  = 0;
+    int n_ctx    = 0;
+    int n_ubatch = 512;
+    int n_max    = 0;
+    std::vector<llama_token> kept; // the tokens in ctx's KV cache, in order
+
+    ~draft_model() {
+        if (ctx) {
+            llama_free(ctx);
+        }
+        if (model) {
+            llama_model_free(model);
+        }
+    }
+
+    bool load(common_params & params, const llama_model * tgt, int tgt_n_ctx) {
+        auto & dp = params.speculative.draft;
+        llama_model_params mp = common_model_params_to_llama(params);
+        // all of it on one card of this machine: the last one by default (it holds the output layers),
+        // CASCADE_DRAFT_GPU=i picks another. -ngld below all is refused while CASCADE_SKIP_TENSORS is set,
+        // as that regex would also leave the draft's host layers unread.
+        const char * skip = getenv("CASCADE_SKIP_TENSORS");
+        if (skip && *skip && dp.n_gpu_layers >= 0 && dp.n_gpu_layers < 999) {
+            LOG_ERR("cascade-serve: a draft model partly on the CPU cannot load with --cascade-skip-tensors set\n");
+            return false;
+        }
+        int n_gpu = 0;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            n_gpu += ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+        }
+        mp.n_gpu_layers          = dp.n_gpu_layers < 0 ? 999 : dp.n_gpu_layers;
+        mp.devices               = dp.devices.empty() ? nullptr : dp.devices.data();
+        mp.split_mode            = LLAMA_SPLIT_MODE_NONE;
+        mp.main_gpu              = std::max(0, env_int("CASCADE_DRAFT_GPU", n_gpu - 1));
+        mp.tensor_split          = nullptr;
+        mp.kv_overrides          = nullptr;
+        mp.tensor_buft_overrides = dp.tensor_buft_overrides.empty() ? nullptr : dp.tensor_buft_overrides.data();
+        model = llama_model_load_from_file(dp.mparams.path.c_str(), mp);
+        if (!model) {
+            LOG_ERR("cascade-serve: failed to load the draft model %s\n", dp.mparams.path.c_str());
+            return false;
+        }
+        if (!common_speculative_are_compatible(tgt, model)) {
+            LOG_ERR("cascade-serve: the draft model's vocabulary does not match the model's, drafting with it off\n");
+            return false;
+        }
+        vocab   = llama_model_get_vocab(model);
+        n_vocab = llama_vocab_n_tokens(vocab);
+        llama_context_params cp = common_context_params_to_llama(params);
+        cp.n_ctx       = tgt_n_ctx;
+        cp.n_seq_max   = 1;
+        cp.kv_unified  = false;
+        cp.type_k      = dp.cache_type_k;
+        cp.type_v      = dp.cache_type_v;
+        cp.embeddings  = false;
+        if (dp.n_ubatch > 0) {
+            cp.n_ubatch = dp.n_ubatch;
+        }
+        n_ubatch = (int) cp.n_ubatch;
+        ctx = llama_init_from_model(model, cp);
+        if (!ctx) {
+            LOG_ERR("cascade-serve: no context for the draft model\n");
+            return false;
+        }
+        n_ctx = (int) llama_n_ctx(ctx);
+        n_max = std::max(1, dp.n_max);
+        return true;
+    }
+
+    void reset() {
+        if (ctx) {
+            llama_memory_clear(llama_get_memory(ctx), true);
+        }
+        kept.clear();
+    }
+
+    bool decode_from(const std::vector<llama_token> & toks, size_t from) {
+        for (size_t i = from; i < toks.size(); i += (size_t) n_ubatch) {
+            const size_t n = std::min(toks.size() - i, (size_t) n_ubatch);
+            llama_batch b = llama_batch_init((int) n, 0, 1);
+            for (size_t j = 0; j < n; ++j) {
+                common_batch_add(b, toks[i + j], (llama_pos) (i + j), {0}, i + j + 1 == toks.size());
+            }
+            const int rc = llama_decode(ctx, b);
+            llama_batch_free(b);
+            if (rc != 0) {
+                return false;
+            }
+            kept.insert(kept.end(), toks.begin() + i, toks.begin() + i + n);
+        }
+        return true;
+    }
+
+    // up to n greedy tokens after hist + last; empty when the draft model cannot follow
+    std::vector<llama_token> draft(const std::vector<llama_token> & hist, llama_token last, int n) {
+        std::vector<llama_token> d;
+        if (!ctx || n <= 0 || (int) hist.size() + 1 + n >= n_ctx) {
+            return d;
+        }
+        std::vector<llama_token> full = hist;
+        full.push_back(last);
+        size_t c = 0;
+        while (c < kept.size() && c < full.size() && kept[c] == full[c]) {
+            c++;
+        }
+        // the logits of the last token are needed: decode it again when the cache already holds all of full
+        c = std::min(c, full.size() - 1);
+        if (c < kept.size()) {
+            if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, (llama_pos) c, -1)) {
+                reset();
+                c = 0;
+            } else {
+                kept.resize(c);
+            }
+        }
+        if (!decode_from(full, c)) {
+            reset();
+            return d;
+        }
+        for (int i = 0; i < n; ++i) {
+            const float * lg = llama_get_logits_ith(ctx, -1);
+            llama_token best = 0;
+            for (llama_token t = 1; t < n_vocab; ++t) {
+                if (lg[t] > lg[best]) {
+                    best = t;
+                }
+            }
+            if (llama_vocab_is_eog(vocab, best)) {
+                break;
+            }
+            d.push_back(best);
+            if (i + 1 < n) {
+                std::vector<llama_token> one = kept;
+                one.push_back(best);
+                if (!decode_from(one, kept.size())) {
+                    reset();
+                    break;
+                }
+            }
+        }
+        return d;
+    }
+};
+
 struct engine {
     common_params & params;
     llama_model * model = nullptr;
@@ -144,6 +295,8 @@ struct engine {
     int   cur_k      = 0; // GPU top-k the last stage uses now: out_k, or 0 (full logits) for llama.cpp's sampler
     int   draft_k    = 0; // GPU top-k of the draft head, 0 for its whole row
     int   n_look     = 0; // prompt lookup (llama.cpp's ngram-simple): at most this many drafts per step, no MTP drafts
+    std::unique_ptr<draft_model> dm; // -md: drafts from a separate model instead of prompt lookup (same limits)
+    bool  dm_ok      = false;
     int   look_n     = 12; // n-gram that must match the end of the text
     int   look_short = 4;  // without a look_n match, a second try with this shorter n-gram (0 = none)
     bool  spec_pipe  = true; // lookup drafts: the first stages start on the next draft batch while the last checks this one
@@ -268,6 +421,7 @@ struct engine {
             n_look = std::min(n_look, 8); // each draft position keeps a recurrent state for the rollback
         }
         n_look = std::min(n_look, n_ubatch - 1);
+        dm_ok = n_par == 1 && !(!remote.empty() && recurrent);
         if (n_par > 1 || (!remote.empty() && recurrent)) {
             n_look = 0;
         }
@@ -468,6 +622,9 @@ struct engine {
     void clear() {
         for (auto & s : st) {
             stage_clear(s);
+        }
+        if (dm) {
+            dm->reset();
         }
         if (m.ctx) {
             llama_memory_clear(llama_get_memory(m.ctx), true);
@@ -1212,11 +1369,12 @@ struct engine {
             std::vector<std::vector<float>> mh = {sq.h_last};
             // prompt lookup: when the last 3 tokens appeared before, the tokens that followed them are drafted and
             // checked in one pass, kept like MTP drafts (speculative sampling keeps the output distribution)
-            const int k_look = smpl || n_probs > 0 ? 0 : n_look;
+            const bool use_dm = dm && dm_ok && !smpl && n_probs == 0;
+            const int k_look = smpl || n_probs > 0 ? 0 : (use_dm ? std::min(dm->n_max, n_ubatch - 1) : n_look);
             const bool ssamp = spec_sample && pick.temp > 0.0f;
             const common_ngram_simple_config look_cfg = { (uint16_t) look_n, (uint16_t) std::max(k_look, 1) };
             int k_cur = k_look;
-            const bool use_pipe = k_look > 0 && !feed_mtp && st.size() >= 2 && spec_pipe &&
+            const bool use_pipe = k_look > 0 && !use_dm && !feed_mtp && st.size() >= 2 && spec_pipe &&
                     !llama_model_is_recurrent(model) && !llama_model_is_hybrid(model);
             if (use_pipe) {
                 if (!pipe_generate(seq, x, p, go, emit, gs, pick, pick_row, ssamp, k_out, look_cfg, k_look)) {
@@ -1227,7 +1385,7 @@ struct engine {
                 std::vector<llama_token> d;
                 if (k_look > 0) {
                     seq.pop_back(); // the drafter takes the history and the last sampled token apart
-                    d = look_draft(look_cfg, seq, x);
+                    d = use_dm ? dm->draft(seq, x, std::min<int>(k_cur, (int) n_ctx - (int) p - 2)) : look_draft(look_cfg, seq, x);
                     seq.push_back(x);
                     d.resize(std::min<size_t>(d.size(), (size_t) std::max(0, std::min<int>(k_cur, (int) n_ctx - (int) p - 2))));
                 }
@@ -2470,6 +2628,25 @@ int main(int argc, char ** argv) {
         auto e = std::make_unique<engine>(params);
         if (!e->init(model, n_draft, n_par)) {
             std::exit(1);
+        }
+        if (!params.speculative.draft.mparams.path.empty()) {
+            // -md: a separate draft model on this machine; a model with MTP drafts keeps those
+            if (e->n_draft > 0) {
+                LOG_WRN("cascade-serve: the model drafts with its MTP head, the draft model %s is not loaded\n",
+                        params.speculative.draft.mparams.path.c_str());
+            } else if (!e->dm_ok) {
+                LOG_WRN("cascade-serve: no draft model with several slots, or a recurrent model with remote stages "
+                        "(they keep too few states to roll back drafts): %s is not loaded\n", params.speculative.draft.mparams.path.c_str());
+            } else {
+                auto d = std::make_unique<draft_model>();
+                if (d->load(params, model, e->n_ctx)) {
+                    LOG_INF("cascade-serve: draft model %s, up to %d drafts a step (instead of prompt lookup)\n",
+                            params.speculative.draft.mparams.path.c_str(), d->n_max);
+                    e->dm = std::move(d);
+                } else {
+                    LOG_WRN("cascade-serve: drafting without the draft model\n");
+                }
+            }
         }
         for (llama_token i = 0; i < e->n_vocab; i++) {
             if (llama_vocab_is_eog(e->vocab, i)) {
