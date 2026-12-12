@@ -190,7 +190,8 @@ llama-cascade-server --cascade-probe <its flags> --cascade-probe-out box2.json  
 ```
 
 Then plan. The first report is the main machine; each other one is `REPORT=HOST:PORT`, the address its stage server
-will listen on:
+will listen on. Label the first one too (`main.json=HOST:PORT`) and the tuner also tries each machine as the main
+one and keeps the fastest (`--main auto`, the default):
 
 ```bash
 python3 cascade/tools/cascade-plan.py main.json box2.json=192.168.1.20:47500 --scripts plan/
@@ -229,9 +230,11 @@ where it estimated.
 
 ### 2c. Or let an AI agent tune it
 
-An agent with shell access can measure, try layouts and flags the tuner does not cover, and compare against stock for
-you: [cascade/AGENT-TUNING.md](cascade/AGENT-TUNING.md) has the workflow and a brief to start from. Changing the code
-itself? Read [AGENTS.md](AGENTS.md).
+An agent with shell access (Claude Code, Codex, or any agent that can run commands) can measure, try layouts and
+flags the tuner does not cover, and compare against stock for you. It starts from the tuner's layout, changes one thing
+at a time and reports each result against stock. [cascade/AGENT-TUNING.md](cascade/AGENT-TUNING.md) has the
+workflow, a brief to paste, the planner's options and the problems we hit with their fixes. Changing the code itself?
+Read [AGENTS.md](AGENTS.md).
 
 ### 3. Drop it into llama-swap or the Llama RPC Farm
 

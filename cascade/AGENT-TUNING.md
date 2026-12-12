@@ -21,6 +21,10 @@ The agent works for you on your machines. You stay in charge: it should ask befo
 
 Passwords (network shares, SSH) go in the environment, not in the brief, files or scripts.
 
+Using the Llama RPC Farm ([README](../README.md#3-drop-it-into-llama-swap-or-the-llama-rpc-farm))? Its Auto tune
+runs the probe on each machine and the planner for you (steps 3 and 4), and keeps each probe report for the same
+model, binary and hardware, so a second tune takes under a minute. Start an agent from its result when you want to go further.
+
 ## A brief to start from
 
 Paste this to your agent and fill in the parts in angle brackets:
@@ -55,7 +59,9 @@ Run the stock server with the flags you normally use and measure it (step 5). On
 llama-cascade-server --cascade-probe <your usual flags> --cascade-probe-out <machine>.json
 ```
 
-Probe at the largest context you will serve. The probe takes from under a minute to about 20 minutes. Read the report:
+Probe at the largest context you will serve. The probe takes from under a minute (2B models) to about 7 minutes
+(Qwen4-35B, 40 layers), longer when the model is read from a network share. It sizes the layers on the cards with a
+dry run first, and retries with fewer layers on the cards when the model does not load. Read the report:
 
 - `split_ok`: layer boundaries that can be machine boundaries. A boundary missing here cannot be used.
 - `costs`: time and memory per layer kind on each card. `"estimated": true` means a layer could not run alone on that card (usually memory): treat that card's numbers with care.
@@ -69,7 +75,21 @@ Probe at the largest context you will serve. The probe takes from under a minute
 python3 cascade/tools/cascade-plan.py main.json box2.json=HOST:47500 --ctx-size <ctx> --at <tokens> --scripts plan/
 ```
 
-`--json` prints the plan as JSON for scripts. `--use-all` makes it give every machine layers. Take its layout as the first guess, measure it, then try one change at a time. Things worth trying:
+Label every report `REPORT=HOST:PORT` and the planner also tries each machine as the main one (`--main auto`, the
+default; `--main first` keeps the first report as main). Other planner options worth knowing:
+
+| Option | What it does |
+|:---|:---|
+| `--json` | prints the plan as JSON for scripts |
+| `--use-all` | only layouts that give every machine layers |
+| `--cards M=DEV[+DEV],...` | only these cards (M is 0 for the main machine, 1.. for the others) |
+| `--ram off` or `HOST:PORT=GB,...` | RAM the plan may put layers in (default: each machine's free RAM less 2 GiB) |
+| `--objective balance` | least time on the busiest card, for pipelined drafts (`--cascade-spec-pipe`) |
+| `--measure-net` | times the network to each machine instead of assuming 2.1 ms |
+| `--bin PATH` | the engine binary the scripts run |
+
+Its scripts turn on the MTP drafts the plan counts on. Take its layout as the first guess, measure it, then try one
+change at a time. Things worth trying:
 
 | Setting | What it changes |
 |:---|:---|
@@ -78,7 +98,7 @@ python3 cascade/tools/cascade-plan.py main.json box2.json=HOST:47500 --ctx-size 
 | `--batch-size`, `--ubatch-size` | prompt speed and compute buffer size |
 | `--spec-draft-n-max` | MTP draft tokens per step |
 | `--cascade-draft-vocab N` | rows the draft head scores: cheaper drafts, but fewer kept if cut too far |
-| `--cascade-gpu-topk N` | sampling candidates picked on the GPU |
+| `--cascade-gpu-topk N` | sampling candidates picked on the GPU (on by default) |
 | `--cascade-net-window`, `--cascade-pipe-lead` | network requests in flight, how far stages run ahead |
 | `--cache-type-k`, `--cache-type-v` | cache size against quality |
 
@@ -121,7 +141,9 @@ Write down the final flags and launch scripts, with the table of results against
 |:---|:---|
 | A new server cannot open its port right after the last one stopped | wait until `ss -tan` no longer lists the port (closing connections hold it) |
 | Windows: a script cannot read a prompt file | open text files with `encoding="utf-8"` |
-| Windows: the model crashes while loading from a network share (`0xc0000006`) | `--load-mode none` |
+| Windows: the model crashes while loading from a network share (`0xc0000006`) | current builds read a model on a share instead of mapping it (with `--load-mode` at auto); on older builds pass `--load-mode none` |
+| Windows: the probe or a stage is killed with no report, or `CUDA error: shared object initialization failed` | update to v2.1.0-cascade or later: older builds pinned host memory for every layer a card did not run |
+| One machine fails and every other one exits too | by design: a failure on any machine ends the whole run. Read the first error in each machine's log |
 | Windows: `\\server\share` paths lose a backslash in generated commands | do not re-escape paths taken from the tuner's `.cmd` scripts |
 | The tuner says no layout fits at a smaller context than the probe's | pass `--ctx-size` so it scales the cache to the context you serve |
 | A card's layer cost is marked estimated | that card could not run the layer alone; the tuner takes memory from the same layer kind measured elsewhere |
