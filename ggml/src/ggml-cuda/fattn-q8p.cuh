@@ -77,8 +77,7 @@ static __device__ __forceinline__ uint32_t fattn_q8p_ld16(const char * p) {
 }
 
 template <int D, int ncols1, int ncols2>
-__launch_bounds__(256, 1)
-static __global__ void flash_attn_ext_q8p(
+static __device__ __forceinline__ void flash_attn_ext_q8p_impl(
         const char * __restrict__ Q,
         const char * __restrict__ K,
         const char * __restrict__ V,
@@ -632,6 +631,42 @@ static int fattn_q8p_ncols2(const int64_t g, const int64_t nb) {
 
 // Whether flash_attn_ext_q8p handles this op. Kept in one place because the alloc-size path must
 // agree with the dispatch: it reserves no f16 staging when this kernel runs.
+// Cascade's launch_fattn passes Q strides in float2, K/V in bytes (T_K_stride = char) and mask strides in half;
+// the kernel body takes bytes. kv_rows and an indexed bias never reach it (see ggml_cuda_fattn_q8p_supported).
+template <int D, int ncols1, int ncols2>
+__launch_bounds__(256, 1)
+static __global__ void flash_attn_ext_q8p(
+        const float2 * __restrict__ Q,
+        const char   * __restrict__ K,
+        const char   * __restrict__ V,
+        const half   * __restrict__ mask,
+        const float  * __restrict__ sinks,
+        const int    * __restrict__ KV_max,
+        const int    * __restrict__ KV_rows,
+        float        * __restrict__ dst,
+        float2       * __restrict__ dst_meta,
+        const float scale,
+        const float max_bias,
+        const float m0,
+        const float m1,
+        const uint32_t n_head_log2,
+        const float logit_softcap,
+        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
+        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
+                            const int32_t s11,  const int32_t s12,  const int64_t s13,
+                            const int32_t s21,  const int32_t s22,  const int64_t s23,
+                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias) {
+    GGML_UNUSED_VARS(KV_rows, bias);
+    flash_attn_ext_q8p_impl<D, ncols1, ncols2>((const char *) Q, K, V, (const char *) mask, (const char *) sinks, KV_max,
+        dst, dst_meta, scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+        ne00, ne01, ne02, ne03, s01*(int32_t) sizeof(float2), s02*(int32_t) sizeof(float2), s03*(int32_t) sizeof(float2),
+        ne10, ne11, ne12, ne13, s11, s12, s13, s21, s22, s23,
+        ne31, ne32, ne33, s31*(int32_t) sizeof(half), (int32_t) (s32*(int64_t) sizeof(half)), s33*(int64_t) sizeof(half));
+}
+
 static bool ggml_cuda_fattn_q8p_supported(const ggml_tensor * dst) {
     static const bool enabled = [] {
         const char * s = getenv("GGML_CUDA_FA_Q8P");
@@ -649,6 +684,9 @@ static bool ggml_cuda_fattn_q8p_supported(const ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (cc >= GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_AMD(cc)) {
         return false;
+    }
+    if (dst->src[5] || ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return false; // Cascade's KV row indirection and indexed bias are not read by this kernel
     }
     if (K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0 || Q->type != GGML_TYPE_F32 || sinks) {
         return false;
@@ -678,7 +716,7 @@ static bool ggml_cuda_fattn_q8p_supported(const ggml_tensor * dst) {
 
 template <int D, int ncols1, int ncols2>
 static void ggml_cuda_flash_attn_ext_q8p_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    launch_fattn<D, ncols1, ncols2>(ctx, dst, flash_attn_ext_q8p<D, ncols1, ncols2>, 256/WARP_SIZE, 0,
+    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, flash_attn_ext_q8p<D, ncols1, ncols2>, 256/WARP_SIZE, 0,
         fattn_q8p_cfg<D, ncols1*ncols2>::C, false, false, false, false);
 }
 
