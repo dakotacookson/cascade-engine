@@ -1448,14 +1448,11 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
     return buft_list;
 }
 
-// CASCADE_SKIP_TENSORS: place the matching tensors of a host context in a MAP_NORESERVE range (Linux, macOS);
-// the loader leaves them unread. Returns the buffer that holds them, nullptr when nothing was placed.
+// CASCADE_SKIP_TENSORS: place the matching tensors of a host context in reserved address space; the loader leaves
+// them unread. Without it they would take real memory (pinned, with a GPU host buffer type) for weights never read.
+// Returns the buffer that holds them, nullptr when nothing was placed.
 static ggml_backend_buffer_t alloc_skipped_tensors(ggml_context * ctx, ggml_backend_buffer_type_t buft,
                                                    std::vector<std::pair<void *, size_t>> & maps) {
-#ifdef _WIN32
-    (void) ctx; (void) buft; (void) maps;
-    return nullptr;
-#else
     static const char * skip_env = getenv("CASCADE_SKIP_TENSORS");
     if (!skip_env || !*skip_env || !ggml_backend_buft_is_host(buft)) {
         return nullptr;
@@ -1474,8 +1471,8 @@ static ggml_backend_buffer_t alloc_skipped_tensors(ggml_context * ctx, ggml_back
         return nullptr;
     }
     total += align;
-    void * p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) {
+    void * p = llama_reserve_address_space(total);
+    if (!p) {
         return nullptr; // the normal allocation takes them
     }
     maps.emplace_back(p, total);
@@ -1483,7 +1480,7 @@ static ggml_backend_buffer_t alloc_skipped_tensors(ggml_context * ctx, ggml_back
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ggml_backend_buffer_t buf = cpu ? ggml_backend_dev_buffer_from_host_ptr(cpu, base, total - align, total - align) : nullptr;
     if (!buf) {
-        munmap(p, total);
+        llama_release_address_space(p, total);
         maps.pop_back();
         return nullptr;
     }
@@ -1495,17 +1492,14 @@ static ggml_backend_buffer_t alloc_skipped_tensors(ggml_context * ctx, ggml_back
     LLAMA_LOG_INFO("%s: CASCADE_SKIP_TENSORS: %zu %s tensors (%.2f GiB) in reserved address space\n", __func__,
                    placed.size(), ggml_backend_buft_name(buft), total/1073741824.0);
     return buf;
-#endif
 }
 
 struct llama_model::impl {
     impl() = default;
     ~impl() {
-#ifndef _WIN32
         for (const auto & [p, n] : skip_maps) {
-            munmap(p, n);
+            llama_release_address_space(p, n);
         }
-#endif
     }
 
     // address ranges for host tensors left unread (CASCADE_SKIP_TENSORS): reserved, never touched, not charged

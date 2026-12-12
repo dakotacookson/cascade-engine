@@ -203,13 +203,22 @@ cp build/bin/llama-cascade-server $R/
 for l in $(ldd build/bin/llama-cascade-server | awk '$3 ~ /build\/bin/ {print $1}'); do cp -L build/bin/$l $R/; done
 ```
 
-Point the model at it. In the farm that is one line in the model config:
+**llama-swap on its own:** point the model's `cmd` at the binary, or at the launch scripts `cascade-plan.py --scripts`
+writes (section 2b).
 
-```yaml
-llama_bin: /home/you/cascade-release/my-build/llama-cascade-server
-```
+**The Llama RPC Farm** does the probe, the plan and the launch for you:
 
-Then turn on **Settings -> Performance mode** in the farm for full speed.
+1. In the model's form, set **Binary** to the Cascade server, and under **Binary override per box** give each other
+   machine its own path (a Windows box needs its `.exe` path).
+2. Pick the machines and cards, and set **Context** (Common flags): Cascade plans for the context you choose.
+3. Press **Tune**. Every machine is probed at once (minutes the first time, reused after), the planner picks the
+   layout, and the result goes into the form: machines, cards, split, flags and the plan. Nothing is saved yet.
+4. Review it and press **Save**. Loading the model starts the stage servers on the other machines through their
+   agents, then the main server; stopping or evicting it stops them all.
+
+The farm only reads the probe reports and `cascade-plan.py --json`: Cascade does not need the farm. Image or audio
+input (mmproj), embeddings and reranking are not served, so the farm refuses them on a Cascade model. Turn on
+**Settings -> Performance mode** in the farm for full speed.
 
 <details>
 <summary><b>4. Two boxes (optional)</b></summary>

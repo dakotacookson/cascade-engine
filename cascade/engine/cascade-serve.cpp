@@ -2350,12 +2350,30 @@ static llama_token chat_turn_token(const common_chat_templates * tmpls, const ll
     return LLAMA_TOKEN_NULL;
 }
 
+#ifdef _WIN32
+// Started with no console (by a service or an agent), Windows gives this process a console window of its own. A
+// probe or stage server runs in the background: that window only invites a stray Ctrl+C or close, which stops the
+// run, and output written to it is lost (the caller's redirect does not reach a new console). Let it go; output
+// goes to --log-file. A console shared with a shell or a parent (started from a terminal) is kept.
+static void cascade_release_own_console() {
+    DWORD pids[2];
+    if (GetConsoleWindow() != nullptr && GetConsoleProcessList(pids, 2) == 1) {
+        FreeConsole();
+    }
+}
+#endif
+
 int main(int argc, char ** argv) {
     // one binary: --cascade-stage runs the remote stage server, --cascade-run the test harness, --cascade-probe the
     // per-card layer timing for the layout planner
     if (argc > 1 && (strcmp(argv[1], "--cascade-stage") == 0 || strcmp(argv[1], "--cascade-run") == 0 ||
                      strcmp(argv[1], "--cascade-probe") == 0)) {
         const std::string mode = argv[1];
+#ifdef _WIN32
+        if (mode != "--cascade-run") {
+            cascade_release_own_console();
+        }
+#endif
         std::vector<char *> args(argv, argv + argc);
         args.erase(args.begin() + 1);
         args.push_back(nullptr);

@@ -17,6 +17,11 @@ using llama_files  = std::vector<std::unique_ptr<llama_file>>;
 using llama_mmaps  = std::vector<std::unique_ptr<llama_mmap>>;
 using llama_mlocks = std::vector<std::unique_ptr<llama_mlock>>;
 
+// address space that costs no memory: MAP_NORESERVE (Linux, macOS), or reserved and never committed on Windows,
+// where touching it faults. nullptr when it cannot be had.
+void * llama_reserve_address_space(size_t n);
+void   llama_release_address_space(void * p, size_t n);
+
 struct llama_file {
     llama_file(const char * fname, const char * mode, bool use_direct_io = false);
     llama_file(FILE * file);

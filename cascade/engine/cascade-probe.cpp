@@ -379,7 +379,10 @@ static int probe_supervise(int, char **) {
         si.hStdError  = GetStdHandle(STD_ERROR_HANDLE);
         PROCESS_INFORMATION pi = {};
         std::wstring cmd = GetCommandLineW();
-        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
+        // no window for the child: with no console of our own, Windows would open one for it (a stray Ctrl+C there
+        // stops the probe, and its output would not reach our handles)
+        const DWORD flags = CREATE_SUSPENDED | (GetConsoleWindow() == nullptr ? CREATE_NO_WINDOW : 0);
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, flags, nullptr, nullptr, &si, &pi)) {
             fprintf(stderr, "cascade-probe: cannot start the probe (error %lu)\n", GetLastError());
             return 1;
         }

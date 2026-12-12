@@ -46,6 +46,29 @@
 #    define llama_mmap_fseek fseeko
 #endif
 
+void * llama_reserve_address_space(size_t n) {
+#if defined(_WIN32)
+    return VirtualAlloc(nullptr, n, MEM_RESERVE, PAGE_NOACCESS);
+#elif defined(MAP_NORESERVE)
+    void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+#else
+    (void) n;
+    return nullptr;
+#endif
+}
+
+void llama_release_address_space(void * p, size_t n) {
+#if defined(_WIN32)
+    (void) n;
+    VirtualFree(p, 0, MEM_RELEASE);
+#elif defined(MAP_NORESERVE)
+    munmap(p, n);
+#else
+    (void) p; (void) n;
+#endif
+}
+
 // TODO: consider moving to llama-impl.h if needed in more places
 #if defined(_WIN32)
 static std::string llama_format_win_err(DWORD err) {
