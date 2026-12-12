@@ -411,10 +411,10 @@ def pick_draft_vocab(rep, step_ms, n_draft, accept):
 
 
 # flags and environment the plan sets itself: dropped from a machine's recorded ones before the plan's are added
-LAYOUT_FLAGS = {"-ts", "--tensor-split", "--cascade-gpu-layers", "--cascade-split", "--cascade-remote", "--cascade-skip-tensors",
+LAYOUT_FLAGS = {"--cascade-mtp", "-ts", "--tensor-split", "--cascade-gpu-layers", "--cascade-split", "--cascade-remote", "--cascade-skip-tensors",
                 "--cascade-stage-layers", "--cascade-stage-listen", "--cascade-draft-vocab", "--cascade-ts"}
 LAYOUT_ENV = {"CASCADE_SPLIT", "CASCADE_REMOTE", "CASCADE_SKIP_TENSORS", "CASCADE_STAGE_LAYERS", "CASCADE_STAGE_LISTEN",
-              "CASCADE_GPU_LAYERS", "CASCADE_DRAFT_VOCAB", "CASCADE_TS"}
+              "CASCADE_GPU_LAYERS", "CASCADE_DRAFT_VOCAB", "CASCADE_TS", "CASCADE_MTP"}
 
 
 def is_windows(rep):
@@ -1252,6 +1252,10 @@ def run(args):
         print(f"  flag:  --cascade-draft-vocab {k}")
         if main_name in scripts:
             scripts[main_name][1].extend(["--cascade-draft-vocab", str(k)])
+    if args.draft > 0 and main_name in scripts:
+        # the plan counts on MTP drafts: the server drafts only when asked to
+        scripts[main_name][1].extend(["--cascade-mtp", str(args.draft)])
+        print(f"  MTP drafts: --cascade-mtp {args.draft}")
     if getattr(args, "mtp_f16", False) and main_name in scripts:
         scripts[main_name][1].extend(["--cascade-mtp-cache", "f16"])
     if len(plans) > 1:
