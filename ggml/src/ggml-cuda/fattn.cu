@@ -8,6 +8,7 @@
 #include <vector>
 #include <algorithm>
 #include "fattn-mma-f16.cuh"
+#include "fattn-q8p.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -1082,6 +1083,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
+    // the q8_0 decode kernel reads the cache directly and needs no f16 staging
+    if (ggml_cuda_fattn_q8p_supported(dst)) {
+        return ggml_nbytes(dst);
+    }
+
     if (ggml_cuda_fa_gemm_use(device, dst)) {
         return ggml_nbytes(dst); // the GEMM path converts K/V a chunk at a time from its own pool scratch
     }
@@ -1163,6 +1169,11 @@ static void cascade_qsa_stats(ggml_backend_cuda_context & ctx, const ggml_tensor
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     cascade_qsa_stats(ctx, dst);
+    // q8_0 K/V cache, 1-5 query tokens, pre-Volta (GGML_CUDA_FA_Q8P=0 disables)
+    if (ggml_cuda_fattn_q8p_supported(dst)) {
+        ggml_cuda_flash_attn_ext_q8p(ctx, dst);
+        return;
+    }
     if (ggml_cuda_fa_gemm_use(ggml_cuda_get_device(), dst)) {
         static bool noted[GGML_CUDA_MAX_DEVICES] = {};
         if (!noted[ctx.device]) {
