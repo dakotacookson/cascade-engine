@@ -3159,6 +3159,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         struct hc_mix {
             ggml_tensor * cur;     // the mixed [n_embd, T] stream
             ggml_tensor * inject;  // [hc, T] scatter weights, null when the inject weights are null
+            float inject_scale = 1.0f; // applied to inject in build_hc_combine, next to the hc_post chain it fuses into
         };
 
         hc_mix build_hc_mix(
@@ -3174,7 +3175,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * residual,
                     ggml_tensor * block_out,
                     ggml_tensor * inject,
-                            int   il);
+                            int   il,
+                          float   inject_scale = 1.0f);
 
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,

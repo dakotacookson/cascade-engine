@@ -380,13 +380,22 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     ggml_tensor * lo = nullptr;
     ggml_tensor * inject = nullptr;
+    float inject_scale = 1.0f;
     if (w_down_inject) {
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
-        // scale the combined rows before the split; both lo and inject use 1/hc
-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
-        lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+        // from shinbunbun/llama-cpp-p100-patches (MIT) 59: each half takes its own 1/hc next to its consumer, so
+        // the lo SCALE fuses into the SILU and the inject SCALE into the hc_post chain (LLAMA_QWEN4EXP_HC_SHARED_SCALE=1:
+        // one SCALE before the split, as before)
+        static const bool shared_scale = getenv("LLAMA_QWEN4EXP_HC_SHARED_SCALE") && atoi(getenv("LLAMA_QWEN4EXP_HC_SHARED_SCALE"));
+        if (shared_scale) {
+            lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+            lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+        } else {
+            lo     = ggml_scale(ctx0, ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0), 1.0f / (float) hc);
+            inject_scale = 1.0f / (float) hc;
+        }
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
         cb(inject, "hc_inject", il);
     } else {
@@ -426,16 +435,21 @@ llama_model_qwen4exp::graph::build_hc_mix(
         cb(inject, "hc_inject", il);
     }
 
-    return { mixed, inject };
+    return { mixed, inject, inject_scale };
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         ggml_tensor * residual,
         ggml_tensor * block_out,
         ggml_tensor * inject,
-        int           il) {
+        int           il,
+        float         inject_scale) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
+
+    if (inject_scale != 1.0f) {
+        inject = ggml_scale(ctx0, inject, inject_scale);
+    }
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, inject);
@@ -610,7 +624,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
         }
 
-        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il, attn_mix.inject_scale);
 
         hc_mix ffn_mix = build_hc_mix(res_hc,
                 model.layers[il].hc_ffn_norm,
@@ -624,7 +638,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
 
-        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il, ffn_mix.inject_scale);
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
@@ -754,12 +768,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
-    res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+    res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il, attn_mix.inject_scale);
 
     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
     cur    = ffn_mix.cur;
     cur    = build_layer_ffn(cur, il);
-    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il, ffn_mix.inject_scale);
 
     // the next draft step reads this residual as its h
     ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);

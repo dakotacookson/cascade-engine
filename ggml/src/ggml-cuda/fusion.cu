@@ -13,6 +13,7 @@
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
+#include "scale.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
@@ -2563,6 +2564,22 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    // SCALE -> SILU in one kernel, from shinbunbun/llama-cpp-p100-patches (MIT) 59 (qwen4exp hc_mix's lo half)
+    static const bool disable_scale_silu = getenv("GGML_CUDA_DISABLE_FUSE_SCALE_SILU") && atoi(getenv("GGML_CUDA_DISABLE_FUSE_SCALE_SILU"));
+    if (node->op == GGML_OP_SCALE && i + 1 < cgraph->n_nodes && !disable_scale_silu) {
+        ggml_tensor * silu = cgraph->nodes[i + 1];
+        if (silu->op == GGML_OP_UNARY && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == node &&
+                node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 && silu->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(node->src[0], silu) && ggml_is_contiguous_rows(node->src[0]) &&
+                ggml_is_contiguous_rows(silu) && ggml_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY })) {
+            const int out_nodes[] = { i + 1 };
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
+                ggml_cuda_op_scale_silu(*cuda_ctx, node, silu);
+                return 1;
+            }
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
