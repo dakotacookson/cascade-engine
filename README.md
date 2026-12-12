@@ -53,6 +53,46 @@ Same model, same prompt, same cards: stock llama.cpp against Cascade.
 - **The one loss:** the dense Qwen3.8 27B decodes 7% slower than stock at 32K (draft acceptance; on the roadmap).
 - Every number, the per-model tables, tensor parallel, PCIe and the Tesla P100 work: **[docs/RESULTS.md](docs/RESULTS.md)**.
 
+### Example: 256K context, KV cache q8_0, three 12 GB cards
+
+The setup behind the 92 t/s headline, as it runs in the farm every day. Measured with a ~249K-token prompt already in
+the window, so the cache is nearly full: these are not empty-context numbers.
+
+**Model:** Qwen4-35B-A3B abliterated, Mix-33G GGUF (31.6 GB; 83% of the weights in 4-bit types: IQ4_NL, Q4_K,
+IQ4_XS; the rest Q5_K to Q8_0). 40 layers plus the MTP draft block. **KV cache:** q8_0 for K and V, flash attention on.
+
+**One box (aibox1), `--tensor-split 15,13,14`:**
+
+| Card | PCIe link | Layers | Peak VRAM |
+|:---|:---|:---|---:|
+| RTX 3080 Ti 12 GB | Gen4 x16 | 0-14 | 10.6 GB |
+| RTX 3060 12 GB | Gen3 x1 or x2 | 15-27 | 9.7 GB |
+| RTX 3060 12 GB | Gen3 x2 or x1 | 28-39, output head, MTP | 11.2 GB |
+
+The two 3060s are listed in CUDA device order; the log does not say which one sits on the x1 link.
+
+| ~249K-token prompt | stock llama.cpp | **Cascade** | |
+|:---|---:|---:|:---:|
+| Decode | 49.2 t/s | **91.8 t/s** | 1.87x |
+| Prompt reading | 865 t/s <sup>1</sup> | **2,246 t/s** | 2.6x |
+| Next turn on the same chat | 52.3 t/s | **88.9 t/s** | 1.7x |
+| Time to start that next reply | | **0.3 s** | |
+
+<sup>1</sup> Half of stock's prompt was already cached; Cascade read all 249K tokens from scratch.
+
+**Two boxes (aibox1 + aibox3) over 1 GbE, 256K window:** stock `ggml-rpc` did not finish a request in 10 minutes;
+Cascade decodes at **70.8 t/s** and reads prompts at **1,262 t/s**. The tuner picked this layout:
+
+| Box | Card | Layers |
+|:---|:---|:---|
+| aibox1 | RTX 3080 Ti | 0-15 |
+| aibox3 | CUDA0, a remote stage over 1 GbE | 16-23 |
+| aibox1 | RTX 3060 | 24-38 |
+| aibox1 | the other RTX 3060 | 39, output head |
+
+Both boxes are Proxmox VMs with GPU passthrough: no card-to-card (P2P) copies, and plain gigabit Ethernet between
+them. The flags are in [Run on one box](#2-run-on-one-box).
+
 ---
 
 ## How it works
@@ -131,10 +171,11 @@ build/bin/llama-cascade-server \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-ngl 99 \
   --override-tensor per_layer_token_embd=CPU --load-mode none --lazy-mode off \
-  --device CUDA0,CUDA1,CUDA2 --host 127.0.0.1 --port 8080
+  --device CUDA0,CUDA1,CUDA2 --tensor-split 15,13,14 --host 127.0.0.1 --port 8080
 ```
 
-Without a layout flag, llama.cpp splits the layers by free memory, which is rarely the fastest split. For a
+`--tensor-split 15,13,14` is aibox1's layout; use your own. Without a layout flag, llama.cpp splits the layers by
+free memory, which is rarely the fastest split. For a
 measured layout, run the tuner ([2b](#2b-let-the-tuner-pick-the-layout)): its launch script passes
 `--cascade-gpu-layers` with the layout it picked. `-ts` and `--cascade-ts` work too. Every cascade setting is a flag
 like the ones above: see [Settings](#settings).
