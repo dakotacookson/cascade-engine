@@ -492,6 +492,57 @@ int cascade_probe_main(int argc, char ** argv) {
     common_init_result_ptr ir;
     llama_model * model = nullptr;
     int refit = 0; // layers on the cards when the probe had to cut them, 0 when it ran as asked
+    // size the layers on the cards without reading any weights first: a failed real load of a big model on a network
+    // share reads all of it before it fails. The real loads below stay as the fallback.
+    {
+        const size_t spare = 512u << 20;
+        auto fits = [&](int ngl) {
+            common_params p = params;
+            p.n_gpu_layers = ngl;
+            llama_model_params   mp = common_model_params_to_llama(p);
+            llama_context_params cp = common_context_params_to_llama(p);
+            cp.n_ctx = 512;
+            cp.n_seq_max = 1;
+            cp.n_rs_seq = 2;
+            std::vector<ggml_backend_dev_t> devs;
+            uint32_t a = 0, b = 0, c = 0, d = 0;
+            try {
+                auto dm = common_get_device_memory_data(p.model.get_paths(), &mp, &cp, devs, a, b, c, d,
+                                                        GGML_LOG_LEVEL_ERROR);
+                for (size_t i = 0; i + 1 < dm.size(); ++i) {
+                    if (dm[i].model + dm[i].context + dm[i].compute + spare > (size_t) dm[i].free) {
+                        return 0;
+                    }
+                }
+                return 1;
+            } catch (...) {
+                return -1; // the dry run itself failed: leave it to the real loads
+            }
+        };
+        int nl = 0;
+        cascade_host_weight_bytes(params, &nl);
+        const int want = params.n_gpu_layers >= 0 && params.n_gpu_layers <= nl ? params.n_gpu_layers : nl;
+        if (nl > 0 && fits(want) == 0) {
+            int lo = 0, hi = want; // fits(lo) assumed, fits(hi) not
+            while (hi - lo > 1) {
+                const int mid = (lo + hi)/2;
+                const int r = fits(mid);
+                if (r < 0) {
+                    lo = 0;
+                    break;
+                }
+                (r ? lo : hi) = mid;
+            }
+            if (lo > 0) {
+                LOG_WRN("cascade-probe: the model does not fit this machine's cards as asked: %d of its %d layers on "
+                        "the cards, the rest on the CPU\n", lo, nl);
+                params.fit_params = false;
+                params.n_gpu_layers = lo;
+                refit = lo;
+                cascade_network_load(params);
+            }
+        }
+    }
     for (;;) {
         ir = common_init_from_params(params, /*model_only*/ true);
         model = ir ? ir->model() : nullptr;
