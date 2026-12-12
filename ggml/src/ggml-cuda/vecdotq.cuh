@@ -94,7 +94,7 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 #endif
 }
 
-#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ == 600
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 600
 #define GGML_CUDA_VECDOT_PASCAL 1
 #endif
 
