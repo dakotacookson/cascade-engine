@@ -2946,7 +2946,7 @@ int main(int argc, char ** argv) {
         } else {
             try {
                 server_tokens stoks = process_mtmd_prompt(eng->mctx.get(), sess->prompt().str(), files, mtmd_helper_init_opt_default(), false);
-                const llama_tokens & tl = stoks.get_tokens();
+                const server_tokens & tl = stoks;
                 for (size_t i = 0; i < tl.size();) {
                     if (tl[i] != LLAMA_TOKEN_NULL) {
                         prompt->push_back(tl[i++]);
