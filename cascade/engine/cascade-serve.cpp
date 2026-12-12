@@ -149,22 +149,21 @@ struct draft_model {
     bool load(common_params & params, const llama_model * tgt, int tgt_n_ctx) {
         auto & dp = params.speculative.draft;
         llama_model_params mp = common_model_params_to_llama(params);
-        // all of it on one card of this machine: the last one by default (it holds the output layers),
-        // CASCADE_DRAFT_GPU=i picks another. -ngld below all is refused while CASCADE_SKIP_TENSORS is set,
+        // all of it on one card of this machine: the card of the model's last layer by default (the output head is
+        // there, and the planner's --draft-model budgets it there), CASCADE_DRAFT_GPU=i picks another. -ngld below all is refused while CASCADE_SKIP_TENSORS is set,
         // as that regex would also leave the draft's host layers unread.
         const char * skip = getenv("CASCADE_SKIP_TENSORS");
         if (skip && *skip && dp.n_gpu_layers >= 0 && dp.n_gpu_layers < 999) {
             LOG_ERR("cascade-serve: a draft model partly on the CPU cannot load with --cascade-skip-tensors set\n");
             return false;
         }
-        int n_gpu = 0;
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            n_gpu += ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
-        }
+        const int last_dev = llama_cascade_layer_dev(tgt, llama_model_n_layer(tgt) - 1);
         mp.n_gpu_layers          = dp.n_gpu_layers < 0 ? 999 : dp.n_gpu_layers;
-        mp.devices               = dp.devices.empty() ? nullptr : dp.devices.data();
+        if (!dp.devices.empty()) {
+            mp.devices = dp.devices.data();
+        }
         mp.split_mode            = LLAMA_SPLIT_MODE_NONE;
-        mp.main_gpu              = std::max(0, env_int("CASCADE_DRAFT_GPU", n_gpu - 1));
+        mp.main_gpu              = std::max(0, env_int("CASCADE_DRAFT_GPU", std::max(0, last_dev)));
         mp.tensor_split          = nullptr;
         mp.kv_overrides          = nullptr;
         mp.tensor_buft_overrides = dp.tensor_buft_overrides.empty() ? nullptr : dp.tensor_buft_overrides.data();
@@ -180,7 +179,9 @@ struct draft_model {
         vocab   = llama_model_get_vocab(model);
         n_vocab = llama_vocab_n_tokens(vocab);
         llama_context_params cp = common_context_params_to_llama(params);
-        cp.n_ctx       = tgt_n_ctx;
+        // its own context, CASCADE_DRAFT_CTX (32768 by default, at most the model's): past it the draft model stops
+        // drafting, as a cache at the model's full context could take more than the model's own layers on that card
+        cp.n_ctx       = (uint32_t) std::min(tgt_n_ctx, std::max(256, env_int("CASCADE_DRAFT_CTX", 32768)));
         cp.n_seq_max   = 1;
         cp.kv_unified  = false;
         cp.type_k      = dp.cache_type_k;
@@ -2639,9 +2640,9 @@ int main(int argc, char ** argv) {
                         "(they keep too few states to roll back drafts): %s is not loaded\n", params.speculative.draft.mparams.path.c_str());
             } else {
                 auto d = std::make_unique<draft_model>();
-                if (d->load(params, model, e->n_ctx)) {
-                    LOG_INF("cascade-serve: draft model %s, up to %d drafts a step (instead of prompt lookup)\n",
-                            params.speculative.draft.mparams.path.c_str(), d->n_max);
+                if (d->load(params, model, (int) e->n_ctx)) {
+                    LOG_INF("cascade-serve: draft model %s, up to %d drafts a step (instead of prompt lookup), its context %d\n",
+                            params.speculative.draft.mparams.path.c_str(), d->n_max, d->n_ctx);
                     e->dm = std::move(d);
                 } else {
                     LOG_WRN("cascade-serve: drafting without the draft model\n");

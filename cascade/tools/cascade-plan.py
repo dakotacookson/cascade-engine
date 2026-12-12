@@ -275,6 +275,74 @@ class Card:
         return f"m{self.machine}:{self.name}"
 
 
+def gguf_files(path):
+    """the shards of a GGUF (NAME-00001-of-0000N.gguf) or the file itself"""
+    m = re.match(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", path)
+    if not m:
+        return [path]
+    return [f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf" for i in range(1, int(m.group(3)) + 1)]
+
+
+def gguf_meta(path, want):
+    """the GGUF metadata keys in want (ints and strings), read from the header only"""
+    import struct
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    fmt = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+    out = {}
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            raise PlanError(f"{path}: not a GGUF file")
+        struct.unpack("<I", f.read(4))
+        _, n_kv = struct.unpack("<QQ", f.read(16))
+
+        def rd_str():
+            (n,) = struct.unpack("<Q", f.read(8))
+            return f.read(n).decode("utf-8", "replace")
+
+        def rd_val(t):
+            if t == 8:
+                return rd_str()
+            if t == 9:
+                (et,) = struct.unpack("<I", f.read(4))
+                (n,) = struct.unpack("<Q", f.read(8))
+                if et == 8:
+                    for _ in range(n):
+                        rd_str()
+                else:
+                    f.seek(sizes[et] * n, 1)
+                return None
+            return struct.unpack(fmt[t], f.read(sizes[t]))[0]
+
+        for _ in range(n_kv):
+            key = rd_str()
+            (t,) = struct.unpack("<I", f.read(4))
+            v = rd_val(t)
+            if key in want or any(key.endswith("." + w) for w in want):
+                out[key.split(".", 1)[1] if "." in key and key not in want else key] = v
+    return out
+
+
+def extra_main_bytes(args):
+    """what the main machine's last card holds besides the model: a draft model (-md: its weights and a cache at
+    --draft-ctx) and an mmproj (its weights and the encoder's compute buffer). 0 without them."""
+    total = 0
+    if args.draft_model:
+        files = gguf_files(args.draft_model)
+        total += sum(os.path.getsize(f) for f in files)
+        m = gguf_meta(files[0], ("block_count", "embedding_length", "attention.head_count", "attention.head_count_kv",
+                                 "attention.key_length", "attention.value_length"))
+        n_layer = int(m.get("block_count", 0))
+        n_head = int(m.get("attention.head_count", 1) or 1)
+        n_kv = int(m.get("attention.head_count_kv", n_head) or n_head)
+        d_k = int(m.get("attention.key_length", 0) or m.get("embedding_length", 0) // n_head)
+        d_v = int(m.get("attention.value_length", 0) or d_k)
+        total += n_layer * n_kv * (d_k + d_v) * args.draft_ctx * 2  # f16 cache
+        total += 256 * 2**20  # compute buffer
+    if args.mmproj:
+        total += os.path.getsize(args.mmproj) + 2**30  # the encoder's compute buffer for a large image
+    return total
+
+
 def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
     """cheapest contiguous assignment of `layers` (in order) to `cards` (in order, each may hold none, except the
     card indices in `must`, which hold at least one layer). A card short of memory keeps the experts of some of its MoE
@@ -825,6 +893,11 @@ def main():
                     help="context the server will run with (default: the probe's); the cache is scaled to it")
     ap.add_argument("--draft", type=int, default=2, help="MTP draft tokens per step (0: plan for 1-token steps)")
     ap.add_argument("--reserve-gb", type=float, default=0.5, help="memory left free on every card")
+    ap.add_argument("--draft-model", default=None, metavar="GGUF",
+                    help="the server's -md draft model: its weights and cache are budgeted on the main machine's last card")
+    ap.add_argument("--draft-ctx", type=int, default=32768, help="the draft model's context (the server's CASCADE_DRAFT_CTX)")
+    ap.add_argument("--mmproj", default=None, metavar="GGUF",
+                    help="the server's --mmproj: its weights and encoder buffer are budgeted on the main machine's last card")
     ap.add_argument("--net-ms", type=float, default=2.1, help="network round trip per remote stage, ms per step")
     ap.add_argument("--measure-net", action="store_true",
                     help="time TCP connects to each remote HOST:PORT and use that plus the rows' transfer time instead of --net-ms")
@@ -937,6 +1010,8 @@ def run(args):
     # cache at n_ctx. Embeddings are left out: llama.cpp keeps the token embeddings on the host.
     # the server keeps slots x (drafts + 1) output rows, drafts being MTP or prompt lookup (up to 16 by default)
     head_bytes = head_cost(main_rep, args.draft > 0, out_rows=max(args.draft, 16) + 1)
+    # a draft model and an mmproj load on the card of the last layer too
+    head_bytes += extra_main_bytes(args)
 
     # layer boundaries the probe checked can be machine boundaries (older reports: any)
     split_ok = set(main_rep["split_ok"]) if "split_ok" in main_rep else None
@@ -1101,7 +1176,7 @@ def run(args):
     if not plans and args.draft > 0 and bpe < 2.0 and not getattr(args, "mtp_f16", False):
         # nothing fits: the MTP draft layer's cache in f16 takes less on the last card at its peak (no f16 copy)
         args.mtp_f16 = True
-        head_bytes = head_cost(main_rep, True, out_rows=max(args.draft, 16) + 1, mtp_f16=True)
+        head_bytes = head_cost(main_rep, True, out_rows=max(args.draft, 16) + 1, mtp_f16=True) + extra_main_bytes(args)
         plans = search()
         if plans:
             print("the layouts fit only with the MTP draft layer's cache in f16: --cascade-mtp-cache f16\n")
