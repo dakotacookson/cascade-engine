@@ -172,6 +172,18 @@ struct draft_model {
             LOG_ERR("cascade-serve: failed to load the draft model %s\n", dp.mparams.path.c_str());
             return false;
         }
+        {
+            // MTP-style drafters that read the target's own context (its KV cache or the hidden rows of several layers)
+            // cannot run here: that context is split over the stages
+            char arch[64] = {0};
+            llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+            const std::string a = arch;
+            if (a == "dflash" || a == "eagle3" || a == "gemma4-assistant") {
+                LOG_ERR("cascade-serve: the draft model %s (%s) reads the model's own context, which is split over the "
+                        "stages here: use a small model of the same family as the draft model\n", dp.mparams.path.c_str(), arch);
+                return false;
+            }
+        }
         if (!common_speculative_are_compatible(tgt, model)) {
             LOG_ERR("cascade-serve: the draft model's vocabulary does not match the model's, drafting with it off\n");
             return false;
