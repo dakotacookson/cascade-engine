@@ -9,7 +9,7 @@ On/off flags take `on` or `off`.
 | Flag | Default | What it does |
 |:---|:---|:---|
 | **Layout** | | |
-| `--cascade-gpu-layers DEV=A-B,...` | | layers per card (`CUDA0`, `ROCm1`, `Vulkan0`, ... as `--list-devices` shows them), any card order; writes the matching `--device`, `-ot` and `--tensor-split` |
+| `--cascade-gpu-layers DEV=A-B,...` | | layers per card (`CUDA0`, `ROCm1`, `Vulkan0`, ... as `--list-devices` shows them), any card order; writes the matching `--device`, `-ot` and `--tensor-split`. A first item `CPU=A-B` runs those layers on the CPU, in RAM (writes `-ngl` too) |
 | `--cascade-ts A,B,C` | | tensor split when `-ts` is not given (the tuner's `--cascade-gpu-layers` is the measured way) |
 | `--cascade-split B1,B2,...` | | stage boundaries in layers |
 | `--cascade-remote I=HOST:PORT,...` | | stages run by another machine |
@@ -58,6 +58,7 @@ On/off flags take `on` or `off`.
 | **Probe** (`--cascade-probe`) | | |
 | `--cascade-probe-out FILE` | stdout | where the report goes (a crash list goes to `FILE.skip`) |
 | `--cascade-probe-text FILE` | built-in sample | text the draft head is measured on (use your own workload for the best choice) |
+| (what it loads) | | the probe sizes the cards with a run that reads no weights, then loads as many of the last layers as fit them, one layer of each MoE kind with its experts in RAM, and below those the fewest layers that hold every layer kind, in RAM, for the CPU's timings. Layers below those are left unread, so a model bigger than one machine is probed without reading all of it; its split checks then run on the loaded layers. The report records the free RAM, each layer's expert bytes and the tables outside the layers, so the planner can pool every machine's cards and RAM |
 | **Older cards** | | |
 | `--p100-kernels on\|off` | on | FP16 matvec kernels on the Tesla P100 (only that card) |
 | `--p100-norm-fusion on\|off` | on | P100 norm + matvec fusion |
@@ -102,6 +103,7 @@ and `--p100-*` flags do nothing on other backends.
 | `--cards M=DEV[+DEV],...` | every card | only these cards (`M`: 0 for the main machine, 1.. for the others in order) |
 | `--accept P` | 0.75 | draft acceptance assumed when choosing the draft vocabulary, only for probe reports that did not measure it |
 | `--use-all` | | only layouts that give layers to every listed machine |
+| `--ram off\|HOST:PORT=GB,...` | each machine's free RAM as probed, less 2 GiB | RAM the plan may fill. Cards come first; when they run short, a MoE layer keeps its experts in RAM (the rest of it stays on its card), or whole layers run on the CPU, whichever the probe timed as faster. Only when nothing fits does a machine map the model and read the rest from storage as it runs. `off`: no layer weights in RAM |
 | `--scripts DIR` | | write `main.sh` (or `.cmd`) and one stage script per machine |
 | `--bin PATH` | the probed binary | engine binary the scripts run |
 | `--json` | | also print the plan as JSON |

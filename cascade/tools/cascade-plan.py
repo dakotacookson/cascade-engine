@@ -21,6 +21,7 @@ import json
 import math
 import re
 import os
+import shlex
 import socket
 import statistics
 import sys
@@ -69,9 +70,11 @@ def validate(rep, path):
     for l in rep["layers"]:
         need(l, ["il", "kind", "weight_bytes", "dev"], "a layer")
     devs = {d["dev"] for d in rep["devices"]}
-    # a probe that had to keep layers on the CPU (refit_gpu_layers) timed them there as dev -1: not a card to plan on
-    rep["costs"] = [c for c in rep["costs"] if c["dev"] >= 0]
-    bad = sorted({c["dev"] for c in rep["costs"]} - devs)
+    # layers the probe kept in RAM were timed on the CPU as dev -1: a place to plan on when the report says how much RAM
+    # is free, else left out
+    if not rep.get("host", {}).get("ram_free"):
+        rep["costs"] = [c for c in rep["costs"] if c["dev"] >= 0 and not c.get("hybrid")]
+    bad = sorted({c["dev"] for c in rep["costs"]} - devs - {-1})
     if bad:
         raise PlanError(f"{path}: costs for card(s) {bad} that the report does not list: {OLD_PROBE}")
     if rep.get("vocab"):
@@ -81,10 +84,11 @@ def validate(rep, path):
         need(rep, ["n_ubatch"], "the report")
 
 
-def layer_cost(rep, dev, kind, at, ms_key):
-    """ms of one layer of this kind on this card at a cache fill of `at` tokens (linear between probe points)"""
+def layer_cost(rep, dev, kind, at, ms_key, hybrid=False):
+    """ms of one layer of this kind on this card at a cache fill of `at` tokens (linear between probe points); hybrid:
+    the layer with its experts in RAM"""
     for c in rep["costs"]:
-        if c["dev"] == dev and c["kind"] == kind:
+        if c["dev"] == dev and c["kind"] == kind and bool(c.get("hybrid")) == hybrid:
             pts = sorted((p for p in c["points"] if ms_key in p), key=lambda p: p["pos"])
             if not pts:
                 return None
@@ -118,13 +122,13 @@ def kind_at_probe(rep, dev, kind):
     """cache and compute bytes of one layer of `kind`. An estimated cost (the layer did not run alone on that card)
     copies its memory from another kind, so memory comes from the same kind measured on any card of this machine:
     the cache size is the kind's own, the compute buffer close to it"""
-    measured = [c for c in rep["costs"] if c["kind"] == kind and not c.get("estimated")]
+    measured = [c for c in rep["costs"] if c["kind"] == kind and not c.get("estimated") and not c.get("hybrid")]
     for c in sorted(measured, key=lambda c: c["dev"] != dev):
         return c["kv_bytes"], c["compute_bytes"]
     if (rep["n_ctx"], kind) in MEASURED:
         return MEASURED[(rep["n_ctx"], kind)]
     for c in rep["costs"]:
-        if c["kind"] == kind:
+        if c["kind"] == kind and not c.get("hybrid"):
             return c["kv_bytes"], c["compute_bytes"]
     return 0, 0
 
@@ -168,7 +172,7 @@ def capacity(rep, dev):
     its layer weights and, on the card of the last layer, the head weights (the probe reads free memory before any
     context, so no cache or logits buffer is in it)"""
     d = next(x for x in rep["devices"] if x["dev"] == dev)
-    held = sum(l["weight_bytes"] for l in rep["layers"] if l["dev"] == dev)
+    held = sum(l["weight_bytes"] - (l.get("expert_bytes", 0) if l.get("hybrid") else 0) for l in rep["layers"] if l["dev"] == dev)
     if rep["layers"] and max(rep["layers"], key=lambda l: l["il"])["dev"] == dev:
         held += head_weights(rep)
     return d["free_with_model"] + held
@@ -185,19 +189,60 @@ def shared_main_card(card):
     return out
 
 
+RAM_SPARE = 2 * GB  # RAM left free on every machine: the system, the server's own buffers, the network stream
+EXPS_RE = r"\.ffn_(up|down|gate|gate_up)_(ch|)exps"  # llama.cpp's expert tensors (LLM_FFN_EXPS_REGEX)
+
+
+def ram_budget(rep, args, m):
+    """bytes of RAM the plan may fill on machine m: what was free when it was probed, less RAM_SPARE, or --ram's
+    limit for it; 0 when the report does not say (an older probe)"""
+    free = rep.get("host", {}).get("ram_free", 0)
+    if not free:
+        return 0
+    b = max(0, free - RAM_SPARE)
+    lim = (args.ram_limits or {}).get(rep.get("_label"))
+    return b if lim is None else min(b, lim)
+
+
 class Card:
-    def __init__(self, machine, rep, dev):
+    def __init__(self, machine, rep, dev, args=None):
         self.machine, self.rep, self.dev = machine, rep, dev
+        self.cache = {}
+        self.sig = None
+        self.ebytes = {l["il"]: l.get("expert_bytes", 0) for l in rep["layers"]}
+        # --ram off: no layer weights in RAM (the tables the main machine keeps there still count)
+        self.ram_cap = ram_budget(rep, args, machine) if args and args.ram_limits is not False else 0
+        if dev < 0:  # the machine's CPU, its layers in RAM
+            self.name, self.desc, self.cap = "CPU", "CPU (layers in RAM)", self.ram_cap
+            return
         d = next(x for x in rep["devices"] if x["dev"] == dev)
         self.name = d["name"]
         self.desc = d["desc"]
         self.cap = capacity(rep, dev)
-        self.cache = {}
-        self.sig = None
+
+    def hyb_delta(self, kind, args, ms_key=None):
+        """ms one layer of `kind` costs more with its experts in RAM, as the probe measured it on this machine (on one
+        card: the experts' share runs on the CPU, the same for every card); None when not measured"""
+        ms_key = ms_key or args.ms_key
+        key = ("hyb", kind, args.at, ms_key)
+        if key not in self.cache:
+            v = None
+            if self.dev >= 0 and self.ram_cap > 0:
+                for c in self.rep["costs"]:
+                    if c.get("hybrid") and c["kind"] == kind:
+                        h = layer_cost(self.rep, c["dev"], kind, args.at, ms_key, hybrid=True)
+                        n = layer_cost(self.rep, c["dev"], kind, args.at, ms_key)
+                        if h is not None and n is not None:
+                            v = max(0.0, h - n)
+                        break
+            self.cache[key] = v
+        return self.cache[key]
 
     def reserve(self, args):
         """memory left free on this card: --reserve-gb, plus half of what the card held before the probe loaded the
         model (a desktop, other programs), up to 1.5 GB more, since that use changes while a server runs"""
+        if self.dev < 0:
+            return 0
         d = next((x for x in self.rep["devices"] if x["dev"] == self.dev), {})
         return args.reserve_gb * GB + min(0.5 * d.get("idle_used", 0), 1.5 * GB)
 
@@ -232,8 +277,9 @@ class Card:
 
 def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
     """cheapest contiguous assignment of `layers` (in order) to `cards` (in order, each may hold none, except the
-    card indices in `must`, which hold at least one layer).
-    returns (ms, [(card, first, last), ...]) or None if it does not fit"""
+    card indices in `must`, which hold at least one layer). A card short of memory keeps the experts of some of its MoE
+    layers in its machine's RAM, the kinds that cost the least time per byte first, when the probe measured that.
+    returns (ms, [(card, first, last), ...], [{"hyb": {kind: count}, "ram": bytes, "ms": ms}, ...]) or None"""
     n = len(layers)
     INF = (float("inf"), float("inf"))
     balance = getattr(args, "objective", "time") == "balance"
@@ -252,10 +298,11 @@ def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
                 continue
             # card i holds layers[j:k]
             mem = card.reserve(args)
-            ms = card.stage_ms(args)  # a card that holds layers runs one stage step per decode step
+            base = card.stage_ms(args)  # a card that holds layers runs one stage step per decode step
             compute = 0
+            conv = {}  # kind -> [layers, expert bytes] that could keep their experts in RAM
             if i not in must and best[i][j] < best[i + 1][j]:
-                best[i + 1][j], back[i + 1][j] = best[i][j], (j, None)
+                best[i + 1][j], back[i + 1][j] = best[i][j], (j, None, None)
             for k in range(j + 1, n + 1):
                 il = layers[k - 1]
                 c, kb = card.cost(kinds[il], args)
@@ -264,22 +311,72 @@ def assign(cards, layers, kinds, wbytes, args, head_bytes, must=()):
                 kv, comp = kb
                 compute = max(compute, comp)
                 mem += wbytes[il] + kv
+                base += c
+                eb = card.ebytes.get(il, 0)
+                if eb and card.hyb_delta(kinds[il], args) is not None:
+                    e = conv.setdefault(kinds[il], [0, 0])
+                    e[0] += 1
+                    e[1] += eb
                 extra = head_bytes if k == n else 0  # the head sits with the last layer, whichever card holds it
-                if mem + compute + extra > card.cap:
-                    break
-                ms += c
+                need = mem + compute + extra - card.cap
+                ms, ram, hyb = base, 0, {}
+                if need > 0:
+                    for kd, (cnt, tot) in sorted(conv.items(), key=lambda kv: card.hyb_delta(kv[0], args) * kv[1][0] / kv[1][1]):
+                        per = tot / cnt
+                        x = min(cnt, math.ceil(need / per))
+                        need -= x * per
+                        ram += x * per
+                        ms += x * card.hyb_delta(kd, args)
+                        hyb[kd] = x
+                        if need <= 0:
+                            break
+                    if need > 0 or ram > card.ram_cap:
+                        break
                 cand = add(best[i][j], ms)
                 if cand < best[i + 1][k]:
-                    best[i + 1][k], back[i + 1][k] = cand, (j, k)
+                    best[i + 1][k], back[i + 1][k] = cand, (j, k, {"hyb": hyb, "ram": int(ram), "ms": ms})
     if best[len(cards)][n] == INF:
         return None
-    out, j = [], n
+    out, info, j = [], [], n
     for i in range(len(cards), 0, -1):
-        prev, k = back[i][j]
+        prev, k, inf = back[i][j]
         if k is not None:
             out.append((cards[i - 1], layers[prev], layers[k - 1]))
+            info.append(inf)
         j = prev
-    return best[len(cards)][n][1], list(reversed(out))
+    return best[len(cards)][n][1], list(reversed(out)), list(reversed(info))
+
+
+def hybrid_layers(layout, info, kinds):
+    """the layers that keep their experts in RAM: of each card's range, the first ones of each kind the plan moved"""
+    out = {}
+    for (c, a, b), inf in zip(layout, info):
+        for kd, x in inf["hyb"].items():
+            ls = [il for il in range(a, b + 1) if kinds[il] == kd][:x]
+            out.setdefault(c.machine, []).extend(ls)
+    return {m: sorted(v) for m, v in out.items()}
+
+
+def ram_use(layout, info, rep_of, kinds, wbytes, args):
+    """RAM each machine fills: experts kept in RAM, layers on its CPU (weights, cache, compute) and the tables its
+    layers read (embeddings: on the machine with the layers that use them, everywhere when the report does not say)"""
+    use = {}
+    span = {}
+    for (c, a, b), inf in zip(layout, info):
+        use[c.machine] = use.get(c.machine, 0) + inf["ram"]
+        span.setdefault(c.machine, set()).update(range(a, b + 1))
+        if c.dev < 0:
+            comp = 0
+            for il in range(a, b + 1):
+                kv, cp = c.cost(kinds[il], args)[1]
+                use[c.machine] += wbytes[il] + kv
+                comp = max(comp, cp)
+            use[c.machine] += comp
+    for m, ls in span.items():
+        for t in rep_of[m].get("inputs", []):
+            if t.get("host") and (not t["used_by"] or ls & set(t["used_by"])):
+                use[m] += t["bytes"]
+    return use
 
 
 DRAFT_MARGIN = 1.03  # a cut draft vocabulary must beat the full one by this much: a wrong cut costs more than a right one gains
@@ -417,6 +514,24 @@ def same_model(a, pa, b, pb):
             why = "different layer sizes (another quantization or file?)"
     if why:
         raise PlanError(f"the reports are for different models: {pa} and {pb} have {why}")
+
+
+def parse_ram(spec):
+    """--ram: None (free RAM), False (off) or {machine: bytes}"""
+    if spec is None:
+        return None
+    if spec.strip().lower() in ("off", "0", "none", "no"):
+        return False
+    out = {}
+    for item in spec.split(","):
+        m, eq, gb = item.rpartition("=")
+        try:
+            out[m] = float(gb) * GB
+        except ValueError:
+            m = ""
+        if not eq or not m:
+            raise PlanError(f"--ram: '{item}' is not HOST:PORT=GB")
+    return out
 
 
 def parse_cards(spec, machines, labels):
@@ -724,6 +839,9 @@ def main():
     ap.add_argument("--cards", default=None,
                     help="only these cards: M=DEV[+DEV],... with M 0 for the main machine, 1.. for the others in order")
     ap.add_argument("--use-all", action="store_true", help="only layouts that give layers to every listed machine")
+    ap.add_argument("--ram", default=None, metavar="off|HOST:PORT=GB,...",
+                    help="RAM the plan may fill: by default each machine's free RAM as probed, less 2 GiB. off: cards only; "
+                         "HOST:PORT=GB,...: at most GB GiB on that machine (as its report is labelled; main for an unlabelled first report)")
     ap.add_argument("--objective", choices=("time", "balance"), default="time",
                     help="time: the least total time per decode step (cards take turns; the default). balance: the "
                          "least time on the busiest card, for pipelined drafts (--cascade-spec-pipe), where every card "
@@ -735,6 +853,7 @@ def main():
                          "report.json=HOST:PORT, else the first report is the main machine. first: always the first")
     args = ap.parse_args()
     try:
+        args.ram_limits = parse_ram(args.ram)
         if args.main == "auto" and len(args.reports) > 1 and all("=" in r for r in args.reports):
             import contextlib, copy, io
             best = None
@@ -774,6 +893,7 @@ def run(args):
         args.ms_key = "ms1"
     remotes, paths = [], [args.reports[0]]
     main_rep_path = args.reports[0].partition("=")[0]
+    main_label = args.reports[0].partition("=")[2] or "main"
     if main_rep_path != args.reports[0]:
         main_rep = load(main_rep_path)
         args.reports[0] = main_rep_path
@@ -822,8 +942,22 @@ def run(args):
     split_ok = set(main_rep["split_ok"]) if "split_ok" in main_rep else None
     if split_ok is not None and remotes and not split_ok:
         print("the probe found no layer boundary this model can be split at: planning one machine only\n")
-    main_cards = [Card(0, main_rep, d["dev"]) for d in main_rep["devices"]]
-    remote_cards = [[Card(m + 1, rep, d["dev"]) for d in rep["devices"]] for m, (rep, _) in enumerate(remotes)]
+    main_cards = [Card(0, main_rep, d["dev"], args) for d in main_rep["devices"]]
+    remote_cards = [[Card(m + 1, rep, d["dev"], args) for d in rep["devices"]] for m, (rep, _) in enumerate(remotes)]
+    rep_of = [main_rep] + [rep for rep, _ in remotes]
+    main_rep["_label"] = main_label
+    for rep, host in remotes:
+        rep["_label"] = host
+    if args.ram_limits:
+        bad = set(args.ram_limits) - {r["_label"] for r in rep_of}
+        if bad:
+            raise PlanError(f"--ram: no machine {', '.join(sorted(bad))}: the machines are {', '.join(r['_label'] for r in rep_of)}")
+
+    def cpu_card(m):
+        """machine m's CPU as a place for whole layers, when the probe timed layers there and there is RAM to plan on"""
+        c = Card(m, rep_of[m], -1, args)
+        return c if c.cap > 0 and any(x["dev"] < 0 and not x.get("hybrid") for x in rep_of[m]["costs"]) else None
+    cpus = [cpu_card(m) for m in range(len(rep_of))]
     if args.cards:
         keep = parse_cards(args.cards, [main_cards] + remote_cards, [paths[0]] + [h for _, h in remotes])
         main_cards = [c for c in main_cards if 0 not in keep or c.name in keep[0]]
@@ -834,65 +968,84 @@ def run(args):
     all_layers = list(range(n_layer))
     halves = shared_main_card(main_cards[0]) if len(main_cards) == 1 else None
 
-    def card_loads(layout, nets):
+    def card_loads(layout, nets, info):
         """ms per decode step on each physical card: its stages add up, a remote machine's round trip counts on it"""
         loads = {}
-        for c, a, b in layout:
+        for (c, a, b), inf in zip(layout, info):
             key = (c.machine, c.name)
-            t = c.stage_ms(args) + sum(c.cost(kinds[il], args)[0] for il in all_layers[all_layers.index(a):all_layers.index(b) + 1])
-            loads[key] = loads.get(key, 0.0) + t
+            loads[key] = loads.get(key, 0.0) + inf["ms"]
         for m, ms in nets.items():
             for key in loads:
                 if key[0] == m:
                     loads[key] += ms / max(1, sum(1 for k in loads if k[0] == m))
         return loads
 
-    def score(total, layout, nets):
-        return max(card_loads(layout, nets).values()) if args.objective == "balance" else total
+    def score(total, layout, nets, info):
+        return max(card_loads(layout, nets, info).values()) if args.objective == "balance" else total
 
-    def prompt_read(layout):
+    def prompt_read(layout, info):
         """predicted prompt reading (tokens/s, slowest card) for a prompt that fills the cache to --at: prompt chunks
         go through every card at once, so the card with the most chunk time sets the pace, taken at half the fill (the
         attention part grows with it). The MTP layer reads the prompt too, on the last card. None: no chunk timings"""
         per, n_pp = {}, None
-        for i, (c, a, b) in enumerate(layout):
-            t = 0.0
-            for il in all_layers[all_layers.index(a):all_layers.index(b) + 1]:
-                ms = layer_cost(c.rep, c.dev, kinds[il], args.at // 2, "ms_pp")
-                mg = layer_cost(c.rep, c.dev, kinds[il], args.at // 2, "ms_pp_gemm")
-                if ms is not None and mg is not None and mg >= 0:
-                    ms = min(ms, mg)  # the faster of the two attention paths the probe timed
-                if ms is None:
+        at0 = args.at
+        args.at = at0 // 2
+        try:
+            for i, ((c, a, b), inf) in enumerate(zip(layout, info)):
+                t = sum(x * (c.hyb_delta(kd, args, "ms_pp") or 0.0) for kd, x in inf["hyb"].items())
+                r = chunk_time(i, c, a, b, layout)
+                if r is None:
                     return None
-                t += ms
-            if i == len(layout) - 1 and args.draft > 0:
-                full = [k for k in set(kinds.values()) if not k & 1]
-                t += layer_cost(c.rep, c.dev, full[0], args.at // 2, "ms_pp") or 0.0 if full else 0.0
-            key = (c.machine, c.name, c.dev)
-            per[key] = per.get(key, 0.0) + t
-            for cc in c.rep["costs"]:
-                for pt in cc["points"]:
-                    n_pp = n_pp or pt.get("pp_n")
+                t += r
+                key = (c.machine, c.name, c.dev)
+                per[key] = per.get(key, 0.0) + t
+                for cc in c.rep["costs"]:
+                    for pt in cc["points"]:
+                        n_pp = n_pp or pt.get("pp_n")
+        finally:
+            args.at = at0
         if not per or not n_pp:
             return None
         key, ms = max(per.items(), key=lambda kv: kv[1])
         return 1000.0 * n_pp / ms, key
 
+    def chunk_time(i, c, a, b, layout):
+        """ms of one prompt chunk through layers a..b on card c, the faster attention path where both were timed"""
+        t = 0.0
+        for il in all_layers[all_layers.index(a):all_layers.index(b) + 1]:
+            ms = layer_cost(c.rep, c.dev, kinds[il], args.at, "ms_pp")
+            mg = layer_cost(c.rep, c.dev, kinds[il], args.at, "ms_pp_gemm")
+            if ms is not None and mg is not None and mg >= 0:
+                ms = min(ms, mg)  # the faster of the two attention paths the probe timed
+            if ms is None:
+                return None
+            t += ms
+        if i == len(layout) - 1 and args.draft > 0:
+            full = [k for k in set(kinds.values()) if not k & 1]
+            t += layer_cost(c.rep, c.dev, full[0], args.at, "ms_pp") or 0.0 if full else 0.0
+        return t
+
     def evaluate(machines, card_orders, order, cut):
-        """the plan for one order of the cards, or None; no machines: the main machine alone"""
+        """the plan for one order of the cards, or None; no machines: the main machine alone. Each machine's CPU, when
+        it can hold layers, goes before its cards: llama.cpp keeps a machine's CPU layers first"""
+        def with_cpu(m, cs):
+            return ([cpus[m]] if cpus[m] else []) + list(cs)
         if not machines:
-            r = assign(list(order), all_layers, kinds, wbytes, args, head_bytes)
-            return (score(r[0], r[1], {}), r[1], []) if r else None
+            r = assign(with_cpu(0, order), all_layers, kinds, wbytes, args, head_bytes)
+            return finish(r, {}, [])
         nm = len(machines)
-        middle = [c for co in card_orders for c in co]
-        cards = list(order[:cut]) + middle + list(order[cut:])
-        # the first and last cards are main-machine cards and must hold layers: the main machine
-        # takes the tokens and makes the logits (every order and cut is tried, so nothing is lost)
-        must = {0, len(cards) - 1} | (set(range(cut, cut + len(middle))) if args.use_all else set())
+        first = with_cpu(0, order[:cut])
+        groups = [with_cpu(m + 1, co) for m, co in zip(machines, card_orders)]
+        cards = first + [c for g in groups for c in g] + list(order[cut:])
+        # the last card is a main-machine card and must hold layers: the main machine makes the logits (the first
+        # stage must be the main machine's too, checked below; every order and cut is tried, so nothing is lost)
+        must = {len(cards) - 1}
+        if args.use_all:
+            must |= {i for i, c in enumerate(cards) if c.machine > 0 and c.dev >= 0}
         r = assign(cards, all_layers, kinds, wbytes, args, head_bytes, must)
         if not r:
             return None
-        ms, layout = r
+        ms, layout, info = r
         if layout[0][0].machine != 0 or layout[-1][0].machine != 0:
             return None  # the first and last stages take the tokens and make the logits: main machine only
         used = [m for m in machines if any(c.machine == m + 1 for c, _, _ in layout)]
@@ -905,7 +1058,19 @@ def run(args):
         if split_ok is not None and any(x not in split_ok for _, a, b in spans for x in (a, b)):
             return None  # the probe found the model cannot be split at one of these boundaries
         nets = {m + 1: (args.net_ms if net is None else net[m]) for m in machines}
-        return (score(ms + sum(nets.values()), layout, nets), layout, spans)
+        return finish(r, nets, spans)
+
+    def finish(r, nets, spans):
+        """score a layout; None when a machine's RAM cannot hold its share (unless --allow-storage is in force: then
+        that machine maps the model and reads those weights from storage)"""
+        if not r:
+            return None
+        ms, layout, info = r
+        use = ram_use(layout, info, rep_of, kinds, wbytes, args)
+        over = {m: u for m, u in use.items() if u > ram_budget(rep_of[m], args, m) and rep_of[m].get("host", {}).get("ram_free")}
+        if over and not args.storage:
+            return None
+        return (score(ms + sum(nets.values()), layout, nets, info), layout, spans, info, use, over)
 
     # one machine: every order of the main cards. Then the main machine around one or more remote machines (each a
     # middle stage): every subset and order of the remote machines, every order of each machine's cards, every cut of
@@ -918,27 +1083,33 @@ def run(args):
     else:
         r_counts = [n_orders(rc) for rc in remote_cards]
     total = n_main + n_cuts * n_machine_orders(r_counts)
-    if total <= args.max_orders:
-        plans = exhaustive(evaluate, main_cards, remote_cards, halves, args)
-    else:
-        plans, tried = local_search(evaluate, main_cards, remote_cards, halves, args)
-        print(f"{total} card orders is more than --max-orders {args.max_orders}: tried {tried} with a local search from "
-              f"the fastest-first order, so a better layout may exist (raise --max-orders to try them all)\n")
-    if args.use_all:
-        plans = [p for p in plans if len(p[2]) == len(remote_cards)]
+    def search(note=False):
+        if total <= args.max_orders:
+            found = exhaustive(evaluate, main_cards, remote_cards, halves, args)
+        else:
+            found, tried = local_search(evaluate, main_cards, remote_cards, halves, args)
+            if note:
+                print(f"{total} card orders is more than --max-orders {args.max_orders}: tried {tried} with a local search from "
+                      f"the fastest-first order, so a better layout may exist (raise --max-orders to try them all)\n")
+        if args.use_all:
+            found = [p for p in found if len(p[2]) == len(remote_cards)]
+        return found
+
+    args.storage = False
+    plans = search(note=True)
     bpe = CACHE_BPE.get(main_rep.get("cache_type_k", "f16"), 2.0)
     if not plans and args.draft > 0 and bpe < 2.0 and not getattr(args, "mtp_f16", False):
         # nothing fits: the MTP draft layer's cache in f16 takes less on the last card at its peak (no f16 copy)
         args.mtp_f16 = True
         head_bytes = head_cost(main_rep, True, out_rows=max(args.draft, 16) + 1, mtp_f16=True)
-        if total <= args.max_orders:
-            plans = exhaustive(evaluate, main_cards, remote_cards, halves, args)
-        else:
-            plans, tried = local_search(evaluate, main_cards, remote_cards, halves, args)
-        if args.use_all:
-            plans = [p for p in plans if len(p[2]) == len(remote_cards)]
+        plans = search()
         if plans:
             print("the layouts fit only with the MTP draft layer's cache in f16: --cascade-mtp-cache f16\n")
+    if not plans and any(r.get("host", {}).get("ram_free") for r in rep_of):
+        # the last resort: a machine whose share does not fit its RAM maps the model and reads those weights from
+        # storage as they are used. The planner has no timing for that: it can be many times slower
+        args.storage = True
+        plans = search()
     if not plans:
         raise PlanError("no layout fits: lower --ctx-size, use a smaller cache type, or add a machine")
     plans.sort(key=lambda p: p[0])
@@ -952,7 +1123,7 @@ def run(args):
     plans = uniq
     # among layouts within DRAFT_MARGIN of the fastest decode, the one that reads prompts fastest (a card weak at
     # attention, like a P100, holding the last layers can make a long prompt read many times slower for a few % decode)
-    reads = [prompt_read(p[1]) for p in plans]
+    reads = [prompt_read(p[1], p[3]) for p in plans]
     if reads[0] is not None:
         near = [i for i, p in enumerate(plans) if p[0] <= plans[0][0] * DRAFT_MARGIN and reads[i] is not None]
         best = max(near, key=lambda i: reads[i][0])
@@ -961,7 +1132,7 @@ def run(args):
                   f"{reads[best][0] / reads[0][0]:.1f}x faster\n")
             plans.insert(0, plans.pop(best))
             reads.insert(0, reads.pop(best))
-    ms, layout, split = plans[0]
+    ms, layout, split, info, use, over = plans[0]
     args.best_ms = ms
     if getattr(args, "trial", False):
         return
@@ -970,7 +1141,7 @@ def run(args):
           f"{args.draft + 1 if args.draft else 1}-token steps")
     if args.objective == "balance":
         loads = card_loads(layout, {m + 1: (args.net_ms if net is None else net[m]) for m in range(len(remote_cards))
-                                    if any(c.machine == m + 1 for c, _, _ in layout)})
+                                    if any(c.machine == m + 1 for c, _, _ in layout)}, info)
         print(f"predicted busiest card per decode step, pipelined: {ms:.2f} ms; one step after another: "
               f"{sum(loads.values()):.2f} ms (best of {len(plans)} distinct layouts)\n")
     else:
@@ -979,8 +1150,29 @@ def run(args):
         r, key = reads[0]
         print(f"predicted prompt reading: ~{r:.0f} t/s averaged over a prompt filling {args.at} tokens; slowest card: "
               f"machine {key[0]} {key[1]}\n")
-    for card, a, b in layout:
-        print(f"  layers {a:3d}-{b:<3d} on machine {card.machine} {card.name:8s} {card.desc}")
+    hyb = hybrid_layers(layout, info, kinds)
+    for (card, a, b), inf in zip(layout, info):
+        nh = sum(inf["hyb"].values())
+        print(f"  layers {a:3d}-{b:<3d} on machine {card.machine} {card.name:8s} {card.desc}" +
+              (f", {nh} of them with their experts in RAM ({inf['ram'] / GB:.1f} GiB)" if nh else ""))
+    labels = ["main"] + [h for _, h in remotes]
+    for m in sorted(use):
+        bud = ram_budget(rep_of[m], args, m)
+        if rep_of[m].get("host", {}).get("ram_free"):
+            print(f"  RAM on machine {m} ({labels[m]}): {use[m] / GB:.1f} GiB of {bud / GB:.1f} GiB the plan may use"
+                  + (": does not fit, so it maps the model and reads the rest from storage as it runs (slow)" if m in over else ""))
+    if over:
+        print("\n  nothing fits in the cards and RAM of these machines: the layout above reads weights from storage while it "
+              "runs, which the planner cannot time. Add a machine or lower --ctx-size for a faster one.")
+
+    def ram_flags(m, own):
+        """machine m's flags for RAM: the experts it keeps there, and the tables its layers do not read left unread"""
+        out = []
+        if hyb.get(m):
+            out += ["-ot", f"^blk\\.({ranges_re(hyb[m])}){EXPS_RE}=CPU"]
+        skip = [re.escape(t["name"]) for t in rep_of[m].get("inputs", [])
+                if t.get("host") and t["used_by"] and not (own & set(t["used_by"]))]
+        return out, skip
 
     def gpu_layers(m):
         return ",".join(f"{c.name}={a}-{b}" for c, a, b in layout if c.machine == m)
@@ -995,12 +1187,14 @@ def run(args):
         return args.bin or str(r.get("bin") or "llama-cascade-server").removesuffix(" (deleted)")
 
     main_cmd = [binary(main_rep)] + machine_args(main_rep, fallback(main_rep))
-    main_names = {c.name for c, _, _ in layout if c.machine == 0}
+    main_names = {c.name for c, _, _ in layout if c.machine == 0 and c.dev >= 0}
     main_layers = gpu_layers(0)
-    if len(main_names) == 1 and sum(1 for c, _, _ in layout if c.machine == 0) > 1:
+    if len(main_names) == 1 and sum(1 for c, _, _ in layout if c.machine == 0 and c.dev >= 0) > 1:
         # one card holds the first and the last layers: a card is listed once, so it gets the whole range; the
         # --cascade-skip-tensors and -ot CPU rules below come first and keep the remote layers off it
-        main_layers = f"{next(iter(main_names))}=0-{n_layer - 1}"
+        cpu = [f"CPU={a}-{b}" for c, a, b in layout if c.machine == 0 and c.dev < 0]
+        first = max([b + 1 for c, a, b in layout if c.machine == 0 and c.dev < 0] or [0])
+        main_layers = ",".join(cpu + [f"{next(iter(main_names))}={first}-{n_layer - 1}"])
 
     def gpu_layers_main():
         return ["--cascade-gpu-layers", main_layers]
@@ -1008,30 +1202,35 @@ def run(args):
     stage_base = {}
     main_name = "main.cmd" if is_windows(main_rep) else "main.sh"
     if not split:
-        print(f"  main:   --cascade-gpu-layers {main_layers}")
-        scripts[main_name] = (machine_env(main_rep), main_cmd + gpu_layers_main())
+        ram_ot, _ = ram_flags(0, set(all_layers))
+        print(f"  main:   --cascade-gpu-layers {main_layers} {' '.join(shlex.quote(x) for x in ram_ot)}")
+        scripts[main_name] = (machine_env(main_rep), main_cmd + gpu_layers_main() + ram_ot)
     else:
         bounds = sorted({x for _, a, b in split for x in (a, b)})
         stage_of = {}  # remote machine -> stage index in the engine's split
         for m, a, b in split:
             stage_of[m] = bounds.index(a) + 1
         remote_set = set(il for _, a, b in split for il in range(a, b))
+        ram_ot, ram_skip = ram_flags(0, set(all_layers) - remote_set)
+        main_skip = "|".join([f"^blk\\.({ranges_re(remote_set)})\\."] + [f"^{x}" for x in ram_skip])
         print(f"  main:   --cascade-split {','.join(map(str, bounds))} "
               f"--cascade-remote {','.join(f'{stage_of[m]}={remotes[m][1]}' for m, _, _ in split)} \\")
         print(f"          --cascade-gpu-layers {main_layers} \\")
-        print(f"          --cascade-skip-tensors '^blk\\.({ranges_re(remote_set)})\\.' -ot '^blk\\.({ranges_re(remote_set)})\\.=CPU'")
+        print(f"          --cascade-skip-tensors '{main_skip}' -ot '^blk\\.({ranges_re(remote_set)})\\.=CPU' {' '.join(shlex.quote(x) for x in ram_ot)}")
         scripts[main_name] = (machine_env(main_rep), main_cmd + [
             "--cascade-split", ",".join(map(str, bounds)),
             "--cascade-remote", ",".join(f"{stage_of[m]}={remotes[m][1]}" for m, _, _ in split)] + gpu_layers_main() + [
-            "--cascade-skip-tensors", f"^blk\\.({ranges_re(remote_set)})\\.",
-            "-ot", f"^blk\\.({ranges_re(remote_set)})\\.=CPU"])
+            "--cascade-skip-tensors", main_skip,
+            "-ot", f"^blk\\.({ranges_re(remote_set)})\\.=CPU"] + ram_ot)
         for m, a, b in split:
             host = remotes[m][1]
             rest = set(range(n_layer + 1)) - set(range(a, b))  # +1: the MTP block sits past the last layer
+            s_ot, s_skip = ram_flags(m + 1, set(range(a, b)))
+            st_skip = "|".join([f"^blk\\.({ranges_re(rest)})\\.", "^output\\."] + [f"^{x}" for x in s_skip])
             print(f"  stage on {host}: --cascade-stage-layers {a},{b} --cascade-stage-listen 0.0.0.0:{host.rpartition(':')[2]} "
                   f"--cascade-gpu-layers {gpu_layers(m + 1)} \\")
-            print(f"          --cascade-skip-tensors '^blk\\.({ranges_re(rest)})\\.|^output\\.' "
-                  f"-ot '^blk\\.({ranges_re(rest)})\\.=CPU' -ot '^output\\.=CPU'")
+            print(f"          --cascade-skip-tensors '{st_skip}' "
+                  f"-ot '^blk\\.({ranges_re(rest)})\\.=CPU' -ot '^output\\.=CPU' {' '.join(shlex.quote(x) for x in s_ot)}")
             r = remotes[m][0]
             ext = ".cmd" if is_windows(r) else ".sh"
             stage_base[host] = 2 + len(machine_args(r, fallback(r)))
@@ -1039,8 +1238,8 @@ def run(args):
                 "--cascade-stage-layers", f"{a},{b}",
                 "--cascade-stage-listen", f"0.0.0.0:{host.rpartition(':')[2]}",
                 "--cascade-gpu-layers", gpu_layers(m + 1),
-                "--cascade-skip-tensors", f"^blk\\.({ranges_re(rest)})\\.|^output\\.",
-                "-ot", f"^blk\\.({ranges_re(rest)})\\.=CPU", "-ot", "^output\\.=CPU"])
+                "--cascade-skip-tensors", st_skip,
+                "-ot", f"^blk\\.({ranges_re(rest)})\\.=CPU", "-ot", "^output\\.=CPU"] + s_ot)
     k, rows, measured = pick_draft_vocab(main_rep, ms, args.draft, args.accept)
     if rows:
         v = main_rep["vocab"]
@@ -1061,8 +1260,6 @@ def run(args):
             desc = "one machine" if not p[2] else ", ".join(f"remote {remotes[m][1]} layers {a}-{b - 1}" for m, a, b in p[2])
             print(f"  {p[0]:.2f} ms  {desc}: " + ", ".join(f"m{c.machine}:{c.name}={a}-{b}" for c, a, b in p[1]))
     if args.scripts:
-        import os
-        import shlex
         os.makedirs(args.scripts, exist_ok=True)
         for name, (env, cmd) in scripts.items():
             path = os.path.join(args.scripts, name)
@@ -1092,6 +1289,8 @@ def run(args):
             stages.append({"host": host, "layers": [a, b], "args": cmd[stage_base[host]:]})
         out.write(json.dumps({"ms": ms, "at": args.at, "split": split,
                               "layout": [[c.machine, c.name, a, b] for c, a, b in layout],
+                              "experts_in_ram": {str(m): v for m, v in hyb.items()},
+                              "ram_bytes": {str(m): int(u) for m, u in use.items()}, "reads_from_storage": sorted(over),
                               "main": {"args": scripts[main_name][1][len(main_cmd):]}, "stages": stages}) + "\n")
 
 

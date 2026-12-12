@@ -35,7 +35,7 @@ static const cascade_flag cascade_flags[] = {
     { "--cascade-remote",          "CASCADE_REMOTE",           'v', "I=HOST:PORT,...  stages run by llama-cascade-stage on other machines" },
     { "--cascade-remote-wait",     "CASCADE_REMOTE_WAIT",      'v', "SEC  how long to wait for remote stages to come up (default 900)" },
     { "--cascade-ts",              "CASCADE_TS",               'v', "A,B,C  tensor split when --tensor-split is not given (no default: without a layout flag llama.cpp splits)" },
-    { "--cascade-gpu-layers",      nullptr,                    'v', "DEV=A-B,...  layers per card: writes the matching -ot and --tensor-split (cascade-plan.py picks it from measured cards)" },
+    { "--cascade-gpu-layers",      nullptr,                    'v', "DEV=A-B,...  layers per card, a first CPU=A-B in RAM: writes the matching -ot, -ngl and --tensor-split (cascade-plan.py picks it from measured cards)" },
     { "--cascade-skip-tensors",    "CASCADE_SKIP_TENSORS",     'v', "REGEX  host tensors left unread (layers another machine runs)" },
     { "--cascade-net-f16",         "CASCADE_NET_F16",          'b', "on|off  send stream rows as f16: half the bytes, not bit-exact (default on)" },
     { "--cascade-spec-stream",     "CASCADE_SPEC_STREAM",      'v', "auto|on|off  pipelined drafts stream to a lone remote stage without waiting for each reply; auto: when its measured round trip is at least CASCADE_SPEC_STREAM_MS (0.25 ms); chains always stream (default auto)" },
@@ -155,6 +155,11 @@ static inline bool cascade_gpu_layers(const std::string & spec, const std::strin
         const std::string item = spec.substr(pos, end - pos);
         int dev, a, b;
         char name[32] = {0};
+        if (rs.empty() && sscanf(item.c_str(), "CPU=%d-%d", &a, &b) == 2 && a <= b && a >= 0) {
+            rs.push_back({ "CPU", a, b }); // layers in RAM: only the first range, as llama.cpp keeps the CPU layers first
+            pos = end + 1;
+            continue;
+        }
         if (sscanf(item.c_str(), "%31[A-Za-z]%d=%d-%d", name, &dev, &a, &b) != 4 || a > b || a < 0) {
             fprintf(stderr, "error: --cascade-gpu-layers: '%s' is not DEVICE=A-B (a device name as --list-devices shows it)\n", item.c_str());
             return false;
@@ -174,9 +179,26 @@ static inline bool cascade_gpu_layers(const std::string & spec, const std::strin
             }
         }
     }
+    if (rs.back().dev == "CPU" && rs.size() == 1) {
+        fprintf(stderr, "error: --cascade-gpu-layers: CPU=A-B needs a card after it\n");
+        return false;
+    }
     if (rs.back().b >= n_block) {
         fprintf(stderr, "error: --cascade-gpu-layers: the model has layers 0-%d\n", n_block - 1);
         return false;
+    }
+    int cpu_last = -1; // layers 0..cpu_last on the CPU (those before the CPU range are another machine's)
+    if (rs.front().dev == "CPU") {
+        cpu_last = rs.front().b;
+        out.push_back("-ot");
+        std::string re = "blk\\.(";
+        for (int il = rs.front().a; il <= rs.front().b; ++il) {
+            re += (il > rs.front().a ? "|" : "") + std::to_string(il);
+        }
+        out.push_back(re + ")\\.=CPU");
+        out.push_back("-ngl");
+        out.push_back(std::to_string(n_block - cpu_last));
+        rs.erase(rs.begin());
     }
     // llama.cpp hands out layers in --device order: the listed cards in layer order, then the other cards of the
     // given --device list with no layers
@@ -196,7 +218,7 @@ static inline bool cascade_gpu_layers(const std::string & spec, const std::strin
     // llama.cpp gives card d the layers below its cumulative split share of n_block + 1 (the output head counts as
     // one), so card counts summing to n_block + 1 place every boundary exactly; a gap goes to the next card
     std::vector<int> ts(order.size(), 0);
-    int prev = -1;
+    int prev = cpu_last;
     for (size_t i = 0; i < rs.size(); ++i) {
         const int last = i + 1 < rs.size() ? rs[i].b : n_block;
         ts[i] = last - prev;
@@ -222,7 +244,7 @@ static inline bool cascade_gpu_layers(const std::string & spec, const std::strin
     out.push_back(s);
     fprintf(stderr, "cascade: --cascade-gpu-layers -> --device %s --tensor-split %s", dl.c_str(), s.c_str());
     for (size_t i = 0; i + 1 < out.size(); i += 2) {
-        if (out[i] == "-ot") fprintf(stderr, " -ot %s", out[i + 1].c_str());
+        if (out[i] == "-ot" || out[i] == "-ngl") fprintf(stderr, " %s %s", out[i].c_str(), out[i + 1].c_str());
     }
     fprintf(stderr, "\n");
     return true;

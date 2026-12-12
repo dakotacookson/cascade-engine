@@ -111,8 +111,8 @@ static size_t cascade_host_weight_bytes(const common_params & params, int * n_la
             }
             bool host = name == "token_embd.weight";
             int il = -1;
-            if (params.n_gpu_layers >= 0 && params.n_gpu_layers < nl && sscanf(name.c_str(), "blk.%d.", &il) == 1) {
-                host = host || il < nl - params.n_gpu_layers; // llama.cpp keeps the first layers on the CPU
+            if (params.n_gpu_layers >= 0 && params.n_gpu_layers <= nl && sscanf(name.c_str(), "blk.%d.", &il) == 1) {
+                host = host || il < nl + 1 - params.n_gpu_layers; // llama.cpp keeps the first layers on the CPU (-ngl counts the output head)
             }
             for (const auto & r : cpu) {
                 host = host || std::regex_search(name, r);

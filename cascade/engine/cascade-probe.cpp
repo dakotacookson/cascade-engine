@@ -18,7 +18,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <list>
 #include <map>
+#include <regex>
 #include <random>
 #include <string>
 #include <vector>
@@ -184,22 +186,69 @@ static std::string jstr(const std::string & s) {
     return o + "\"";
 }
 
-// weight bytes of every blk.N tensor, plus everything else under -1
-static std::map<int, size_t> layer_weight_bytes(const std::string & path) {
-    std::map<int, size_t> out;
-    gguf_context * g = gguf_init_from_file(path.c_str(), { /*no_alloc*/ true, /*ctx*/ nullptr });
-    if (!g) {
-        return out;
-    }
-    for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
-        const char * name = gguf_get_tensor_name(g, i);
-        int il = -1;
-        if (sscanf(name, "blk.%d.", &il) != 1) {
-            il = strncmp(name, "output", 6) == 0 ? -2 : -1; // -2: output norm and head, -1: embeddings and the rest
+// name and bytes of every tensor of the model, its split files included; *ple gets the layers that read the per-layer
+// token table, when the file names them
+static std::vector<std::pair<std::string, size_t>> model_tensor_sizes(const std::string & path, std::vector<int> * ple = nullptr) {
+    std::vector<std::pair<std::string, size_t>> out;
+    std::vector<std::string> files = { path };
+    for (size_t i = 0; i < files.size(); ++i) {
+        gguf_context * g = gguf_init_from_file(files[i].c_str(), { /*no_alloc*/ true, /*ctx*/ nullptr });
+        if (!g) {
+            break;
         }
-        out[il] += gguf_get_tensor_size(g, i);
+        if (i == 0) {
+            const int64_t k = gguf_find_key(g, "split.count");
+            const int n = k >= 0 ? (int) gguf_get_val_u16(g, k) : 1;
+            char prefix[4096];
+            if (n > 1 && llama_split_prefix(prefix, sizeof(prefix), path.c_str(), 0, n) > 0) {
+                for (int sp = 1; sp < n; ++sp) {
+                    char sp_path[4096];
+                    llama_split_path(sp_path, sizeof(sp_path), prefix, sp, n);
+                    files.push_back(sp_path);
+                }
+            }
+            const int64_t ka = gguf_find_key(g, "general.architecture");
+            const int64_t kp = ka >= 0 ? gguf_find_key(g, (std::string(gguf_get_val_str(g, ka)) + ".ple.layers").c_str()) : -1;
+            if (ple && kp >= 0 && gguf_get_kv_type(g, kp) == GGUF_TYPE_ARRAY) {
+                const auto t = gguf_get_arr_type(g, kp);
+                for (size_t j = 0; j < gguf_get_arr_n(g, kp); ++j) {
+                    if (t == GGUF_TYPE_UINT32 || t == GGUF_TYPE_INT32) {
+                        ple->push_back(((const int32_t *) gguf_get_arr_data(g, kp))[j]);
+                    }
+                }
+            }
+        }
+        for (int64_t t = 0; t < gguf_get_n_tensors(g); ++t) {
+            out.emplace_back(gguf_get_tensor_name(g, t), gguf_get_tensor_size(g, t));
+        }
+        gguf_free(g);
     }
-    gguf_free(g);
+    return out;
+}
+
+// weight bytes of every blk.N tensor, plus everything else under -1 (output head under -2)
+static std::map<int, size_t> layer_weight_bytes(const std::vector<std::pair<std::string, size_t>> & ts) {
+    std::map<int, size_t> out;
+    for (const auto & t : ts) {
+        int il = -1;
+        if (sscanf(t.first.c_str(), "blk.%d.", &il) != 1) {
+            il = strncmp(t.first.c_str(), "output", 6) == 0 ? -2 : -1; // -2: output norm and head, -1: embeddings and the rest
+        }
+        out[il] += t.second;
+    }
+    return out;
+}
+
+// bytes of each layer's expert tensors: what a MoE layer can keep in RAM while the rest of it stays on a card
+static std::map<int, size_t> layer_expert_bytes(const std::vector<std::pair<std::string, size_t>> & ts) {
+    static const std::regex re(LLM_FFN_EXPS_REGEX);
+    std::map<int, size_t> out;
+    for (const auto & t : ts) {
+        int il = -1;
+        if (sscanf(t.first.c_str(), "blk.%d.", &il) == 1 && std::regex_search(t.first, re)) {
+            out[il] += t.second;
+        }
+    }
     return out;
 }
 
@@ -469,14 +518,135 @@ int cascade_probe_main(int argc, char ** argv) {
             idle_used[ggml_backend_dev_name(d)] = t > f ? t - f : 0;
         }
     }
-    // a model too big for this machine's cards as asked is loaded again with fewer layers on the cards, an eighth of
-    // them fewer each time, the rest on the CPU (llama.cpp's fit does not run when -ot placements are given). The
-    // cards' timings and memory are what the planner reads, and a stage machine only ever holds the layers that fit.
-    auto runs = [&](llama_model * m) {
+    // What the probe loads. The planner, not the probe, decides where each layer runs: it reads every machine's report
+    // and pools their cards and RAM. So the probe loads only what it times: as many of the last layers as fit the
+    // cards, with one layer of each MoE kind keeping its experts in RAM (how the planner fits a MoE model on short
+    // cards), and right below them the fewest layers that hold every kind, in RAM, for the CPU's timings. Layers below
+    // those are left unread, and so are the embedding tables when layer 0 is not loaded.
+    const size_t ram_free = cascade_ram_available(); // before the probe takes any
+    std::vector<int> ple_layers;
+    const auto tsizes = model_tensor_sizes(params.model.path, &ple_layers);
+    std::vector<int> kind_of; // from a load that reads no weights
+    {
+        llama_model_params mp = common_model_params_to_llama(params);
+        mp.no_alloc  = true;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE;
+        llama_model * m = common_model_load(params.model.get_paths(), mp);
+        if (!m) {
+            LOG_ERR("cascade-probe: cannot read the model\n");
+            return 1;
+        }
+        for (int il = 0; il < llama_model_n_layer(m); ++il) {
+            kind_of.push_back(llama_cascade_layer_kind(m, il));
+        }
+        llama_model_free(m);
+    }
+    const int nl = (int) kind_of.size();
+    const std::set<int> all_kinds(kind_of.begin(), kind_of.end());
+    std::vector<llama_model_tensor_buft_override> user_ot;
+    for (const auto & o : params.tensor_buft_overrides) {
+        if (o.pattern) {
+            user_ot.push_back(o);
+        }
+    }
+    static std::list<std::string> ot_pats; // override patterns live as long as the model
+    struct placement {
+        int g0 = 0; // first layer on the cards
+        int b0 = 0; // first layer loaded: b0..g0-1 in RAM
+        std::vector<int> hyb; // layers with their experts in RAM
+    };
+    int c0 = 0; // the fewest first layers that hold every kind: the RAM layers when everything else fits the cards
+    for (std::set<int> seen; c0 < nl && seen.size() < all_kinds.size(); ++c0) {
+        seen.insert(kind_of[c0]);
+    }
+    if (c0 >= nl) {
+        c0 = 0; // every kind only once: no layer to spare for the CPU
+    }
+    auto place = [&](int G) {
+        placement pl;
+        pl.g0 = nl - G;
+        std::set<int> seen;
+        for (pl.b0 = pl.g0; pl.b0 > 0 && seen.size() < all_kinds.size(); --pl.b0) {
+            seen.insert(kind_of[pl.b0 - 1]);
+        }
+        if (pl.g0 <= c0) {
+            pl.b0 = 0; // the rest fits the cards: load the whole model, the first layers in RAM
+        }
+        std::set<int> done;
+        // not the last layer: it hands nothing on to a next stage, so it times faster than the layers it stands for
+        for (int il = nl - 2; il >= pl.g0; --il) {
+            if ((kind_of[il] & 2) && done.insert(kind_of[il]).second) {
+                pl.hyb.push_back(il);
+            }
+        }
+        return pl;
+    };
+    auto apply = [&](common_params & p, const placement & pl) {
+        p.tensor_buft_overrides.clear();
+        for (int il : pl.hyb) {
+            ot_pats.push_back("^blk\\." + std::to_string(il) + LLM_FFN_EXPS_REGEX);
+            p.tensor_buft_overrides.push_back({ ot_pats.back().c_str(), ggml_backend_cpu_buffer_type() });
+        }
+        p.tensor_buft_overrides.insert(p.tensor_buft_overrides.end(), user_ot.begin(), user_ot.end());
+        while (p.tensor_buft_overrides.size() < llama_max_tensor_buft_overrides()) {
+            p.tensor_buft_overrides.push_back({ nullptr, nullptr });
+        }
+        p.fit_params   = false;
+        p.n_gpu_layers = nl - pl.g0 + 1; // the layers from g0 and the output head
+        if (pl.b0 > 0) {
+            std::string re = "^blk\\.(";
+            for (int il = 0; il < pl.b0; ++il) {
+                re += (il ? "|" : "") + std::to_string(il);
+            }
+            cascade_setenv("CASCADE_SKIP_TENSORS", (re + ")\\.|^[a-z_]*embd").c_str());
+        } else {
+            cascade_unsetenv("CASCADE_SKIP_TENSORS");
+        }
+    };
+    // the most layers on the cards, without reading any weights: a failed real load of a big model on a network share
+    // reads all of it before it fails. Each card keeps room for the one-layer contexts the timings make.
+    auto fits = [&](int G) {
+        common_params p = params;
+        apply(p, place(G));
+        llama_model_params   mp = common_model_params_to_llama(p);
+        llama_context_params xp = common_context_params_to_llama(p);
+        xp.n_ctx     = 512;
+        xp.n_seq_max = 1;
+        xp.n_rs_seq  = 2;
+        std::vector<ggml_backend_dev_t> devs;
+        uint32_t a = 0, b = 0, c = 0, d = 0;
+        try {
+            auto dm = common_get_device_memory_data(p.model.get_paths(), &mp, &xp, devs, a, b, c, d, GGML_LOG_LEVEL_ERROR);
+            for (size_t i = 0; i + 1 < dm.size(); ++i) {
+                if (dm[i].model + dm[i].context + dm[i].compute + ((size_t) 3 << 29) > (size_t) dm[i].free) {
+                    return 0;
+                }
+            }
+            return 1;
+        } catch (...) {
+            return -1;
+        }
+    };
+    int G = nl - c0;
+    if (fits(G) == 0) {
+        int lo = 0, hi = G;
+        while (hi - lo > 1) {
+            const int mid = (lo + hi)/2;
+            const int r = fits(mid);
+            if (r < 0) {
+                break;
+            }
+            (r ? lo : hi) = mid;
+        }
+        G = std::max(lo, 1);
+    }
+    auto runs = [&](llama_model * m, int b0) {
         llama_context_params c = common_context_params_to_llama(params);
         c.n_ctx = 512;
         c.n_seq_max = 1;
         c.n_rs_seq = 2;
+        c.cascade_il_begin = b0;
+        c.cascade_out_topk = 0;
         llama_context * x = llama_init_from_model(m, c);
         if (!x) {
             return false;
@@ -485,91 +655,39 @@ int cascade_probe_main(int argc, char ** argv) {
         const llama_token t = llama_vocab_bos(v) >= 0 ? llama_vocab_bos(v) : 0;
         common_batch b1(x);
         b1.add(t, 0, 0, true);
+        std::vector<float> h(llama_cascade_n_hc(m), 0.01f);
+        if (b0 > 0) {
+            llama_cascade_set_hc(x, h.data(), 1);
+        }
         const bool ok = llama_process(x, LLAMA_PROCESS_TYPE_DECODE, b1.get()) == 0;
         llama_free(x);
         return ok;
     };
     common_init_result_ptr ir;
     llama_model * model = nullptr;
-    int refit = 0; // layers on the cards when the probe had to cut them, 0 when it ran as asked
-    // size the layers on the cards without reading any weights first: a failed real load of a big model on a network
-    // share reads all of it before it fails. The real loads below stay as the fallback.
-    {
-        const size_t spare = 512u << 20;
-        auto fits = [&](int ngl) {
-            common_params p = params;
-            p.n_gpu_layers = ngl;
-            llama_model_params   mp = common_model_params_to_llama(p);
-            llama_context_params cp = common_context_params_to_llama(p);
-            cp.n_ctx = 512;
-            cp.n_seq_max = 1;
-            cp.n_rs_seq = 2;
-            std::vector<ggml_backend_dev_t> devs;
-            uint32_t a = 0, b = 0, c = 0, d = 0;
-            try {
-                auto dm = common_get_device_memory_data(p.model.get_paths(), &mp, &cp, devs, a, b, c, d,
-                                                        GGML_LOG_LEVEL_ERROR);
-                for (size_t i = 0; i + 1 < dm.size(); ++i) {
-                    if (dm[i].model + dm[i].context + dm[i].compute + spare > (size_t) dm[i].free) {
-                        return 0;
-                    }
-                }
-                return 1;
-            } catch (...) {
-                return -1; // the dry run itself failed: leave it to the real loads
-            }
-        };
-        int nl = 0;
-        cascade_host_weight_bytes(params, &nl);
-        const int want = params.n_gpu_layers >= 0 && params.n_gpu_layers <= nl ? params.n_gpu_layers : nl;
-        if (nl > 0 && fits(want) == 0) {
-            int lo = 0, hi = want; // fits(lo) assumed, fits(hi) not
-            while (hi - lo > 1) {
-                const int mid = (lo + hi)/2;
-                const int r = fits(mid);
-                if (r < 0) {
-                    lo = 0;
-                    break;
-                }
-                (r ? lo : hi) = mid;
-            }
-            if (lo > 0) {
-                LOG_WRN("cascade-probe: the model does not fit this machine's cards as asked: %d of its %d layers on "
-                        "the cards, the rest on the CPU\n", lo, nl);
-                params.fit_params = false;
-                params.n_gpu_layers = lo;
-                refit = lo;
-                cascade_network_load(params);
-            }
-        }
-    }
+    placement pl;
     for (;;) {
+        pl = place(G);
+        apply(params, pl);
+        cascade_network_load(params); // the weights kept in RAM decide between reading and mapping
+        LOG_INF("cascade-probe: loading layers %d-%d on the cards (%zu of them with their experts in RAM), %d-%d in RAM%s\n",
+                pl.g0, nl - 1, pl.hyb.size(), pl.b0, pl.g0 - 1, pl.b0 > 0 ? ", the layers before them left unread" : "");
         ir = common_init_from_params(params, /*model_only*/ true);
         model = ir ? ir->model() : nullptr;
-        if (model && runs(model)) {
+        if (model && runs(model, pl.b0)) {
             break;
         }
-        int nl = 0;
-        if (model) {
-            nl = llama_model_n_layer(model);
-        } else {
-            cascade_host_weight_bytes(params, &nl); // did not even load: the layer count from the file
-        }
-        int ngl = params.n_gpu_layers >= 0 && params.n_gpu_layers <= nl ? params.n_gpu_layers : nl;
-        ngl -= std::max(1, nl/8);
-        if (nl <= 0 || ngl < 1) {
-            LOG_ERR("cascade-probe: the model does not %s on this machine\n", model ? "run" : "load");
-            return 1;
-        }
-        LOG_WRN("cascade-probe: the model does not run on this machine's cards as asked: trying again with %d of its "
-                "%d layers on the cards, the rest on the CPU\n", ngl, nl);
         ir.reset();
         model = nullptr;
-        params.fit_params = false;
-        params.n_gpu_layers = ngl;
-        refit = ngl;
-        cascade_network_load(params); // the layers now on the CPU may not fit in RAM
+        if (G <= 1) {
+            LOG_ERR("cascade-probe: the model does not run on this machine\n");
+            return 1;
+        }
+        G = std::max(1, G - std::max(1, nl/8));
+        LOG_WRN("cascade-probe: that did not run: trying again with %d layers on the cards\n", G);
     }
+    const std::set<int> hyb_set(pl.hyb.begin(), pl.hyb.end());
+    const int b0 = pl.b0;
     const int n_layer = llama_model_n_layer(model);
     const int n_hc    = llama_cascade_n_hc(model);
     char arch[64] = {0};
@@ -585,11 +703,20 @@ int cascade_probe_main(int argc, char ** argv) {
         return 1;
     }
 
-    const auto wbytes = layer_weight_bytes(params.model.path);
+    const auto wbytes = layer_weight_bytes(tsizes);
+    const auto ebytes = layer_expert_bytes(tsizes);
 
     // which layer boundaries can be machine boundaries: run a short prompt through the whole model and through the
     // model split at each boundary; where the two agree, a stage can end there. Models without stage code of their
     // own are cut from their whole graph, and a model whose layers need more than the stream between them refuses.
+    // When only the last layers are loaded, the loaded part stands in for the whole model, from a made-up hidden state,
+    // and a boundary below it counts as one checked there between the same layer kinds.
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    std::vector<float> hc((size_t) n_hc * std::max(n_ubatch, 32));
+    for (auto & v : hc) {
+        v = nd(rng);
+    }
     std::string splits;
     std::vector<int> split_ok;
     {
@@ -648,7 +775,8 @@ int cascade_probe_main(int argc, char ** argv) {
         // on a live server (contexts read the setting when they are made)
         cascade_setenv("CASCADE_INPUT_POISON", "1");
         std::vector<float> full;
-        if (!probe_step("whole") || !run(0, -1, nullptr, nullptr, &full)) {
+        const float * h0 = b0 > 0 ? hc.data() : nullptr;
+        if (!probe_step("whole") || !run(b0, -1, h0, nullptr, &full)) {
             LOG_ERR("cascade-probe: the model does not run whole with these settings\n");
             return 1;
         }
@@ -664,10 +792,11 @@ int cascade_probe_main(int argc, char ** argv) {
             }
             return argmax(full) == argmax(l) && diff <= 0.01*scale;
         };
-        for (int k = 1; k < n_layer; ++k) {
+        std::map<int, bool> checked;
+        for (int k = b0 + 1; k < n_layer; ++k) {
             // a stage from layer k to the end, and a one-layer middle stage at k (both ends inside the model)
             std::vector<float> h, l, h2, l2;
-            const bool ran = probe_step("split " + std::to_string(k)) && run(0, k, nullptr, &h, nullptr) && run(k, -1, h.data(), nullptr, &l);
+            const bool ran = probe_step("split " + std::to_string(k)) && run(b0, k, h0, &h, nullptr) && run(k, -1, h.data(), nullptr, &l);
             double diff = -1.0;
             bool ok = ran && close(l, diff);
             if (ok && k + 1 < n_layer) {
@@ -680,13 +809,35 @@ int cascade_probe_main(int argc, char ** argv) {
                 }
                 diff = std::max(diff, diff2);
             }
-            if (ok) {
-                split_ok.push_back(k);
-            }
+            checked[k] = ok;
             splits += (splits.empty() ? "" : ", ") + std::string("{\"at\": ") + std::to_string(k) + ", \"ok\": " +
                       (ok ? "true" : "false") + ", \"max_diff\": " + std::to_string(diff) + "}";
             LOG_INF("cascade-probe: split before layer %d: %s (largest logit difference %.4f of %.2f)\n", k,
                     ok ? "ok" : (ran ? "outputs differ" : "cannot split here"), diff, scale);
+        }
+        // below the loaded layers: as a checked boundary between the same kinds (the layer before, the one at it and
+        // the one after, for the middle stage)
+        auto kind_at = [&](int il) { return il >= 0 && il < n_layer ? kind_of[il] : -1; };
+        for (int k = 1; k <= b0 && k < n_layer; ++k) {
+            bool ok = false, found = false;
+            for (const auto & c : checked) {
+                if (kind_at(c.first - 1) == kind_at(k - 1) && kind_at(c.first) == kind_at(k) && kind_at(c.first + 1) == kind_at(k + 1)) {
+                    found = true;
+                    ok = c.second;
+                    break;
+                }
+            }
+            checked[k] = ok;
+            splits += (splits.empty() ? "" : ", ") + std::string("{\"at\": ") + std::to_string(k) + ", \"ok\": " +
+                      (ok ? "true" : "false") + ", \"inferred\": true}";
+            if (!found) {
+                LOG_WRN("cascade-probe: split before layer %d: no loaded boundary between the same layer kinds, so not used\n", k);
+            }
+        }
+        for (const auto & c : checked) {
+            if (c.second) {
+                split_ok.push_back(c.first);
+            }
         }
         LOG_INF("cascade-probe: %zu of %d layer boundaries can be machine boundaries\n", split_ok.size(), n_layer - 1);
         g_step[0] = 0;
@@ -694,18 +845,23 @@ int cascade_probe_main(int argc, char ** argv) {
     }
 
     // one probe per (card, layer kind): the layers of that kind on that card, past layer 0 first; when one cannot run
-    // alone the next is tried, and a kind none of whose layers runs alone is estimated from the others below
+    // alone the next is tried, and a kind none of whose layers runs alone is estimated from the others below. The CPU
+    // is card -1; a layer with its experts in RAM is its own entry (kind + HYB).
+    const int HYB = 0x100;
     std::map<std::pair<int, int>, std::vector<int>> pick;
     for (int il = 1; il <= n_layer; ++il) {
         const int l = il % n_layer;
-        auto & v = pick[{ llama_cascade_layer_dev(model, l), llama_cascade_layer_kind(model, l) }];
+        if (l < b0) {
+            continue; // not loaded
+        }
+        auto & v = pick[{ llama_cascade_layer_dev(model, l), llama_cascade_layer_kind(model, l) | (hyb_set.count(l) ? HYB : 0) }];
         if (v.size() < 3) {
             v.push_back(l);
         }
     }
     struct unmeasured { int dev, kind; };
     std::vector<unmeasured> missing;
-    struct measured { int dev, kind, layer; size_t kv_bytes, compute_bytes; std::vector<int> pos; std::vector<double> ms1, ms3; bool mem_est = false; std::vector<double> ms_pp; std::vector<int> pp_n; std::vector<double> ms_pp_gemm; };
+    struct measured { int dev, kind, layer; size_t kv_bytes, compute_bytes; std::vector<int> pos; std::vector<double> ms1, ms3; bool mem_est = false; std::vector<double> ms_pp; std::vector<int> pp_n; std::vector<double> ms_pp_gemm; bool hybrid = false; };
     std::vector<measured> got;
 
     std::vector<int> fills;
@@ -716,16 +872,11 @@ int cascade_probe_main(int argc, char ** argv) {
     }
     fills.push_back(std::max(256, n_ctx - 256));
 
-    std::mt19937 rng(1234);
-    std::normal_distribution<float> nd(0.0f, 0.05f);
-    std::vector<float> hc((size_t) n_hc * n_ubatch);
-    for (auto & v : hc) {
-        v = nd(rng);
-    }
     const llama_token tok = 100;
 
     for (const auto & kv : pick) {
-      const int dev = kv.first.first, kind = kv.first.second;
+      const int dev = kv.first.first, kind = kv.first.second & ~HYB;
+      const bool hybrid = kv.first.second & HYB;
       bool done = false;
       for (const int il : kv.second) {
         if (done || !probe_step("time " + std::to_string(il))) {
@@ -748,7 +899,7 @@ int cascade_probe_main(int argc, char ** argv) {
         }
         size_t kv_bytes = 0, compute_bytes = 0;
         for (const auto & r : common_memory_breakdown_rows(ctx)) {
-            if (r.kind == common_memory_breakdown_row::DEVICE) {
+            if (r.kind == (dev < 0 ? common_memory_breakdown_row::HOST : common_memory_breakdown_row::DEVICE)) {
                 kv_bytes      += r.context;
                 compute_bytes += r.compute;
             }
@@ -770,8 +921,12 @@ int cascade_probe_main(int argc, char ** argv) {
             pos += n;
             return true;
         };
-        // recurrent layers cost the same at any fill: one point is enough
-        const std::vector<int> at = (kind & 1) ? std::vector<int>{ fills.front() } : fills;
+        // recurrent layers cost the same at any fill: one point is enough. The CPU is timed up to 32K tokens of cache
+        // (its attention is slow to fill further); the planner extends the line past it
+        std::vector<int> at = (kind & 1) ? std::vector<int>{ fills.front() } : fills;
+        if (dev < 0) {
+            at.erase(std::remove_if(at.begin() + 1, at.end(), [](int p) { return p > 32768; }), at.end());
+        }
         std::vector<probe_point> pts;
         const auto t0 = pclock::now();
         bool ok = true;
@@ -840,8 +995,8 @@ int cascade_probe_main(int argc, char ** argv) {
                     cascade_setenv("GGML_CUDA_FA_GEMM_DEVICES", "none");
                 }
             }
-            LOG_INF("cascade-probe: card %d, layer %d (kind %d), fill %d: %.3f ms (1 token), %.3f ms (3 tokens), %.2f ms (%d-token prompt chunk)%s\n",
-                    dev, il, kind, target, pts.back().ms1, pts.back().ms3, pts.back().ms_pp, pts.back().pp_n,
+            LOG_INF("cascade-probe: %s %d, layer %d (kind %d%s), fill %d: %.3f ms (1 token), %.3f ms (3 tokens), %.2f ms (%d-token prompt chunk)%s\n",
+                    dev < 0 ? "CPU" : "card", dev, il, kind, hybrid ? ", experts in RAM" : "", target, pts.back().ms1, pts.back().ms3, pts.back().ms_pp, pts.back().pp_n,
                     pts.back().ms_pp_gemm >= 0 ? (", " + std::to_string(pts.back().ms_pp_gemm).substr(0, 7) + " ms with GEMM attention").c_str() : "");
         }
         llama_free(ctx);
@@ -853,6 +1008,7 @@ int cascade_probe_main(int argc, char ** argv) {
                 std::chrono::duration<double>(pclock::now() - t0).count(), kv_bytes / 1048576.0, compute_bytes / 1048576.0);
 
         measured m = { dev, kind, il, kv_bytes, compute_bytes, {}, {}, {} };
+        m.hybrid = hybrid;
         for (const auto & q : pts) {
             m.pos.push_back(q.pos);
             m.ms1.push_back(q.ms1);
@@ -864,7 +1020,7 @@ int cascade_probe_main(int argc, char ** argv) {
         got.push_back(m);
         done = true;
       }
-      if (!done) {
+      if (!done && !hybrid) {
           missing.push_back({ dev, kind });
       }
     }
@@ -878,6 +1034,9 @@ int cascade_probe_main(int argc, char ** argv) {
         const measured * ref = nullptr;
         int best = -1;
         for (size_t i = 0; i < n_measured; ++i) {
+            if (got[i].hybrid || (got[i].dev < 0) != (u.dev < 0)) {
+                continue; // a card's estimate from a card, the CPU's from the CPU
+            }
             const int score = 2*(got[i].dev == u.dev) + ((got[i].kind & 1) == (u.kind & 1));
             if (score > best) {
                 best = score;
@@ -906,7 +1065,7 @@ int cascade_probe_main(int argc, char ** argv) {
         // memory belongs to the kind, not to the layer the time came from: take it from this kind on another card
         m.mem_est = true;
         for (size_t i = 0; i < n_measured; ++i) {
-            if (got[i].kind == u.kind) {
+            if (got[i].kind == u.kind && !got[i].hybrid) {
                 m.kv_bytes      = got[i].kv_bytes;
                 m.compute_bytes = got[i].compute_bytes;
                 m.mem_est       = false;
@@ -978,9 +1137,9 @@ int cascade_probe_main(int argc, char ** argv) {
         for (const int dev : devs) {
             // the longest run (up to 4) of one layer kind on this card, past layer 0
             int s = -1, k = 0;
-            for (int il = 1; il < n_layer; ++il) {
+            for (int il = std::max(1, b0); il < n_layer; ++il) {
                 int n = 0;
-                while (il + n < n_layer && n < 4 && llama_cascade_layer_dev(model, il + n) == dev &&
+                while (il + n < n_layer && n < 4 && llama_cascade_layer_dev(model, il + n) == dev && !hyb_set.count(il + n) &&
                        llama_cascade_layer_kind(model, il + n) == llama_cascade_layer_kind(model, il)) {
                     ++n;
                 }
@@ -1024,7 +1183,7 @@ int cascade_probe_main(int argc, char ** argv) {
         costs += (costs.empty() ? "" : ",\n") + std::string("    {\"dev\": ") + std::to_string(m.dev) + ", \"kind\": " + std::to_string(m.kind) +
                  ", \"layer\": " + std::to_string(m.layer < 0 ? -1 - m.layer : m.layer) + ", \"estimated\": " + (m.layer < 0 ? "true" : "false") +
                  ", \"kv_bytes\": " + std::to_string(m.kv_bytes) + ", \"compute_bytes\": " + std::to_string(m.compute_bytes) +
-                 (m.mem_est ? ", \"memory_estimated\": true" : "") +
+                 (m.mem_est ? ", \"memory_estimated\": true" : "") + (m.hybrid ? ", \"hybrid\": true" : "") +
                  ", \"points\": [" + p + "]}";
     }
 
@@ -1103,7 +1262,7 @@ int cascade_probe_main(int argc, char ** argv) {
     // it for every cutoff K from the same rows. The planner takes these instead of a coverage guess.
     std::string dacc;
     int n_dpos = 0;
-    if (llama_model_n_layer_nextn(model) > 0 && sample.size() > 16 && probe_step("draft")) {
+    if (b0 == 0 && llama_model_n_layer_nextn(model) > 0 && sample.size() > 16 && probe_step("draft")) {
         const auto & sp = params.sampling;
         const float temp  = sp.temp;
         const int   top_k = sp.top_k > 0 ? sp.top_k : 64;
@@ -1322,9 +1481,12 @@ int cascade_probe_main(int argc, char ** argv) {
     std::string layers;
     for (int il = 0; il < n_layer; ++il) {
         const auto it = wbytes.find(il);
+        const auto ie = ebytes.find(il);
         layers += (layers.empty() ? "" : ",\n") + std::string("    {\"il\": ") + std::to_string(il) + ", \"dev\": " +
-                  std::to_string(llama_cascade_layer_dev(model, il)) + ", \"kind\": " + std::to_string(llama_cascade_layer_kind(model, il)) +
-                  ", \"weight_bytes\": " + std::to_string(it == wbytes.end() ? 0 : it->second) + "}";
+                  std::to_string(il < b0 ? -1 : llama_cascade_layer_dev(model, il)) + ", \"kind\": " + std::to_string(llama_cascade_layer_kind(model, il)) +
+                  ", \"weight_bytes\": " + std::to_string(it == wbytes.end() ? 0 : it->second) +
+                  ", \"expert_bytes\": " + std::to_string(ie == ebytes.end() ? 0 : ie->second) +
+                  (il < b0 ? ", \"loaded\": false" : "") + (hyb_set.count(il) ? ", \"hybrid\": true" : "") + "}";
     }
     size_t other = 0, head = 0;
     int n_mtp = 0;
@@ -1337,6 +1499,36 @@ int cascade_probe_main(int argc, char ** argv) {
         }
     }
 
+    // tensors outside the layers and the output head (embedding tables and the like): where they are kept, and which
+    // layers read them (none listed: unknown, every machine keeps them)
+    std::string inputs;
+    {
+        std::vector<std::regex> cpu_re;
+        for (const auto & o : user_ot) {
+            if (o.buft && std::string(ggml_backend_buft_name(o.buft)) == "CPU") {
+                cpu_re.emplace_back(o.pattern);
+            }
+        }
+        for (const auto & t : tsizes) {
+            if (t.first.rfind("blk.", 0) == 0 || t.first.rfind("output", 0) == 0) {
+                continue;
+            }
+            bool host = t.first.rfind("token_embd.", 0) == 0;
+            for (const auto & r : cpu_re) {
+                host = host || std::regex_search(t.first, r);
+            }
+            std::string used;
+            if (t.first.rfind("token_embd.", 0) == 0) {
+                used = "0";
+            } else if (t.first.rfind("per_layer_token_embd.", 0) == 0) {
+                for (int il : ple_layers) {
+                    used += (used.empty() ? "" : ", ") + std::to_string(il);
+                }
+            }
+            inputs += (inputs.empty() ? "" : ",\n") + std::string("    {\"name\": ") + jstr(t.first) + ", \"bytes\": " +
+                      std::to_string(t.second) + ", \"host\": " + (host ? "true" : "false") + ", \"used_by\": [" + used + "]}";
+        }
+    }
     std::string jargs, jenv;
     for (const auto & a : run_args) {
         jargs += (jargs.empty() ? "" : ", ") + jstr(a);
@@ -1376,7 +1568,10 @@ int cascade_probe_main(int argc, char ** argv) {
     const char * os = "linux";
 #endif
     const std::string json = std::string("{\n  \"bin\": ") + jstr(bin) + ",\n  \"os\": " + jstr(os) + ",\n  \"args\": [" + jargs + "],\n  \"env\": {" + jenv + "},\n  \"arch\": " + jstr(arch) + ",\n  \"model\": " + jstr(params.model.path) +
-        ",\n  \"refit_gpu_layers\": " + std::to_string(refit) +
+        ",\n  \"refit_gpu_layers\": " + std::to_string(pl.g0 > 0 ? n_layer - pl.g0 : 0) +
+        ",\n  \"loaded\": {\"first\": " + std::to_string(b0) + ", \"cards_from\": " + std::to_string(pl.g0) + "}" +
+        ",\n  \"host\": {\"ram_free\": " + std::to_string(ram_free) + ", \"threads\": " + std::to_string(params.cpuparams.n_threads) + "}" +
+        ",\n  \"inputs\": [\n" + inputs + "\n  ]" +
         ",\n  \"n_layer\": " + std::to_string(n_layer) + ",\n  \"n_hc\": " + std::to_string(n_hc) + ",\n  \"n_ctx\": " + std::to_string(n_ctx) +
         ",\n  \"n_ubatch\": " + std::to_string(n_ubatch) + ",\n  \"cache_type_k\": " + jstr(ggml_type_name(params.cache_type_k)) +
         ",\n  \"cache_type_v\": " + jstr(ggml_type_name(params.cache_type_v)) + ",\n  \"other_weight_bytes\": " + std::to_string(other) +
