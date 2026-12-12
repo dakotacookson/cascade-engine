@@ -276,6 +276,14 @@ struct draft_model {
     }
 };
 
+// an image or audio chunk of a prompt: in the token list it holds n_pos placeholder entries (negative ids from its
+// hash), so a list index stays the model position; in the stages it takes n_tokens cells
+struct media_in {
+    size_t at = 0;
+    llama_pos n_pos = 0;
+    mtmd::input_chunk_ptr chunk;
+};
+
 struct engine {
     common_params & params;
     llama_model * model = nullptr;
@@ -296,6 +304,7 @@ struct engine {
     int   cur_k      = 0; // GPU top-k the last stage uses now: out_k, or 0 (full logits) for llama.cpp's sampler
     int   draft_k    = 0; // GPU top-k of the draft head, 0 for its whole row
     int   n_look     = 0; // prompt lookup (llama.cpp's ngram-simple): at most this many drafts per step, no MTP drafts
+    mtmd::context_ptr mctx; // --mmproj: the media encoder, on this machine (slot 0 only)
     std::unique_ptr<draft_model> dm; // -md: drafts from a separate model instead of prompt lookup (same limits)
     bool  dm_ok      = false;
     int   look_n     = 12; // n-gram that must match the end of the text
@@ -658,6 +667,10 @@ struct engine {
         while (lcp < c.mem.size() && lcp < L && c.mem[lcp] == prompt[lcp]) {
             lcp++;
         }
+        // never inside a media chunk: its cells all sit at its first position
+        while (lcp > 0 && lcp < L && prompt[lcp - 1] < 0 && prompt[lcp] == prompt[lcp - 1]) {
+            lcp--;
+        }
         if (lcp > 0 && lcp == c.mem.size() && lcp < L) {
             return lcp;
         }
@@ -741,11 +754,59 @@ struct engine {
         return cuts;
     }
 
+    // encode one media chunk on this machine and run it through the stages at its positions (slot 0)
+    bool media_prefill(const media_in & mi) {
+        const auto t0 = clk::now();
+        const mtmd_input_chunk * ch = mi.chunk.get();
+        if (mtmd_encode_chunk(mctx.get(), ch) != 0) {
+            LOG_ERR("cascade-serve: the media encoder failed\n");
+            return false;
+        }
+        const float * embd = mtmd_get_output_embd(mctx.get());
+        const int n = (int) mtmd_input_chunk_get_n_tokens(ch);
+        const llama_pos p0 = (llama_pos) mi.at;
+        std::vector<llama_pos> pos4((size_t) 4*n);
+        const auto * img = mtmd_input_chunk_get_tokens_image(ch);
+        if (mtmd_decode_use_mrope(mctx.get()) && img) {
+            std::vector<mtmd_decoder_pos> rp(n);
+            mtmd_helper_image_get_decoder_pos(img, p0, rp.data());
+            for (int i = 0; i < n; ++i) {
+                pos4[i] = rp[i].t;
+                pos4[(size_t) n + i] = rp[i].y;
+                pos4[(size_t) 2*n + i] = rp[i].x;
+                pos4[(size_t) 3*n + i] = rp[i].z;
+            }
+        } else {
+            for (int j = 0; j < 4; ++j) {
+                for (int i = 0; i < n; ++i) {
+                    pos4[(size_t) j*n + i] = p0 + i;
+                }
+            }
+        }
+        const double ms_enc = ms_since(t0);
+        if (!media_decode(st, embd, llama_model_n_embd_inp(model), pos4, n, n_ubatch, n_hc)) {
+            return false;
+        }
+        LOG_INF("cascade-serve: media chunk at %d: %d entries, %d positions, encoded in %.0f ms, through the stages in %.0f ms\n",
+                p0, n, mi.n_pos, ms_enc, ms_since(t0) - ms_enc);
+        return true;
+    }
+
     // run prompt[a, L) through the stages (pipelined) and the MTP head, saving checkpoints on the way (slot 0)
-    bool prefill(const std::vector<llama_token> & prompt, size_t a) {
+    bool prefill(const std::vector<llama_token> & prompt, size_t a, const std::vector<media_in> * md = nullptr) {
         seq_cache & sq = sc[0];
         const size_t L = prompt.size();
-        const std::vector<size_t> cuts = prompt_cuts(prompt, a);
+        std::vector<size_t> cuts = prompt_cuts(prompt, a);
+        if (md) {
+            for (const auto & mi : *md) {
+                if (mi.at >= a) {
+                    cuts.push_back(mi.at);
+                    cuts.push_back(mi.at + mi.n_pos);
+                }
+            }
+            std::sort(cuts.begin(), cuts.end());
+            cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+        }
 
         std::vector<float> h_prev = a > 0 && !sq.h_last.empty() ? sq.h_last : m.zero;
         size_t from = a;
@@ -763,6 +824,23 @@ struct engine {
         };
         for (size_t c : cuts) {
             if (c <= from) {
+                continue;
+            }
+            const media_in * mi = nullptr;
+            for (size_t i = 0; md && i < md->size(); ++i) {
+                if ((*md)[i].at == from) {
+                    mi = &(*md)[i];
+                }
+            }
+            if (mi) {
+                if (!media_prefill(*mi)) {
+                    return false;
+                }
+                h_prev = m.zero;
+                from = c;
+                if (c < L) {
+                    save_ckpt((llama_pos) c, h_prev);
+                }
                 continue;
             }
             std::vector<llama_token> seg(prompt.begin() + from, prompt.begin() + c);
@@ -911,6 +989,7 @@ struct engine {
             const common_ngram_simple_config c2 = { (uint16_t) look_short, cfg.size_mgram };
             d = common_ngram_simple_draft(c2, hist, last);
         }
+        d.erase(std::find_if(d.begin(), d.end(), [](llama_token t) { return t < 0; }), d.end());
         return d;
     }
 
@@ -1278,7 +1357,8 @@ struct engine {
     // smpl: the request needs llama.cpp's own sampler (grammar, penalties, ...): the last stage returns full logits rows
     // for it and there are no drafts. n_probs > 0: each token comes with its logprobs, no drafts either.
     bool generate(const std::vector<llama_token> & prompt, picker & pick, int n_max,
-            const tok_fn & on_tok, gen_stats & gs, common_sampler * smpl = nullptr, int n_probs = 0, bool post_probs = false) {
+            const tok_fn & on_tok, gen_stats & gs, common_sampler * smpl = nullptr, int n_probs = 0, bool post_probs = false,
+            const std::vector<media_in> * md = nullptr) {
         struct topk_guard {
             engine & e;
             ~topk_guard() { e.set_topk(e.out_k); }
@@ -1293,7 +1373,7 @@ struct engine {
         const size_t a = prepare(prompt);
         gs.n_prompt = (int) L;
         gs.n_cache  = (int) a;
-        if (!prefill(prompt, a)) {
+        if (!prefill(prompt, a, md)) {
             clear();
             return false;
         }
@@ -1370,7 +1450,8 @@ struct engine {
             std::vector<std::vector<float>> mh = {sq.h_last};
             // prompt lookup: when the last 3 tokens appeared before, the tokens that followed them are drafted and
             // checked in one pass, kept like MTP drafts (speculative sampling keeps the output distribution)
-            const bool use_dm = dm && dm_ok && !smpl && n_probs == 0;
+            const bool use_dm = dm && dm_ok && !smpl && n_probs == 0 &&
+                    std::none_of(prompt.begin(), prompt.end(), [](llama_token t) { return t < 0; });
             const int k_look = smpl || n_probs > 0 ? 0 : (use_dm ? std::min(dm->n_max, n_ubatch - 1) : n_look);
             const bool ssamp = spec_sample && pick.temp > 0.0f;
             const common_ngram_simple_config look_cfg = { (uint16_t) look_n, (uint16_t) std::max(k_look, 1) };
@@ -2649,6 +2730,40 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        if (!params.mmproj.path.empty() && !params.no_mmproj) {
+            // --mmproj: images (and audio) are encoded here, on the card of the last layers unless --mmproj-device
+            // or CASCADE_MMPROJ_GPU=i says otherwise (the planner's --mmproj budgets it on that card)
+            if (n_par > 1) {
+                LOG_WRN("cascade-serve: media input needs --parallel 1, %s is not loaded\n", params.mmproj.path.c_str());
+            } else {
+                mtmd_context_params mp = mtmd_context_params_default();
+                mp.use_gpu          = params.mmproj_use_gpu;
+                mp.device           = params.mmproj_device;
+                mp.print_timings    = false;
+                mp.n_threads        = params.cpuparams.n_threads;
+                mp.flash_attn_type  = params.flash_attn_type;
+                mp.warmup           = params.warmup;
+                mp.image_min_tokens = params.image_min_tokens;
+                mp.image_max_tokens = params.image_max_tokens;
+                mp.media_marker     = get_media_marker();
+                if (!mp.device && mp.use_gpu) {
+                    const int di = env_int("CASCADE_MMPROJ_GPU", llama_cascade_layer_dev(model, llama_model_n_layer(model) - 1));
+                    char name[256] = {0}, desc[256] = {0};
+                    size_t fr = 0, tot = 0;
+                    if (di >= 0 && llama_cascade_dev_info(model, di, name, sizeof(name), desc, sizeof(desc), &fr, &tot)) {
+                        mp.device = ggml_backend_dev_by_name(name);
+                    }
+                }
+                e->mctx.reset(mtmd_init_from_file(params.mmproj.path.c_str(), model, mp));
+                if (!e->mctx) {
+                    LOG_ERR("cascade-serve: failed to load the media encoder %s\n", params.mmproj.path.c_str());
+                    std::exit(1);
+                }
+                LOG_INF("cascade-serve: media encoder %s on %s: images %s, audio %s\n", params.mmproj.path.c_str(),
+                        mp.device ? ggml_backend_dev_name(mp.device) : (mp.use_gpu ? "the default device" : "the CPU"),
+                        mtmd_support_vision(e->mctx.get()) ? "yes" : "no", mtmd_support_audio(e->mctx.get()) ? "yes" : "no");
+            }
+        }
         for (llama_token i = 0; i < e->n_vocab; i++) {
             if (llama_vocab_is_eog(e->vocab, i)) {
                 logit_bias_eog.push_back({i, -INFINITY});
@@ -2668,7 +2783,9 @@ int main(int argc, char ** argv) {
             LOG_INF("cascade-serve: chat turn token %d (%s): the last turn of a prompt gets its own checkpoint\n", e->tok_im_start,
                     e->tok_im_start == LLAMA_TOKEN_NULL ? "none found" : common_token_to_piece(e->vocab, e->tok_im_start, true).c_str());
             chat_opt.tmpls                = std::move(tmpls);
-            chat_opt.allow_image = chat_opt.allow_audio = chat_opt.allow_video = false;
+            chat_opt.allow_image = e->mctx && mtmd_support_vision(e->mctx.get());
+            chat_opt.allow_audio = e->mctx && mtmd_support_audio(e->mctx.get());
+            chat_opt.allow_video = false;
             chat_opt.enable_thinking      = params.enable_reasoning != 0 && thinking;
             chat_opt.reasoning_budget     = params.sampling.reasoning_budget_tokens;
             chat_opt.reasoning_budget_message = params.sampling.reasoning_budget_message;
@@ -2778,6 +2895,8 @@ int main(int argc, char ** argv) {
             {"model_path", params.model.path},
             {"model_alias", model_name},
             {"chat_template", common_chat_templates_source(chat_opt.tmpls.get())},
+            {"modalities", json{{"vision", chat_opt.allow_image}, {"video", false}, {"audio", chat_opt.allow_audio}}},
+            {"media_marker", get_media_marker()},
             {"build_info", std::string(llama_build_info()) + "-cascade"},
         });
     });
@@ -2787,14 +2906,14 @@ int main(int argc, char ** argv) {
         auto sess = std::make_shared<common_chat_session>();
         auto tp   = std::make_shared<task_params>();
         bool stream = false, include_usage = false;
+        std::vector<raw_buffer> files;
         try {
             json body = json::parse(req.body);
             stream = json_value(body, "stream", false);
             include_usage = json_value(json_value(body, "stream_options", json::object()), "include_usage", false);
-            std::vector<raw_buffer> files;
             json lp = oaicompat_chat_params_parse(eng->vocab, body, chat_opt, files, *sess);
-            if (!files.empty()) {
-                throw std::invalid_argument("images, audio and video are not supported by llama-cascade-server");
+            if (!files.empty() && !eng->mctx) {
+                throw std::invalid_argument("images and audio need --mmproj on llama-cascade-server");
             }
             *tp = server_schema::eval_llama_cmpl_schema(eng->vocab, params, logit_bias_eog, lp);
             if (sess->has_template()) {
@@ -2809,9 +2928,52 @@ int main(int argc, char ** argv) {
             return;
         }
 
-        auto prompt = std::make_shared<std::vector<llama_token>>(common_tokenize(eng->vocab, sess->prompt().str(), true, true));
-        if (prompt->empty() || prompt->size() + 1 >= eng->n_ctx) {
-            send_json(res, error_json(400, "the request exceeds the available context size (" + std::to_string(prompt->size()) +
+        auto prompt = std::make_shared<std::vector<llama_token>>();
+        auto media  = std::make_shared<std::vector<media_in>>();
+        size_t extra = 0; // cells the media take beyond their positions
+        if (files.empty()) {
+            *prompt = common_tokenize(eng->vocab, sess->prompt().str(), true, true);
+        } else {
+            try {
+                server_tokens stoks = process_mtmd_prompt(eng->mctx.get(), sess->prompt().str(), files, mtmd_helper_init_opt_default(), false);
+                const llama_tokens & tl = stoks.get_tokens();
+                for (size_t i = 0; i < tl.size();) {
+                    if (tl[i] != LLAMA_TOKEN_NULL) {
+                        prompt->push_back(tl[i++]);
+                        continue;
+                    }
+                    const mtmd_input_chunk * ch = stoks.find_chunk(i).get();
+                    if (mtmd_decode_use_non_causal(eng->mctx.get(), ch)) {
+                        throw std::invalid_argument("this media encoder needs non-causal attention, which llama-cascade-server does not run");
+                    }
+                    media_in mi;
+                    mi.at    = prompt->size();
+                    mi.n_pos = mtmd_input_chunk_get_n_pos(ch);
+                    mi.chunk.reset(mtmd_input_chunk_copy(ch));
+                    const size_t nt = mtmd_input_chunk_get_n_tokens(ch);
+                    extra += nt - (size_t) mi.n_pos;
+                    // the placeholder: a negative id from the media hash, so the prompt cache reuses only the same media
+                    const char * cid = mtmd_input_chunk_get_id(ch);
+                    uint32_t h = 2166136261u;
+                    for (const char * q = cid ? cid : ""; *q; ++q) {
+                        h = (h ^ (uint8_t) *q)*16777619u;
+                    }
+                    h = (h ^ (uint32_t) media->size())*16777619u;
+                    prompt->insert(prompt->end(), (size_t) mi.n_pos, -(llama_token) (1 + (h & 0x3fffffffu)));
+                    media->push_back(std::move(mi));
+                    i += nt;
+                }
+            } catch (const std::exception & ex) {
+                send_json(res, error_json(400, ex.what(), "invalid_request_error"), 400);
+                return;
+            }
+            if (prompt->empty() || (*prompt)[prompt->size() - 1] < 0) {
+                send_json(res, error_json(400, "the prompt must end with text after its media", "invalid_request_error"), 400);
+                return;
+            }
+        }
+        if (prompt->empty() || prompt->size() + extra + 1 >= eng->n_ctx) {
+            send_json(res, error_json(400, "the request exceeds the available context size (" + std::to_string(prompt->size() + extra) +
                 " tokens, n_ctx " + std::to_string(eng->n_ctx) + "), try increasing it", "exceed_context_size_error"), 400);
             return;
         }
@@ -2843,11 +3005,15 @@ int main(int argc, char ** argv) {
                 return;
             }
             for (llama_token t : *prompt) {
-                common_sampler_accept(smpl.get(), t, false);
+                if (t >= 0) {
+                    common_sampler_accept(smpl.get(), t, false);
+                }
             }
             LOG_INF("cascade-serve: request needs llama.cpp's sampler (%s): full logits, no drafts\n", why.c_str());
         }
-        const int n_max = tp->n_predict;
+        // media take more cells than positions: generation stops before the context is full
+        const int n_room = (int) eng->n_ctx - (int) (prompt->size() + extra) - 1;
+        const int n_max = media->empty() ? tp->n_predict : (tp->n_predict < 0 ? n_room : std::min(tp->n_predict, n_room));
         const int n_probs = std::max(0, sp.n_probs);
         const bool post_probs = tp->post_sampling_probs;
 
@@ -2863,7 +3029,7 @@ int main(int argc, char ** argv) {
         const int64_t created = (int64_t) std::time(nullptr);
 
         // the whole request: generation, stop strings, parsing; emit(json) sends one stream chunk
-        auto run = [&eng, &eng_mtx, sess, prompt, pk, smpl, n_max, n_probs, post_probs, stops, preserved, id, created, model_name, stream,
+        auto run = [&eng, &eng_mtx, sess, prompt, media, pk, smpl, n_max, n_probs, post_probs, stops, preserved, id, created, model_name, stream,
                     include_usage]
                 (const std::function<bool(const json &)> & emit, json * final_out) {
             common_chat_input gen_in;
@@ -2985,7 +3151,7 @@ int main(int argc, char ** argv) {
             } else {
                 std::lock_guard<std::mutex> lk(eng_mtx);
                 try {
-                    ok = eng->generate(*prompt, *pk, n_max, on_tok, gs, smpl.get(), n_probs, post_probs);
+                    ok = eng->generate(*prompt, *pk, n_max, on_tok, gs, smpl.get(), n_probs, post_probs, media.get());
                 } catch (const std::exception & ex) {
                     eng->clear();
                     ok = false;

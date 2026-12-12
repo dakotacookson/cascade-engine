@@ -638,6 +638,70 @@ static bool chain_step(std::vector<stage> & st, const std::vector<llama_token> &
     return true;
 }
 
+// media entries (an image or audio chunk) through the stages, slot 0, no outputs: stage 0 takes the encoder's embeddings
+// (n_embd_in floats a row), every later stage the stream rows. pos4 holds 4 positions an entry, section-major
+// (pos4[j*n + i]); a model with 1-D positions reads the first section.
+static bool media_decode(std::vector<stage> & st, const float * embd, int32_t n_embd_in, const std::vector<llama_pos> & pos4, int n,
+        int n_ubatch, int32_t n_hc) {
+    std::vector<float> zero((size_t) n_embd_in, 0.0f);
+    std::vector<float> hc;
+    std::vector<llama_pos> p, p1(4);
+    std::vector<llama_token> toks;
+    for (int off = 0; off < n; off += n_ubatch) {
+        const int k = std::min(n_ubatch, n - off);
+        p.resize((size_t) 4*k);
+        for (int j = 0; j < 4; ++j) {
+            for (int i = 0; i < k; ++i) {
+                p[(size_t) j*k + i] = pos4[(size_t) j*n + off + i];
+            }
+        }
+        toks.assign(k, 0);
+        for (size_t s = 0; s < st.size(); ++s) {
+            const bool last_stage = s + 1 == st.size();
+            const auto t0 = clk::now();
+            if (st[s].rem) {
+                if (last_stage || s == 0 || !st[s].rem->decode(toks.data(), p[0], k, hc.data(), 0, p.data())) {
+                    LOG_ERR("cascade: remote stage [%d, %d) media decode failed at pos %d (n = %d)\n", st[s].il_begin, st[s].il_end, p[0], k);
+                    cascade_stage_lost();
+                    return false;
+                }
+                st[s].rem->ms_net += ms_since(t0);
+                hc.assign(st[s].rem->rows.begin(), st[s].rem->rows.end());
+                st[s].ms += ms_since(t0);
+                continue;
+            }
+            common_batch batch(st[s].ctx);
+            for (int i = 0; i < k; ++i) {
+                for (int j = 0; j < 4; ++j) {
+                    p1[j] = p[(size_t) j*k + i];
+                }
+                const float * row = s == 0 ? embd + (size_t) (off + i)*n_embd_in : zero.data();
+                batch.add_embd({row, 1, (size_t) n_embd_in}, p1.data(), 0, false);
+            }
+            if (s > 0 && !st[s - 1].linked) {
+                llama_cascade_set_hc(st[s].ctx, hc.data(), k);
+            }
+            if (llama_process(st[s].ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                LOG_ERR("cascade: stage %zu media decode failed at pos %d (n = %d)\n", s, p[0], k);
+                return false;
+            }
+            if (last_stage) {
+                llama_synchronize(st[s].ctx);
+            } else if (!st[s].linked) {
+                int32_t n_out = 0;
+                const float * out = llama_cascade_get_hc(st[s].ctx, &n_out);
+                if (!out || n_out != k) {
+                    LOG_ERR("cascade: stage %zu returned %d stream rows, expected %d\n", s, n_out, k);
+                    return false;
+                }
+                hc.assign(out, out + (size_t) k*n_hc);
+            }
+            st[s].ms += ms_since(t0);
+        }
+    }
+    return true;
+}
+
 // MTP speculative generation on the stage chain (greedy). Each step: the MTP head drafts n_draft tokens,
 // the stages verify [x, d1..dn] in one pass, the accepted drafts and the bonus token are kept, the stages roll back
 // past them, and the MTP head catches up on the accepted tokens with the target's hidden rows.

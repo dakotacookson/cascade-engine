@@ -69,7 +69,7 @@ static void close_socket(int fd) { ::close(fd); }
 #endif
 
 // both sides must speak the same version: HELLO carries it, a mismatch is refused
-static const uint32_t PROTO_VERSION = 3;
+static const uint32_t PROTO_VERSION = 4; // 4: F_POS4
 
 enum op : uint32_t {
     OP_HELLO     = 1, // a = wanted n_ctx (0 = keep; the stage rebuilds its context to fit); payload: u32 version, u32 sequences;
@@ -98,7 +98,15 @@ enum : uint32_t {
     F_NOREPLY  = 2, // no reply on success; a failure is reported by the next reply
     F_SNAP     = 4, // DECODE: save the partial state after the decode, the reply ends with its u64 handle
     F_MULTI    = 8, // DECODE: tokens of several sequences, each with its own position
+    F_POS4     = 16, // DECODE: media entries (image, audio) with 4 positions each (M-RoPE): payload n i32 ids, then
+                     // 4*n i32 positions section-major (pos[j*n + i]), then the rows; the stage adds them as embedding
+                     // entries, its input being the stream rows
 };
+
+// bytes of a DECODE request before its rows
+static inline size_t decode_meta_bytes(uint32_t n, uint32_t flags) {
+    return (size_t) n*sizeof(int32_t)*((flags & F_MULTI) ? 3 : ((flags & F_POS4) ? 5 : 1));
+}
 
 // the sequence id of a request travels in the high 16 bits of its flags
 static inline uint32_t seq_flags(int32_t seq) { return (uint32_t) seq << 16; }
@@ -379,6 +387,7 @@ struct remote_stage {
     std::deque<bool> snaps;      // in flight: did the request ask for a state handle
     std::mutex snaps_mtx;
     std::vector<uint8_t> snap;   // the handle of the last F_SNAP reply, taken by state_get
+    std::vector<int32_t> meta4;  // F_POS4 request ids and positions
 
     ~remote_stage() {
         req_hdr h{OP_BYE, 0, 0, F_NOREPLY, 0};
@@ -473,14 +482,27 @@ struct remote_stage {
 
     // streaming: the request of a chunk goes out now, its reply is read later by recv_decode (in order); the two
     // may run on different threads, nothing else may use the connection meanwhile
-    bool send_decode(const llama_token * toks, llama_pos pos0, int n, const float * hc, bool want_snap, int32_t seq = 0) {
+    // pos4: media entries with their 4 positions each, section-major (F_POS4); null for text from pos0 on
+    bool send_decode(const llama_token * toks, llama_pos pos0, int n, const float * hc, bool want_snap, int32_t seq = 0,
+            const llama_pos * pos4 = nullptr) {
         pack_rows(hc, (size_t) n*n_hc, f16, out);
         {
             std::lock_guard<std::mutex> lk(snaps_mtx);
             snaps.push_back(want_snap);
         }
+        const uint32_t fl = (f16 ? F_ROWS_F16 : 0u) | (want_snap ? F_SNAP : 0u) | (pos4 ? F_POS4 : 0u) | seq_flags(seq);
+        if (pos4) {
+            meta4.resize((size_t) 5*n);
+            memcpy(meta4.data(), toks, (size_t) n*sizeof(int32_t));
+            for (int i = 0; i < 4*n; ++i) {
+                meta4[n + i] = pos4[i];
+            }
+            const size_t mb = meta4.size()*sizeof(int32_t);
+            req_hdr h{OP_DECODE, pos0, (uint32_t) n, fl, (uint64_t) (mb + out.size())};
+            return send_v(fd, &h, sizeof(h), meta4.data(), mb, out.data(), out.size());
+        }
         const size_t tb = (size_t) n*sizeof(llama_token);
-        req_hdr h{OP_DECODE, pos0, (uint32_t) n, (f16 ? F_ROWS_F16 : 0u) | (want_snap ? F_SNAP : 0u) | seq_flags(seq), (uint64_t) (tb + out.size())};
+        req_hdr h{OP_DECODE, pos0, (uint32_t) n, fl, (uint64_t) (tb + out.size())};
         return send_v(fd, &h, sizeof(h), toks, tb, out.data(), out.size());
     }
 
@@ -512,8 +534,8 @@ struct remote_stage {
     }
 
     // n tokens from pos0 with their input rows; the output rows land in `rows`
-    bool decode(const llama_token * toks, llama_pos pos0, int n, const float * hc, int32_t seq = 0) {
-        return send_decode(toks, pos0, n, hc, false, seq) && recv_decode(n);
+    bool decode(const llama_token * toks, llama_pos pos0, int n, const float * hc, int32_t seq = 0, const llama_pos * pos4 = nullptr) {
+        return send_decode(toks, pos0, n, hc, false, seq, pos4) && recv_decode(n);
     }
 
     // tokens of several sequences in one batch, each with its own position

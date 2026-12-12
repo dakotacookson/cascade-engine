@@ -236,6 +236,7 @@ struct stage_host {
     uint64_t next_id = 1;
     size_t max_states = 64;
     std::vector<float> rows;
+    std::vector<float> zero_embd; // the embedding of F_POS4 entries
     int32_t sticky = 0; // the failure of a request that had no reply
     int next_fd = -1;   // chained: the link to the next stage, which gets every request after this one ran it
     bool kv_unified_1 = false; // the flags' kv_unified, used with one sequence
@@ -288,7 +289,8 @@ struct stage_host {
         const uint32_t n = h.n;
         const bool f16 = h.flags & cnet::F_ROWS_F16;
         const bool multi = h.flags & cnet::F_MULTI;
-        const size_t tok_bytes = (size_t) n*sizeof(llama_token)*(multi ? 3 : 1);
+        const bool pos4  = (h.flags & cnet::F_POS4) && !multi;
+        const size_t tok_bytes = cnet::decode_meta_bytes(n, h.flags);
         if (h.bytes < tok_bytes) {
             return 1;
         }
@@ -296,7 +298,7 @@ struct stage_host {
             return 6;
         }
         const llama_token * toks = (const llama_token *) q.in.data();
-        const int32_t * pos  = multi ? (const int32_t *) q.in.data() + n : nullptr;
+        const int32_t * pos  = multi || pos4 ? (const int32_t *) q.in.data() + n : nullptr;
         const int32_t * seqs = multi ? (const int32_t *) q.in.data() + 2*n : nullptr;
         const llama_seq_id seq = cnet::flags_seq(h.flags);
         const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -311,8 +313,21 @@ struct stage_host {
             return 2;
         }
         common_batch batch(ctx);
-        for (uint32_t i = 0; i < n; ++i) {
-            batch.add(toks[i], multi ? pos[i] : h.a + (llama_pos) i, multi ? seqs[i] : seq, false);
+        if (pos4) {
+            // media entries: embeddings with 4 positions each; this stage reads the stream rows, so the rows are zeros
+            const int32_t n_embd = llama_model_n_embd_inp(model);
+            zero_embd.assign((size_t) n_embd, 0.0f);
+            std::vector<llama_pos> p4(4);
+            for (uint32_t i = 0; i < n; ++i) {
+                for (int j = 0; j < 4; ++j) {
+                    p4[j] = pos[(size_t) j*n + i];
+                }
+                batch.add_embd({zero_embd.data(), 1, (size_t) n_embd}, p4.data(), seq, false);
+            }
+        } else {
+            for (uint32_t i = 0; i < n; ++i) {
+                batch.add(toks[i], multi ? pos[i] : h.a + (llama_pos) i, multi ? seqs[i] : seq, false);
+            }
         }
         if (il_begin > 0) {
             llama_cascade_set_hc(ctx, rows.data(), (int32_t) n);
@@ -435,7 +450,7 @@ struct stage_host {
             } else if (q.h.op == cnet::OP_DECODE) {
                 // the token part of the request, then this stage's output rows (the state handle stays here: every
                 // stage of a chain numbers its states the same way)
-                const size_t tok_bytes = (size_t) q.h.n*sizeof(llama_token)*((q.h.flags & cnet::F_MULTI) ? 3 : 1);
+                const size_t tok_bytes = cnet::decode_meta_bytes(q.h.n, q.h.flags);
                 size_t rb = m.body.size();
                 if ((q.h.flags & cnet::F_SNAP) && !(q.h.flags & cnet::F_MULTI) && rb >= 8) {
                     rb -= 8;
