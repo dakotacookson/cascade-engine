@@ -26,8 +26,8 @@ Created by **Dakota Cookson**
 > **Drop-in replacement for `llama-server`'s chat API.** Same flags, same OpenAI-compatible
 > `/v1/chat/completions` (streaming, tools, structured output, every sampling option), same `/health`, `/models` and
 > `/props`, and `--parallel N` for several requests at once. Point your launcher at a different binary and keep
-> everything else. In the Llama RPC Farm that is one line of config. Not served: embeddings, reranking and
-> images or audio; use stock `llama-server` for those.
+> everything else. In the Llama RPC Farm that is one line of config. Images and audio work with `--mmproj`. Not
+> served: embeddings and reranking; use stock `llama-server` for those.
 
 <br>
 
@@ -294,8 +294,9 @@ writes (section 2b).
 4. Review it and press **Save**. Loading the model starts the stage servers on the other machines through their
    agents, then the main server; stopping or evicting it stops them all.
 
-The farm only reads the probe reports and `cascade-plan.py --json`: Cascade does not need the farm. Image or audio
-input (mmproj), embeddings and reranking are not served, so the farm refuses them on a Cascade model. Turn on
+The farm only reads the probe reports and `cascade-plan.py --json`: Cascade does not need the farm. Embeddings and
+reranking are not served, so the farm refuses them on a Cascade model; image and audio input (`--mmproj`) loads on
+the main machine. Turn on
 **Settings -> Performance mode** in the farm for full speed.
 
 <details>
@@ -362,7 +363,7 @@ speed. `--parallel N` serves N requests at once: one decode step covers every ac
 read in chunks between steps so they do not stall the others.
 
 **Known gaps.** The dense Qwen3.8-27B decodes 7% slower than stock at 32K (draft acceptance; next on the list).
-Embeddings, reranking and image or audio input are not served.
+Embeddings and reranking are not served. Image and audio input (`--mmproj`) needs `--parallel 1`.
 
 ---
 
@@ -435,9 +436,9 @@ for Qwen4 that Cascade extends comes from upstream pull request #33682.
 |:---|:---|:---|:---|
 | [GP100 FP16 matrix-vector kernels](https://github.com/qr0n/p100-llama-cpp) | qr0n | MIT | **Code**: `ggml/src/ggml-cuda/mmvq-gp100.cu`, `mmvq-gp100.cuh` and the hooks that call them, adapted to Cascade's tree and gated to the P100. The copyright notice is kept in both files. |
 | [Qwen3.6 P100 patches](https://github.com/Mrinohk/qwen36-p100-patches) | Mrinohk | MIT | Studied (staged Q8_0 / Q6_K loads, persistent MoE kernels); no code taken yet |
-| [llama.cpp P100 patches](https://github.com/shinbunbun/llama-cpp-p100-patches) | shinbunbun | MIT | Studied; no code taken yet |
+| [llama.cpp P100 patches](https://github.com/shinbunbun/llama-cpp-p100-patches) | shinbunbun | MIT | **Code**, adapted to Cascade's tree: the one-warp and index-fill top-k (`top-k.cu`, patches 55-56), the scale + SiLU fusion and the Qwen4 inject-scale fold (`scale.cu`, `fusion.cu`, `qwen4exp.cpp`, patch 59), the fused MoE tail and the Qwen4 shared-expert order (`moe-weighted-reduction.cu`, `fusion.cu`, `qwen4exp.cpp`, patch 60). Credited in the code. |
 | [Pre-Volta long-context flash attention](https://github.com/Kmic-68/llama.cpp) | Kmic-68 | MIT | **Code**: `ggml/src/ggml-cuda/fattn-gemm.cu`, `fattn-gemm.cuh` (cuBLAS-GEMM attention for long prompt batches on the P100), without the pre-built SASS; gated to sm_60, declines sparse and indexed-bias attention. The copyright notice is kept in the file. |
-| [P100 Q8 optimization](https://github.com/KaneQuah/p100-optimization-q8) | KaneQuah | MIT | Studied; no code taken yet |
+| [P100 Q8 optimization](https://github.com/KaneQuah/p100-optimization-q8) | KaneQuah | MIT | **Code**, adapted to Cascade's tree: q8_0 K/V flash attention for Pascal (`fattn-q8p.cuh`), IQ grids in shared memory for sm_60 matvec (`vecdotq.cuh`, `mmvq.cu`), the Qwen4 per-layer-embedding conv as shifted taps (`qwen4exp.cpp`). Credited in the code. |
 
 Anything taken from these later will be listed here with its notice kept in the files it lands in.
 

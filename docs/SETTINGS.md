@@ -38,6 +38,9 @@ On/off flags take `on` or `off`.
 | `--cascade-lookup N` | 48 | prompt lookup drafts per step for requests without MTP drafts (llama.cpp's ngram-simple: `--spec-ngram-simple-size-n` sets the match length, default 12); 0 turns it off |
 | `--cascade-lookup-short N` | 4 | without a full-length lookup match, a second try with this shorter match (after an edit the full one needs 12 unchanged tokens); 0 turns it off |
 | `--cascade-spec-stream auto\|on\|off` | auto | pipelined drafts go to a lone remote stage without waiting for each reply; auto does it when the stage's measured round trip is at least `CASCADE_SPEC_STREAM_MS` (0.25 ms): 6% slower on one machine (0.06 ms), 4% faster over 1 GbE (0.5 ms); chains always stream |
+| `-md FILE` (`--model-draft`) | | a separate draft model of the same vocabulary, on this machine; it drafts for requests without MTP drafts, in place of prompt lookup (`--spec-draft-n-max` drafts a step, `-ngld` its layers on the GPU, `-ctkd`/`-ctvd` its cache). Not loaded for a model with an MTP head, with `--parallel` above 1, or for a recurrent model with remote stages. Drafters that read the model's own context (DFlash, Eagle3, Gemma 4 assistant) are refused: that context is split over the stages |
+| env `CASCADE_DRAFT_CTX` | 32768 | context of the draft model (at most the server's); past it the draft model stops drafting |
+| env `CASCADE_DRAFT_GPU` | the card of the last layer | the card the draft model loads on, in the numbering of `--list-devices` |
 | `--cascade-mtp-cache same\|f16` | same | cache type of the MTP draft layer. f16 takes less memory at long context than a quantized cache plus the f16 copy its batches need, but its drafts read twice the bytes; the planner picks f16 only when a layout needs the memory |
 | env `GGML_CUDA_FA_GEMM_DEVICES` | from the probe | the CUDA cards (in the probe's numbering) that use GEMM attention, or `none`; overrides `GGML_CUDA_FA_GEMM`. The probe times every full-attention prompt chunk on a pre-Volta card both ways (`ms_pp`, `ms_pp_gemm`) and the planner writes this list into each machine's script. P100, Qwen3.5-4B, one layer's 1024-token chunk: 85 -> 75 ms at 8K, 199 -> 146 ms at 32K |
 | env `GGML_CUDA_FA_GEMM` | 1 | cuBLAS-GEMM attention for long prompt batches (128+ tokens over a 4096+ cache, dense attention) on pre-Volta cards. 1: the P100 (sm_60) only; 2: every pre-Volta card (consumer Pascal runs f16 at 1/64 rate: for measuring); 0: off. P100, Qwen3.5-4B, q8_0 cache: prompt reading at 64K 382 -> 562 t/s (+47%), 16K +2%, empty cache and decode unchanged |
@@ -47,6 +50,9 @@ On/off flags take `on` or `off`.
 | `--cascade-spec-pipe-depth N` | stages | draft batches in flight with `--cascade-spec-pipe` |
 | `--cascade-spec-cost on\|off` | off | size drafts by measured step cost |
 | `--cascade-mtp-rank on\|off` | off | log the rank of each drafted token |
+| **Media** | | |
+| `--mmproj FILE` | | image (and audio) input: the encoder runs on this machine, stage 0 takes its embeddings, later stages (also remote ones) take the stream rows at the media's positions. `--parallel 1` only; encoders that need non-causal attention are refused. `/props` reports the modalities |
+| env `CASCADE_MMPROJ_GPU` | the card of the last layer | the card the encoder runs on when `--mmproj-device` is not given |
 | **Sampling and cache** | | |
 | `--cascade-gpu-topk N` | 64 | candidates picked on the GPU; 0 copies all logits |
 | `--cascade-ckpt-every N` | 16384 | prompt tokens between state checkpoints |
@@ -70,6 +76,12 @@ On/off flags take `on` or `off`.
 | `--cuda-compact-chunked on\|off` | on | chunked attention over the selected keys |
 | `--cuda-cascade-fusion on\|off` | off | extra op fusion (sigmoid-mul-add, scale-silu) |
 | `--cuda-get-rows-full-block on\|off` | off | 256-thread `get_rows` blocks |
+| env `GGML_CUDA_DISABLE_TOP_K_WARP=1` | | turn off the one-warp top-k for rows up to 512 with k up to 32 |
+| env `GGML_CUDA_DISABLE_TOP_K_IOTA=1` | | turn off the plain index fill when top-k keeps the whole row |
+| env `GGML_CUDA_DISABLE_FUSE_SCALE_SILU=1` | | turn off the scale + SiLU fusion |
+| env `GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL=1` | | turn off the fused MoE tail (weighted expert sum + gated shared expert + residual) |
+| env `LLAMA_QWEN4EXP_HC_SHARED_SCALE=1` | | Qwen4: the hyper-connection inject scale as one shared multiply (the old graph) instead of folding it into the view |
+| env `LLAMA_QWEN4EXP_SHEXP_GATE_EARLY=1` | | Qwen4: the old node order for the shared expert and its gate |
 | **Profiling and the harness** | | |
 | `--cascade-prof A:B` | | CUDA profiler from step A to step B |
 | `--cascade-host-prof on\|off` | off | host-side timing log |
@@ -106,4 +118,7 @@ and `--p100-*` flags do nothing on other backends.
 | `--ram off\|HOST:PORT=GB,...` | each machine's free RAM as probed, less 2 GiB | RAM the plan may fill. Cards come first; when they run short, a MoE layer keeps its experts in RAM (the rest of it stays on its card), or whole layers run on the CPU, whichever the probe timed as faster. Only when nothing fits does a machine map the model and read the rest from storage as it runs. `off`: no layer weights in RAM |
 | `--scripts DIR` | | write `main.sh` (or `.cmd`) and one stage script per machine |
 | `--bin PATH` | the probed binary | engine binary the scripts run |
+| `--draft-model FILE` | | budget a draft model (`-md`) on the main machine's last card: its weights, an f16 cache at `--draft-ctx` and 256 MiB |
+| `--draft-ctx N` | 32768 | the draft model's context, as `CASCADE_DRAFT_CTX` |
+| `--mmproj FILE` | | budget a media encoder on the main machine's last card: its file size and 1 GiB |
 | `--json` | | also print the plan as JSON |
