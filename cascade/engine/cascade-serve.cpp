@@ -223,13 +223,11 @@ struct draft_model {
     bool decode_from(const std::vector<llama_token> & toks, size_t from) {
         for (size_t i = from; i < toks.size(); i += (size_t) n_ubatch) {
             const size_t n = std::min(toks.size() - i, (size_t) n_ubatch);
-            llama_batch b = llama_batch_init((int) n, 0, 1);
+            common_batch b(ctx);
             for (size_t j = 0; j < n; ++j) {
-                common_batch_add(b, toks[i + j], (llama_pos) (i + j), {0}, i + j + 1 == toks.size());
+                b.add(toks[i + j], (llama_pos) (i + j), 0, i + j + 1 == toks.size());
             }
-            const int rc = llama_decode(ctx, b);
-            llama_batch_free(b);
-            if (rc != 0) {
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
                 return false;
             }
             kept.insert(kept.end(), toks.begin() + i, toks.begin() + i + n);
