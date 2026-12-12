@@ -11,10 +11,10 @@ On/off flags take `on` or `off`.
 | **Layout** | | |
 | `--cascade-gpu-layers DEV=A-B,...` | | layers per card (`CUDA0`, `ROCm1`, `Vulkan0`, ... as `--list-devices` shows them), any card order; writes the matching `--device`, `-ot` and `--tensor-split`. A first item `CPU=A-B` runs those layers on the CPU, in RAM (writes `-ngl` too) |
 | `--cascade-ts A,B,C` | | tensor split when `-ts` is not given (the tuner's `--cascade-gpu-layers` is the measured way) |
-| `--cascade-split B1,B2,...` | | stage boundaries in layers |
-| `--cascade-remote I=HOST:PORT,...` | | stages run by another machine |
+| `--cascade-split B1,B2,...` | | stage boundaries in layers: stage *i* runs layers B(*i*-1) up to B(*i*), the last stage to the end; stage 0 (from layer 0) and the last stage run here |
+| `--cascade-remote I=HOST:PORT,...` | | stages another machine runs, by stage number, at its stage server's address; stages not listed run in this process |
 | `--cascade-remote-wait SEC` | 900 | how long to wait for a remote stage at start |
-| `--cascade-skip-tensors REGEX` | | weights this process never reads (layers another machine runs) |
+| `--cascade-skip-tensors REGEX` | | weights this process never reads (the layers the remote stages run); with an `=CPU` `-ot` rule for the same layers they take no memory. Example and the whole plan: [README, reading the plan's flags](../README.md#2b-let-the-tuner-pick-the-layout) |
 | `--cascade-net-f16 on\|off` | on | send stream rows as f16: half the bytes, not bit-exact (greedy output measured identical on the 24B) |
 | `--cascade-net-window N` | 2 | network requests in flight per stage |
 | `--cascade-pipe-lead N` | 4 | prompt chunks a stage may run ahead of the next |

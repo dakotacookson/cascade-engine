@@ -201,6 +201,40 @@ It prints the layout, the flags, its next best layouts and the draft vocabulary,
 stage script per machine (`.cmd` for a Windows machine) with your flags and the planned layout. Start the stage
 scripts, then `main.sh`. If the best layout uses only some machines, it says so and writes only their scripts.
 
+**Reading the plan's flags.** A real plan from the farm: Qwen3.8-Flash-Next (48 layers, 0-47) at 128K over
+aibox1 (main), Winbox and aibox3. The tuner wrote these next to the usual flags:
+
+```bash
+--cascade-split 15,26,41
+--cascade-remote 1=10.0.0.112:51124,2=10.0.0.36:51201
+--cascade-gpu-layers CUDA1=0-6,CUDA0=7-14,CUDA2=41-47
+--cascade-skip-tensors '^blk\.(15|16|...|40)\.'
+--override-tensor 'per_layer_token_embd=CPU,^blk\.(15|16|...|40)\.=CPU'
+```
+
+| Layers | Stage | Runs on |
+|:---|:---:|:---|
+| 0-6, 7-14 | 0 | aibox1, CUDA1 then CUDA0 |
+| 15-25 | 1 | Winbox (10.0.0.112) |
+| 26-40 | 2 | aibox3 (10.0.0.36) |
+| 41-47, output head | 3 | aibox1, CUDA2 |
+
+- `--cascade-split` lists where one stage hands over to the next: stage *i* runs layers B(*i*-1) up to B(*i*), and the
+  last stage runs to the end. Here 0-14, 15-25, 26-40 and 41-47.
+- `--cascade-remote` names the stages another machine runs, by stage number, with the address of its stage server.
+  Stages it does not list (0 and 3 here) run in this process. The main machine always holds the first layers and
+  the last ones with the output head, so a token starts and ends here.
+- `--cascade-gpu-layers` puts this machine's own layers on its cards, in any card order. Each card holds the weights
+  and the cache of its layers.
+- `--cascade-skip-tensors` names the layers this machine never runs, so it does not read them: without it the main
+  machine would load the whole model, from a network share too. The `=CPU` override rule for the same layers keeps
+  llama.cpp from reserving card memory for them; skipped, they take no memory at all.
+- `per_layer_token_embd=CPU` is the model's own rule, kept: a large lookup table read a few rows per token, so RAM.
+
+Each stage machine runs its stage script (`plan/stage-HOST-PORT.sh` or `.cmd`) with the same model and the layers of
+its stage. The planner leaves out a machine whose network round trip costs more than its layers save; here Aibox2
+(GTX 1080), probed and offered, was left out.
+
 The server has no built-in layout: the tuner is how you get one. Its scripts always place the layers explicitly with
 `--cascade-gpu-layers`, also for one machine and for one card.
 
