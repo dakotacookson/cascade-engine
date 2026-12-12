@@ -1413,6 +1413,44 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    // from shinbunbun/llama-cpp-p100-patches (MIT) 60: the shared expert's matmuls go before the routed experts and
+    // its SIGMOID -> MUL -> ADD right after their reduction, so CUDA folds the gated add into the reduction kernel
+    // (LLAMA_QWEN4EXP_SHEXP_GATE_EARLY=1: the shared expert after the routed experts, as before)
+    static const bool gate_early = getenv("LLAMA_QWEN4EXP_SHEXP_GATE_EARLY") && atoi(getenv("LLAMA_QWEN4EXP_SHEXP_GATE_EARLY"));
+
+    // shared experts, as in the Qwen3Next reference
+    auto build_shexp = [&](ggml_tensor *& ffn_shexp, ggml_tensor *& shared_gate) {
+        ffn_shexp =
+            build_ffn(cur,
+                model.layers[il].ffn_up_shexp, NULL,
+                model.layers[il].ffn_gate_shexp, NULL,
+                model.layers[il].ffn_down_shexp, NULL,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "ffn_shexp", il);
+
+        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
+        shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        cb(shared_gate, "shared_expert_gate", il);
+    };
+    auto gate_shexp = [&](ggml_tensor * ffn_shexp, ggml_tensor * shared_gate) {
+        shared_gate = ggml_sigmoid(ctx0, shared_gate);
+        cb(shared_gate, "shared_expert_gate_sigmoid", il);
+
+        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+        cb(ffn_shexp, "ffn_shexp_gated", il);
+        return ffn_shexp;
+    };
+
+    const bool has_shexp = model.layers[il].ffn_up_shexp != nullptr;
+    ggml_tensor * ffn_shexp   = nullptr;
+    ggml_tensor * shared_gate = nullptr;
+    if (has_shexp && !gate_early) {
+        build_shexp(ffn_shexp, shared_gate);
+        ggml_build_forward_expand(gf, ffn_shexp);
+        ggml_build_forward_expand(gf, shared_gate);
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1427,26 +1465,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             nullptr, model.layers[il].ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
 
-    // shared experts, as in the Qwen3Next reference
-    if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL,
-                model.layers[il].ffn_gate_shexp, NULL,
-                model.layers[il].ffn_down_shexp, NULL,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
-
-        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
-        cb(shared_gate, "shared_expert_gate", il);
-
-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
-        cb(shared_gate, "shared_expert_gate_sigmoid", il);
-
-        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
-        cb(ffn_shexp, "ffn_shexp_gated", il);
+    if (has_shexp) {
+        if (gate_early) {
+            build_shexp(ffn_shexp, shared_gate);
+        }
+        ffn_shexp = gate_shexp(ffn_shexp, shared_gate);
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);

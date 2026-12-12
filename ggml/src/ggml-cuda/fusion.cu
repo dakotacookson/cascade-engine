@@ -1351,6 +1351,106 @@ static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor *
     return a0 < b1 && b0 < a1;
 }
 
+// from shinbunbun/llama-cpp-p100-patches (MIT) 60
+// the MoE reduction with its neighbours (see ggml_cuda_op_moe_weighted_reduction_ext):
+//   [ADD(experts, experts2)] MUL, VIEW..., ADD... [UNARY(SIGMOID, gate), MUL(shexp, sigmoid), ADD(reduction, MUL)]
+// with at least one optional part; a prompt ubatch keeps its kernels so the alloc deps do not grow the compute buffer
+struct ggml_cuda_moe_ffn_tail_match {
+    ggml_cuda_moe_weighted_reduction_match red;
+    const ggml_tensor * experts2   = nullptr; // null without the leading ADD
+    const ggml_tensor * shexp      = nullptr; // null without the gated shared expert
+    const ggml_tensor * gate       = nullptr;
+    ggml_tensor *       dst        = nullptr;
+    int                 node_count = 0;
+};
+
+static constexpr int64_t GGML_CUDA_MOE_FFN_TAIL_MAX_TOKENS = 32;
+
+static bool ggml_cuda_match_moe_ffn_tail(const ggml_cgraph * cgraph, int node_idx, ggml_cuda_moe_ffn_tail_match & out) {
+    const ggml_tensor * node = cgraph->nodes[node_idx];
+    if (node->op != GGML_OP_ADD && node->op != GGML_OP_MUL) {
+        return false;
+    }
+
+    const ggml_tensor * add0  = node->op == GGML_OP_ADD ? node : nullptr;
+    const int           start = add0 ? node_idx + 1 : node_idx;
+    if (start >= cgraph->n_nodes || !ggml_cuda_match_moe_weighted_reduction(cgraph, start, out.red)) {
+        return false;
+    }
+
+    const ggml_tensor * experts  = out.red.experts;
+    const ggml_tensor * experts2 = nullptr;
+    if (add0) {
+        if (experts != add0) {
+            return false;
+        }
+        const ggml_tensor * a = add0->src[0];
+        const ggml_tensor * b = add0->src[1];
+        if (!a || !b || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || add0->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(add0) ||
+                !ggml_are_same_shape(a, add0) || !ggml_are_same_shape(b, add0)) {
+            return false;
+        }
+        experts  = a;
+        experts2 = b;
+    }
+
+    const ggml_tensor * red_dst  = out.red.dst;
+    const int64_t       n_tokens = red_dst->ne[1];
+    if (n_tokens > GGML_CUDA_MOE_FFN_TAIL_MAX_TOKENS) {
+        return false;
+    }
+
+    int last = start + out.red.node_count - 1;
+
+    const ggml_tensor * shexp = nullptr;
+    const ggml_tensor * gate  = nullptr;
+    if (last + 3 < cgraph->n_nodes) {
+        const ggml_tensor * sig = cgraph->nodes[last + 1];
+        const ggml_tensor * mul = cgraph->nodes[last + 2];
+        const ggml_tensor * add = cgraph->nodes[last + 3];
+        if (sig->op == GGML_OP_UNARY && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID && sig->type == GGML_TYPE_F32 &&
+                mul->op == GGML_OP_MUL && mul->type == GGML_TYPE_F32 && add->op == GGML_OP_ADD && add->type == GGML_TYPE_F32) {
+            const ggml_tensor * g  = sig->src[0];
+            const ggml_tensor * sh = mul->src[0] == sig ? mul->src[1] : mul->src[1] == sig ? mul->src[0] : nullptr;
+            const bool add_ok = (add->src[0] == red_dst && add->src[1] == mul) || (add->src[1] == red_dst && add->src[0] == mul);
+            if (sh && add_ok && g->type == GGML_TYPE_F32 && ggml_is_contiguous(g) && g->ne[0] == 1 && ggml_nelements(g) == n_tokens &&
+                    ggml_is_contiguous(sig) && ggml_are_same_shape(sig, g) &&
+                    sh->type == GGML_TYPE_F32 && ggml_is_contiguous(sh) && ggml_are_same_shape(sh, red_dst) &&
+                    ggml_are_same_shape(mul, red_dst) && ggml_are_same_shape(add, red_dst) && ggml_is_contiguous(add)) {
+                shexp = sh;
+                gate  = g;
+                last += 3;
+            }
+        }
+    }
+
+    if (!experts2 && !shexp) {
+        return false;
+    }
+
+    const int count = last - node_idx + 1;
+    if (count >= 32) {
+        return false; // ggml_can_fuse_subgraph takes fewer than 32 nodes
+    }
+    std::vector<ggml_op> ops(count);
+    for (int j = 0; j < count; ++j) {
+        ops[j] = cgraph->nodes[node_idx + j]->op;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, count, ops.data(), &last, 1)) {
+        return false;
+    }
+
+    out.red.experts = experts;
+    out.experts2    = experts2;
+    out.shexp       = shexp;
+    out.gate        = gate;
+    out.dst         = cgraph->nodes[last];
+    out.node_count  = count;
+    return true;
+}
+
+
 // a dimension of src broadcasts to dst if it is 1 or equal
 static bool ggml_cuda_can_bcast_to(const ggml_tensor * src, const ggml_tensor * dst, int first_dim) {
     for (int d = first_dim; d < GGML_MAX_DIMS; ++d) {
@@ -2074,6 +2174,24 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    static const bool disable_moe_tail = (getenv("GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL") && atoi(getenv("GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL")));
+    if (!disable_moe_tail && (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL)) {
+        ggml_cuda_moe_ffn_tail_match t;
+        if (ggml_cuda_match_moe_ffn_tail(cgraph, i, t)) {
+            const int  output_idx = i + t.node_count - 1;
+            bool       ok         = ggml_cuda_check_fusion_memory_ranges(cgraph, i, t.node_count, &output_idx, 1);
+            // the split inputs are leafs, which the range check skips
+            for (const ggml_tensor * src : { t.red.experts, t.experts2, t.red.expert_scale, t.red.weights, t.shexp, t.gate }) {
+                ok = ok && (src == nullptr || !ggml_cuda_tensors_overlap(t.dst, src));
+            }
+            if (ok) {
+                ggml_cuda_op_moe_weighted_reduction_ext(*cuda_ctx, t.red.experts, t.experts2, t.red.expert_scale,
+                        t.red.weights, t.shexp, t.gate, t.dst);
+                return t.node_count - 1;
+            }
+        }
+    }
+
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
@@ -2643,6 +2761,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 continue;
             }
         }
+
+            static const bool disable_moe_tail = (getenv("GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL") && atoi(getenv("GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL")));
+            ggml_cuda_moe_ffn_tail_match tail;
+            if (!disable_moe_tail && ggml_cuda_match_moe_ffn_tail(cgraph, i, tail)) {
+                for (const ggml_tensor * t : { tail.red.experts, tail.experts2, tail.red.expert_scale, tail.red.weights, tail.shexp, tail.gate }) {
+                    if (t != nullptr) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), tail.dst);
+                    }
+                }
+                i += tail.node_count - 1;
+                continue;
+            }
+
 
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
