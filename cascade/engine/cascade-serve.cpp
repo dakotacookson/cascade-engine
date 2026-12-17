@@ -19,7 +19,7 @@
 // DeltaNet state cannot be rolled back far). Checkpoints are saved at the start of the last assistant turn and before
 // the last prompt token, which covers regenerate and the next turn of a chat.
 //
-// Endpoints: /health, /v1/models, /models, /props, /v1/chat/completions, /chat/completions. logprobs / top_logprobs /
+// Endpoints: /health, /v1/models, /models, /props, /v1/chat/completions, /chat/completions, /v1/messages(/count_tokens). logprobs / top_logprobs /
 // n_probs come from the GPU top-k candidates (full rows when the request needs llama.cpp's sampler or more than
 // CASCADE_GPU_TOPK of them); such requests do not draft. The model's recommended sampling (GGUF general.sampling.*)
 // is the default, as in llama-server.
@@ -1414,7 +1414,8 @@ struct engine {
                 return;
             }
             gs.n_gen++;
-            if (llama_vocab_is_eog(vocab, t) || !on_tok(t, tp) || (n_max >= 0 && gs.n_gen >= n_max) || g_stop) {
+            // on_tok sees an end token too, so the request can tell a natural stop from the length limit
+            if (!on_tok(t, tp) || llama_vocab_is_eog(vocab, t) || (n_max >= 0 && gs.n_gen >= n_max) || g_stop) {
                 go = false;
             }
         };
@@ -2916,9 +2917,14 @@ int main(int argc, char ** argv) {
         auto sess = std::make_shared<common_chat_session>();
         auto tp   = std::make_shared<task_params>();
         bool stream = false, include_usage = false;
+        // /v1/messages: llama-server's Anthropic conversion in, its Anthropic formatting out
+        const bool anth = req.path.rfind("/v1/messages", 0) == 0;
         std::vector<raw_buffer> files;
         try {
             json body = json::parse(req.body);
+            if (anth) {
+                body = server_chat_convert_anthropic_to_oai(body);
+            }
             stream = json_value(body, "stream", false);
             include_usage = json_value(json_value(body, "stream_options", json::object()), "include_usage", false);
             json lp = oaicompat_chat_params_parse(eng->vocab, body, chat_opt, files, *sess);
@@ -3039,13 +3045,15 @@ int main(int argc, char ** argv) {
         const int64_t created = (int64_t) std::time(nullptr);
 
         // the whole request: generation, stop strings, parsing; emit(json) sends one stream chunk
+        const int n_prompt_in = (int) prompt->size();
         auto run = [&eng, &eng_mtx, sess, prompt, media, pk, smpl, n_max, n_probs, post_probs, stops, preserved, id, created, model_name, stream,
-                    include_usage]
+                    include_usage, anth, n_prompt_in]
                 (const std::function<bool(const json &)> & emit, json * final_out) {
             common_chat_input gen_in;
             size_t sent = 0;
             bool stopped_word = false, stopped_eos = false, client_gone = false;
-            std::string err;
+            std::string err, stop_word;
+            bool a_think = false, a_text = false; // Anthropic content blocks already opened
             std::vector<std::string> tc_ids;
             common_chat_msg prev = sess->msg();
             std::vector<completion_token_output> probs_all; // logprobs of every token
@@ -3067,6 +3075,26 @@ int main(int argc, char ** argv) {
                     return true;
                 }
                 const auto diffs = common_chat_msg_diff::compute_diffs(prev, cur);
+                if (anth) {
+                    server_task_result_cmpl_partial p;
+                    p.res_type = TASK_RESPONSE_TYPE_ANTHROPIC;
+                    p.n_decoded = 2; // message_start was sent before the first token
+                    p.n_prompt_tokens = n_prompt_in;
+                    p.n_prompt_tokens_cache = 0;
+                    p.oaicompat_cmpl_id = id;
+                    p.oaicompat_model = model_name;
+                    p.oaicompat_msg_diffs = diffs;
+                    p.thinking_block_started = a_think;
+                    p.text_block_started = a_text;
+                    p.anthropic_has_reasoning = !cur.reasoning_content.empty();
+                    const json ev = p.to_json_anthropic();
+                    for (const auto & d : diffs) {
+                        a_think = a_think || !d.reasoning_content_delta.empty();
+                        a_text  = a_text  || !d.content_delta.empty();
+                    }
+                    prev = cur;
+                    return ev.empty() || emit(ev);
+                }
                 for (size_t i = 0; i < diffs.size(); ++i) {
                     json c = chunk(server_chat_msg_diff_to_json_oaicompat(diffs[i]), nullptr);
                     if (i + 1 == diffs.size() && probs_sent < probs_all.size()) {
@@ -3083,12 +3111,24 @@ int main(int argc, char ** argv) {
             auto fail = [&](const std::string & msg) {
                 const json e = error_json(500, msg, "server_error");
                 if (stream) {
-                    emit(e);
+                    emit(anth ? json{{"event", "error"}, {"data", e}} : e);
                 } else {
                     *final_out = e;
                 }
             };
-            if (stream && !emit(chunk(json{{"role", "assistant"}, {"content", nullptr}}, nullptr))) {
+            if (stream && anth) {
+                const json start = json{{"event", "message_start"}, {"data", {
+                    {"type", "message_start"},
+                    {"message", {
+                        {"id", id}, {"type", "message"}, {"role", "assistant"}, {"content", json::array()}, {"model", model_name},
+                        {"stop_reason", nullptr}, {"stop_sequence", nullptr},
+                        {"usage", {{"cache_read_input_tokens", 0}, {"input_tokens", n_prompt_in}, {"output_tokens", 0}}},
+                    }},
+                }}};
+                if (!emit(start)) {
+                    return;
+                }
+            } else if (stream && !emit(chunk(json{{"role", "assistant"}, {"content", nullptr}}, nullptr))) {
                 return;
             }
 
@@ -3118,6 +3158,7 @@ int main(int argc, char ** argv) {
                         const size_t at = text.find(s, from);
                         if (at != std::string::npos && at < end) {
                             end = at;
+                            stop_word = s;
                             stopped_word = true;
                         }
                     }
@@ -3194,6 +3235,27 @@ int main(int argc, char ** argv) {
             }
             msg.set_tool_call_ids(tc_ids, gen_tool_call_id);
             const std::string finish = (stopped_word || stopped_eos) ? (msg.tool_calls.empty() ? "stop" : "tool_calls") : "length";
+            if (anth) {
+                if (stream && !push_diffs(msg)) {
+                    return;
+                }
+                server_task_result_cmpl_final f;
+                f.res_type = TASK_RESPONSE_TYPE_ANTHROPIC;
+                f.stop = stopped_eos ? STOP_TYPE_EOS : (stopped_word ? STOP_TYPE_WORD : STOP_TYPE_LIMIT);
+                f.stopping_word = stopped_eos ? std::string() : stop_word;
+                f.n_decoded = gs.n_gen;
+                f.n_prompt_tokens = gs.n_prompt;
+                f.n_prompt_tokens_cache = gs.n_cache;
+                f.oaicompat_cmpl_id = id;
+                f.oaicompat_model = model_name;
+                f.oaicompat_msg = msg;
+                if (stream) {
+                    emit(f.to_json_anthropic_stream()); // the diffs went out above: this closes the blocks and the message
+                } else {
+                    *final_out = f.to_json_anthropic();
+                }
+                return;
+            }
             if (stream) {
                 if (!push_diffs(msg)) {
                     return;
@@ -3233,24 +3295,47 @@ int main(int argc, char ** argv) {
             return;
         }
         res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider("text/event-stream", [run](size_t, httplib::DataSink & sink) {
+        res.set_chunked_content_provider("text/event-stream", [run, anth](size_t, httplib::DataSink & sink) {
             auto write = [&](const json & j) {
-                const std::string s = "data: " + j.dump() + "\n\n";
+                const std::string s = anth ? format_anthropic_sse(j) : "data: " + j.dump() + "\n\n";
                 return sink.write(s.data(), s.size());
             };
             try {
                 run(write, nullptr);
             } catch (const std::exception & ex) {
-                write(error_json(500, ex.what(), "server_error"));
+                const json e = error_json(500, ex.what(), "server_error");
+                write(anth ? json{{"event", "error"}, {"data", e}} : e);
             }
-            const std::string done = "data: [DONE]\n\n";
-            sink.write(done.data(), done.size());
+            if (!anth) {
+                const std::string done = "data: [DONE]\n\n";
+                sink.write(done.data(), done.size());
+            }
             sink.done();
             return true;
         });
     };
     svr.Post("/v1/chat/completions", chat);
     svr.Post("/chat/completions", chat);
+    svr.Post("/v1/messages", chat);
+    svr.Post("/v1/messages/count_tokens", [&](const httplib::Request & req, httplib::Response & res) {
+        try {
+            json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
+            std::vector<raw_buffer> files;
+            common_chat_session sess;
+            oaicompat_chat_params_parse(eng->vocab, body, chat_opt, files, sess);
+            size_t n = 0;
+            if (files.empty()) {
+                n = common_tokenize(eng->vocab, sess.prompt().str(), true, true).size();
+            } else if (eng->mctx) {
+                n = process_mtmd_prompt(eng->mctx.get(), sess.prompt().str(), files, mtmd_helper_init_opt_default(), false).size();
+            } else {
+                throw std::invalid_argument("images and audio need --mmproj on llama-cascade-server");
+            }
+            send_json(res, json{{"input_tokens", (int64_t) n}}, 200);
+        } catch (const std::exception & ex) {
+            send_json(res, error_json(400, ex.what(), "invalid_request_error"), 400);
+        }
+    });
 
     std::signal(SIGINT,  [](int) { g_stop = true; if (g_svr) g_svr->stop(); });
     std::signal(SIGTERM, [](int) { g_stop = true; if (g_svr) g_svr->stop(); });
