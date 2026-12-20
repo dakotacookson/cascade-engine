@@ -47,6 +47,7 @@
 #include <cpp-httplib/httplib.h>
 
 #include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -2758,11 +2759,55 @@ int main(int argc, char ** argv) {
                 mp.image_max_tokens = params.image_max_tokens;
                 mp.media_marker     = get_media_marker();
                 if (!mp.device && mp.use_gpu) {
-                    const int di = env_int("CASCADE_MMPROJ_GPU", llama_cascade_layer_dev(model, llama_model_n_layer(model) - 1));
-                    char name[256] = {0}, desc[256] = {0};
-                    size_t fr = 0, tot = 0;
-                    if (di >= 0 && llama_cascade_dev_info(model, di, name, sizeof(name), desc, sizeof(desc), &fr, &tot)) {
+                    // the planner budgets the encoder on the card of the last layers; check it really has room
+                    // (a plan made before the mmproj was added has none) and otherwise take the card with the most
+                    // free memory, or the CPU, instead of failing the whole load on a cudaMalloc
+                    size_t need = 0;
+                    {
+                        FILE * f = std::fopen(params.mmproj.path.c_str(), "rb");
+                        if (f) { std::fseek(f, 0, SEEK_END); need = (size_t) std::max(0L, std::ftell(f)); std::fclose(f); }
+                    }
+                    need += (size_t) env_int("CASCADE_MMPROJ_BUF_MIB", 1024) << 20; // encoder compute buffer, a large image
+                    const int n_dev = llama_cascade_n_devices(model);
+                    int want = env_int("CASCADE_MMPROJ_GPU", -1);
+                    if (want < 0) {
+                        for (int il = llama_model_n_layer(model) - 1; il >= 0 && want < 0; --il) {
+                            want = llama_cascade_layer_dev(model, il);
+                        }
+                    }
+                    int pick = -1, best = -1;
+                    size_t best_free = 0;
+                    for (int i = 0; i < n_dev; ++i) {
+                        char name[256] = {0}, desc[256] = {0};
+                        size_t fr = 0, tot = 0;
+                        if (!llama_cascade_dev_info(model, i, name, sizeof(name), desc, sizeof(desc), &fr, &tot)) {
+                            continue;
+                        }
+                        LOG_INF("cascade-serve: media encoder candidate %d %s: %zu MiB free, needs %zu MiB%s\n", i, name,
+                                fr >> 20, need >> 20, i == want ? " (card of the last layers)" : "");
+                        if (i == want && fr >= need) {
+                            pick = i;
+                        }
+                        if (fr >= need && fr > best_free) {
+                            best = i;
+                            best_free = fr;
+                        }
+                    }
+                    if (pick < 0 && best >= 0) {
+                        LOG_WRN("cascade-serve: the card of the last layers has no room for the media encoder, using card %d"
+                                " (re-tune with the mmproj so the plan budgets it)\n", best);
+                        pick = best;
+                    }
+                    if (pick >= 0) {
+                        char name[256] = {0}, desc[256] = {0};
+                        size_t fr = 0, tot = 0;
+                        llama_cascade_dev_info(model, pick, name, sizeof(name), desc, sizeof(desc), &fr, &tot);
                         mp.device = ggml_backend_dev_by_name(name);
+                        LOG_INF("cascade-serve: media encoder goes on %s\n", name);
+                    } else {
+                        LOG_WRN("cascade-serve: no card has %zu MiB free for the media encoder, encoding images on the CPU"
+                                " (re-tune with the mmproj so the plan budgets it)\n", need >> 20);
+                        mp.use_gpu = false;
                     }
                 }
                 e->mctx.reset(mtmd_init_from_file(params.mmproj.path.c_str(), model, mp));
