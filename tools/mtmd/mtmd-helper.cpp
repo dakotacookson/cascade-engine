@@ -424,6 +424,23 @@ static bool is_webp_file(const unsigned char * buf, size_t len) {
     return len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0;
 }
 
+static bool is_svg_file(const unsigned char * buf, size_t len) {
+    // SVG is XML text: an optional BOM, declaration or comments, then an <svg element near the start
+    const size_t n = std::min<size_t>(len, 4096);
+    size_t i = 0;
+    if (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) {
+        i = 3;
+    }
+    while (i < n && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+        i++;
+    }
+    if (i >= n || buf[i] != '<') {
+        return false;
+    }
+    const std::string head(reinterpret_cast<const char *>(buf) + i, n - i);
+    return head.find("<svg") != std::string::npos;
+}
+
 static mtmd_bitmap * decode_still_image(const char * path, const unsigned char * buf, size_t len, bool placeholder,
                                         const mtmd_helper_video_init_params & params);
 static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * path, const unsigned char * buf, size_t len,
@@ -471,11 +488,11 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         // otherwise, fallthrough to video decoding (if supported)
     }
 
-    // stb_image does not support webp; decode it with the video decoder as a single frame
-    if (!result && is_webp_file(buf, len)) {
+    // stb_image reads neither webp nor svg; decode them with the video decoder as a single frame
+    if (!result && (is_webp_file(buf, len) || is_svg_file(buf, len))) {
         result = decode_still_image(fname, buf, len, placeholder, opt.video_params);
         if (!result) {
-            LOG_ERR("%s: failed to decode webp buffer\n", __func__);
+            LOG_ERR("%s: failed to decode the webp or svg buffer (svg needs ffmpeg built with librsvg)\n", __func__);
             return {nullptr, nullptr};
         }
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
@@ -970,7 +987,7 @@ int32_t mtmd_helper_get_media_meta(const unsigned char * buf, size_t len, mtmd_h
 
     // webp (not read by stb_image) and video go through the video decoder
     mtmd_helper_video_init_params params = opt.video_params;
-    const bool is_webp = is_webp_file(buf, len);
+    const bool is_webp = is_webp_file(buf, len) || is_svg_file(buf, len); // still images
     if (is_webp && video_builtin_decoder()) {
         params.decoder = nullptr; // see decode_still_image()
     }
