@@ -2601,6 +2601,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (value == "none") {
                 params.mmproj_use_gpu = false;
                 params.mmproj_device  = nullptr;
+                params.mmproj_device_set = true;
                 return;
             }
             auto devices = parse_device_list(value);
@@ -2610,6 +2611,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.mmproj_use_gpu = true;
             params.mmproj_device  = devices.front();
+            params.mmproj_device_set = true;
         }
     ).set_examples(mmproj_examples).set_env("MTMD_BACKEND_DEVICE")); // no LLAMA_ARG_ prefix for backward compatibility reason
     add_opt(common_arg(

@@ -4907,6 +4907,10 @@ int32_t llama_cascade_layer_kind(const llama_model * model, int32_t il) {
     return (model->hparams.is_recr(il) ? 1 : 0) | (l.ffn_gate_exps || l.ffn_up_exps ? 2 : 0) | (model->hparams.is_swa(il) ? 4 : 0);
 }
 
+int32_t llama_cascade_n_devices(const llama_model * model) {
+    return (int32_t) model->devices.size();
+}
+
 bool llama_cascade_dev_info(const llama_model * model, int32_t i, char * name, size_t name_size, char * desc, size_t desc_size,
                             size_t * free, size_t * total) {
     if (i < 0 || (size_t) i >= model->devices.size()) {
