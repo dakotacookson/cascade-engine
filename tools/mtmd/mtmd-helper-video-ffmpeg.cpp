@@ -133,11 +133,29 @@ float parse_rational(const char * s) {
     return 0.0f;
 }
 
+static bool looks_like_svg(const unsigned char * buf, size_t len) {
+    // SVG is XML text: an optional BOM, declaration or comments, then an <svg element near the start
+    const size_t n = std::min<size_t>(len, 4096);
+    size_t i = 0;
+    if (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) {
+        i = 3;
+    }
+    while (i < n && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+        i++;
+    }
+    if (i >= n || buf[i] != '<') {
+        return false;
+    }
+    const std::string head(reinterpret_cast<const char *>(buf) + i, n - i);
+    return head.find("<svg") != std::string::npos;
+}
+
 struct ffmpeg_video {
     std::string path;
     std::vector<uint8_t> input_buf; // non-empty when opened from a buffer
     std::string ffmpeg_bin;
     std::string ffprobe_bin;
+    std::string in_fmt; // -f for the input when ffmpeg cannot tell it from the data (SVG on a pipe)
 
     uint32_t src_width     = 0;
     uint32_t src_height    = 0;
@@ -154,20 +172,24 @@ struct ffmpeg_video {
         return !input_buf.empty();
     }
 
-    bool probe(mtmd_helper_video_stream_info & info) {
+    bool probe_once(mtmd_helper_video_stream_info & info, bool side_data, int & sar_num, int & sar_den, int & rotation) {
         // cache: makes stdin seekable; without it ffprobe reports width/height 0
         // for mp4 files whose moov atom sits at the end
         const char * input_arg = is_buf_input() ? "cache:pipe:0" : path.c_str();
         std::vector<const char *> cmd = {
             ffprobe_bin.c_str(),
             "-v", "quiet",
-            "-show_entries", "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time:stream_side_data=rotation",
+            "-show_entries", side_data ? "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time:stream_side_data=rotation"
+                      : "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time",
             "-select_streams", "v:0",
             "-of", "default=noprint_wrappers=1",
         };
         if (is_buf_input()) {
             // remove the 64KB read-ahead limit of cache:, or else ffprobe cannot reach a moov atom at end of file
             cmd.insert(cmd.end(), {"-read_ahead_limit", "-1"});
+        }
+        if (!in_fmt.empty()) {
+            cmd.insert(cmd.end(), {"-f", in_fmt.c_str()});
         }
         cmd.insert(cmd.end(), {input_arg, nullptr});
 
@@ -189,9 +211,6 @@ struct ffmpeg_video {
             probe_sp.start_feeder(input_buf);
         }
 
-        int sar_num  = 1;
-        int sar_den  = 1;
-        int rotation = 0;
         char line[256];
         FILE * fp = probe_sp.stdout_pipe();
 
@@ -226,6 +245,23 @@ struct ffmpeg_video {
         }
 
         probe_sp.stop();
+        return true;
+    }
+
+    bool probe(mtmd_helper_video_stream_info & info) {
+        int sar_num  = 1;
+        int sar_den  = 1;
+        int rotation = 0;
+        const mtmd_helper_video_stream_info info0 = info;
+        // ffprobe before 5.0 has no stream_side_data section and rejects the whole query: ask again without it
+        if (!probe_once(info, true, sar_num, sar_den, rotation) || info.width == 0) {
+            info     = info0;
+            sar_num  = sar_den = 1;
+            rotation = 0;
+            if (!probe_once(info, false, sar_num, sar_den, rotation)) {
+                return false;
+            }
+        }
 
         // ffmpeg gives frames of the encoded size; the displayed size also has the pixel aspect ratio applied
         src_width  = info.width;
@@ -282,6 +318,10 @@ struct ffmpeg_video {
             // remove the 64KB read-ahead limit of cache:, or else ffmpeg cannot reach a moov atom at end of file
             cmd.push_back("-read_ahead_limit");
             cmd.push_back("-1");
+        }
+        if (!in_fmt.empty()) {
+            cmd.push_back("-f");
+            cmd.push_back(in_fmt.c_str());
         }
         cmd.push_back("-i");
         // cache:pipe:0 wraps stdin with a seekable in-memory cache, letting ffmpeg seek
@@ -373,6 +413,11 @@ void * ffmpeg_open(void * user_data, const char * path, const unsigned char * bu
         v->input_buf.assign(buf, buf + len);
     } else if (path) {
         v->path = path;
+    }
+    if (buf && len > 0 ? looks_like_svg(buf, len) : (path && std::string(path).size() > 4 &&
+            (std::string(path).compare(std::string(path).size() - 4, 4, ".svg") == 0 ||
+             std::string(path).compare(std::string(path).size() - 4, 4, ".SVG") == 0))) {
+        v->in_fmt = "svg_pipe"; // ffmpeg rasterizes it with librsvg, when it is built with it
     }
     if (!v->probe(*info)) {
         LOG_ERR("%s: ffprobe failed for '%s' (is ffprobe in PATH?)\n", __func__, v->is_buf_input() ? "<buffer>" : v->path.c_str());

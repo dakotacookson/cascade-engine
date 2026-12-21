@@ -606,6 +606,8 @@ extern "C" {
     // what layer il computes, for timing one layer of each kind: bit 0 recurrent, bit 1 MoE experts, bit 2 sliding window
     LLAMA_API int32_t llama_cascade_layer_kind(const struct llama_model * model, int32_t il);
     // name, description and memory of device i in the numbering of llama_cascade_layer_dev, false if out of range
+    // number of devices the model was loaded with (the index range of llama_cascade_dev_info)
+    LLAMA_API int32_t llama_cascade_n_devices(const struct llama_model * model);
     LLAMA_API bool    llama_cascade_dev_info(const struct llama_model * model, int32_t i, char * name, size_t name_size,
                                              char * desc, size_t desc_size, size_t * free, size_t * total);
     // input stream for the next llama_decode of a stage with cascade_il_begin > 0: [n_tokens][n_hc], copied
