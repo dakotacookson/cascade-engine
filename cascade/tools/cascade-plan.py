@@ -425,6 +425,22 @@ def hybrid_layers(layout, info, kinds):
     return {m: sorted(v) for m, v in out.items()}
 
 
+def ram_free_budget(rep):
+    """bytes of RAM free on the machine when probed, less RAM_SPARE, whatever --ram says"""
+    return max(0, rep.get("host", {}).get("ram_free", 0) - RAM_SPARE)
+
+
+def host_tables(layout, rep_of):
+    """bytes of the tables (embeddings) each machine keeps in RAM for the layers it holds"""
+    span, out = {}, {}
+    for c, a, b in layout:
+        span.setdefault(c.machine, set()).update(range(a, b + 1))
+    for m, ls in span.items():
+        out[m] = sum(t["bytes"] for t in rep_of[m].get("inputs", [])
+                     if t.get("host") and (not t["used_by"] or ls & set(t["used_by"])))
+    return out
+
+
 def ram_use(layout, info, rep_of, kinds, wbytes, args):
     """RAM each machine fills: experts kept in RAM, layers on its CPU (weights, cache, compute) and the tables its
     layers read (embeddings: on the machine with the layers that use them, everywhere when the report does not say)"""
@@ -1017,12 +1033,13 @@ def run(args):
     split_ok = set(main_rep["split_ok"]) if "split_ok" in main_rep else None
     if split_ok is not None and remotes and not split_ok:
         print("the probe found no layer boundary this model can be split at: planning one machine only\n")
-    main_cards = [Card(0, main_rep, d["dev"], args) for d in main_rep["devices"]]
-    remote_cards = [[Card(m + 1, rep, d["dev"], args) for d in rep["devices"]] for m, (rep, _) in enumerate(remotes)]
-    rep_of = [main_rep] + [rep for rep, _ in remotes]
+    # label the reports first: a card reads its machine's --ram limit by that label
     main_rep["_label"] = main_label
     for rep, host in remotes:
         rep["_label"] = host
+    main_cards = [Card(0, main_rep, d["dev"], args) for d in main_rep["devices"]]
+    remote_cards = [[Card(m + 1, rep, d["dev"], args) for d in rep["devices"]] for m, (rep, _) in enumerate(remotes)]
+    rep_of = [main_rep] + [rep for rep, _ in remotes]
     if args.ram_limits:
         bad = set(args.ram_limits) - {r["_label"] for r in rep_of}
         if bad:
@@ -1142,7 +1159,11 @@ def run(args):
             return None
         ms, layout, info = r
         use = ram_use(layout, info, rep_of, kinds, wbytes, args)
-        over = {m: u for m, u in use.items() if u > ram_budget(rep_of[m], args, m) and rep_of[m].get("host", {}).get("ram_free")}
+        tables = host_tables(layout, rep_of)
+        # --ram limits the layer weights a machine keeps in RAM; the tables it must keep there (embeddings) only need
+        # its free RAM, so a machine with RAM off still holds them without reading anything from storage
+        over = {m: u for m, u in use.items() if rep_of[m].get("host", {}).get("ram_free")
+                and (u > ram_free_budget(rep_of[m]) or u - tables.get(m, 0) > ram_budget(rep_of[m], args, m))}
         if over and not args.storage:
             return None
         return (score(ms + sum(nets.values()), layout, nets, info), layout, spans, info, use, over)
@@ -1231,10 +1252,14 @@ def run(args):
         print(f"  layers {a:3d}-{b:<3d} on machine {card.machine} {card.name:8s} {card.desc}" +
               (f", {nh} of them with their experts in RAM ({inf['ram'] / GB:.1f} GiB)" if nh else ""))
     labels = ["main"] + [h for _, h in remotes]
+    tables = host_tables(layout, rep_of)
     for m in sorted(use):
         bud = ram_budget(rep_of[m], args, m)
         if rep_of[m].get("host", {}).get("ram_free"):
-            print(f"  RAM on machine {m} ({labels[m]}): {use[m] / GB:.1f} GiB of {bud / GB:.1f} GiB the plan may use"
+            t = tables.get(m, 0)
+            print(f"  RAM on machine {m} ({labels[m]}): {use[m] / GB:.1f} GiB of {ram_free_budget(rep_of[m]) / GB:.1f} GiB free"
+                  + (f" ({t / GB:.1f} GiB tables, {(use[m] - t) / GB:.1f} GiB layer weights of the {bud / GB:.1f} GiB --ram allows)"
+                     if bud < ram_free_budget(rep_of[m]) else "")
                   + (": does not fit, so it maps the model and reads the rest from storage as it runs (slow)" if m in over else ""))
     if over:
         print("\n  nothing fits in the cards and RAM of these machines: the layout above reads weights from storage while it "

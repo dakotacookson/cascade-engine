@@ -161,6 +161,19 @@ def synthetic():
         txt = open(os.path.join(sd, "main.sh")).read() if code == 0 else ""
         check("--cascade-gpu-layers CUDA0=0-11" in txt and "--cascade-split" in txt,
               "shared main card with a remote machine: script has an explicit --cascade-gpu-layers", failures)
+
+        # RAM off on a machine that must keep its embedding tables in RAM: the tables need only its free RAM, so the
+        # plan keeps every layer weight on the cards and reads nothing from storage
+        GBy = 1024 ** 3
+        tab = synth_report(cards=[("CUDA0", "Fast", 0.5, 8)])
+        tab["host"] = {"ram_free": 8 * GBy, "threads": 8}
+        tab["inputs"] = [{"name": "token_embd.weight", "bytes": 3 * GBy, "host": True, "used_by": []}]
+        tb = write(tmp, "tables.json", tab)
+        for extra, what in (([], "RAM on"), (["--ram", "main=0"], "RAM off")):
+            code, out, err, _ = run(PLAN, [tb, "--json"] + extra)
+            res = json.loads(out.strip().splitlines()[-1]) if code == 0 else {}
+            check(code == 0 and res.get("reads_from_storage") == [] and not res.get("experts_in_ram"),
+                  f"{what}: embedding tables in free RAM do not make the plan read from storage", failures)
     print(f"\n{len(failures)} failed" if failures else "\nall passed")
     return 1 if failures else 0
 
