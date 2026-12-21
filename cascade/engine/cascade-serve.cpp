@@ -48,6 +48,8 @@
 
 #include <csignal>
 #include <cstdio>
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -2758,7 +2760,10 @@ int main(int argc, char ** argv) {
                 mp.image_min_tokens = params.image_min_tokens;
                 mp.image_max_tokens = params.image_max_tokens;
                 mp.media_marker     = get_media_marker();
-                if (!mp.device && mp.use_gpu) {
+                if (mp.use_gpu && !params.mmproj_device_set) {
+                    // common_params_parse defaults the encoder to the FIRST --device, which in a planned layout is the
+                    // card of the first layers and often the fullest one; only an explicit --mmproj-device is kept
+                    mp.device = nullptr;
                     // the planner budgets the encoder on the card of the last layers; check it really has room
                     // (a plan made before the mmproj was added has none) and otherwise take the card with the most
                     // free memory, or the CPU, instead of failing the whole load on a cudaMalloc
@@ -2775,40 +2780,53 @@ int main(int argc, char ** argv) {
                             want = llama_cascade_layer_dev(model, il);
                         }
                     }
-                    int pick = -1, best = -1;
-                    size_t best_free = 0;
+                    // try the card of the last layers first, then the others by free memory; a card is taken only
+                    // if a buffer of the encoder's size really allocates there (free memory alone has misled us),
+                    // and these lines go straight to stderr so a crash later in the load cannot swallow them
+                    std::vector<std::pair<size_t, int>> order;
                     for (int i = 0; i < n_dev; ++i) {
                         char name[256] = {0}, desc[256] = {0};
                         size_t fr = 0, tot = 0;
                         if (!llama_cascade_dev_info(model, i, name, sizeof(name), desc, sizeof(desc), &fr, &tot)) {
                             continue;
                         }
-                        LOG_INF("cascade-serve: media encoder candidate %d %s: %zu MiB free, needs %zu MiB%s\n", i, name,
-                                fr >> 20, need >> 20, i == want ? " (card of the last layers)" : "");
-                        if (i == want && fr >= need) {
-                            pick = i;
-                        }
-                        if (fr >= need && fr > best_free) {
-                            best = i;
-                            best_free = fr;
-                        }
+                        std::fprintf(stderr, "cascade-serve: media encoder candidate %d %s: %zu MiB free, needs %zu MiB%s\n", i,
+                                     name, fr >> 20, need >> 20, i == want ? " (card of the last layers)" : "");
+                        order.push_back({ i == want ? SIZE_MAX : fr, i });
                     }
-                    if (pick < 0 && best >= 0) {
-                        LOG_WRN("cascade-serve: the card of the last layers has no room for the media encoder, using card %d"
-                                " (re-tune with the mmproj so the plan budgets it)\n", best);
-                        pick = best;
-                    }
-                    if (pick >= 0) {
+                    std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                    int pick = -1;
+                    char pick_name[256] = {0};
+                    for (const auto & o : order) {
                         char name[256] = {0}, desc[256] = {0};
                         size_t fr = 0, tot = 0;
-                        llama_cascade_dev_info(model, pick, name, sizeof(name), desc, sizeof(desc), &fr, &tot);
-                        mp.device = ggml_backend_dev_by_name(name);
-                        LOG_INF("cascade-serve: media encoder goes on %s\n", name);
+                        llama_cascade_dev_info(model, o.second, name, sizeof(name), desc, sizeof(desc), &fr, &tot);
+                        ggml_backend_dev_t dev = ggml_backend_dev_by_name(name);
+                        if (!dev) {
+                            continue;
+                        }
+                        ggml_backend_buffer_t trial = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), need);
+                        if (trial) {
+                            ggml_backend_buffer_free(trial);
+                            pick = o.second;
+                            std::snprintf(pick_name, sizeof(pick_name), "%s", name);
+                            break;
+                        }
+                        std::fprintf(stderr, "cascade-serve: no room for the media encoder on %s\n", name);
+                    }
+                    if (pick >= 0) {
+                        if (pick != want) {
+                            std::fprintf(stderr, "cascade-serve: WARNING the card of the last layers has no room for the media"
+                                         " encoder (re-tune with the mmproj so the plan budgets it)\n");
+                        }
+                        mp.device = ggml_backend_dev_by_name(pick_name);
+                        std::fprintf(stderr, "cascade-serve: media encoder goes on %s\n", pick_name);
                     } else {
-                        LOG_WRN("cascade-serve: no card has %zu MiB free for the media encoder, encoding images on the CPU"
-                                " (re-tune with the mmproj so the plan budgets it)\n", need >> 20);
+                        std::fprintf(stderr, "cascade-serve: WARNING no card has %zu MiB free for the media encoder, encoding"
+                                     " images on the CPU (re-tune with the mmproj so the plan budgets it)\n", need >> 20);
                         mp.use_gpu = false;
                     }
+                    std::fflush(stderr);
                 }
                 e->mctx.reset(mtmd_init_from_file(params.mmproj.path.c_str(), model, mp));
                 if (!e->mctx) {
