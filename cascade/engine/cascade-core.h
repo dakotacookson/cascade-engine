@@ -647,6 +647,9 @@ static bool media_decode(std::vector<stage> & st, const float * embd, int32_t n_
     std::vector<float> hc;
     std::vector<llama_pos> p, p1(4);
     std::vector<llama_token> toks;
+    // the device handoff between local stages holds at most 64 rows (and one ubatch): an image is usually more, so
+    // hand it through the host like a long prompt does (chain_decode), instead of keeping the last step's link
+    g_hc_dev_used = stage_links(st, n <= 64 && n <= n_ubatch);
     for (int off = 0; off < n; off += n_ubatch) {
         const int k = std::min(n_ubatch, n - off);
         p.resize((size_t) 4*k);
