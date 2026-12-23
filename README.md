@@ -358,8 +358,10 @@ Qwen3.8-27B, Qwen3.5-4B, LFM3-2B and Gemma 2 2B. MTP drafting needs a model with
 **Requests.** Plain requests (temperature, top-k up to 64, top-p, min-p, seed) take the fast path: the last card
 returns its 64 best candidates and sampling follows llama.cpp's default order. A request that needs more (a grammar
 or JSON schema, tool-call grammars, penalties, `logit_bias`, DRY, XTC, mirostat, top-k off or above 64) gets full
-logits and llama.cpp's own sampler for that request, without MTP drafts: the same output as stock, at stock-like
-speed. `--parallel N` serves N requests at once: one decode step covers every active request, and long prompts are
+logits and llama.cpp's own sampler for that request: the same output as stock. It keeps its MTP drafts (each row is
+sampled with that sampler and a draft is kept only when it matches, as llama-server checks drafts), so a chat with
+tools decodes close to a plain one; with `--parallel` above 1 and for logprobs requests these still run without
+drafts. `--parallel N` serves N requests at once: one decode step covers every active request, and long prompts are
 read in chunks between steps so they do not stall the others.
 
 **Known gaps.** The dense Qwen3.8-27B decodes 7% slower than stock at 32K (draft acceptance; next on the list).
