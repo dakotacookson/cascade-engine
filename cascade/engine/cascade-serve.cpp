@@ -21,8 +21,10 @@
 //
 // Endpoints: /health, /v1/models, /models, /props, /v1/chat/completions, /chat/completions, /v1/messages(/count_tokens). logprobs / top_logprobs /
 // n_probs come from the GPU top-k candidates (full rows when the request needs llama.cpp's sampler or more than
-// CASCADE_GPU_TOPK of them); such requests do not draft. The model's recommended sampling (GGUF general.sampling.*)
-// is the default, as in llama-server.
+// CASCADE_GPU_TOPK of them); logprobs requests do not draft. A request that needs llama.cpp's sampler (a grammar,
+// such as the tool-call grammar every request with tools gets, penalties, a reasoning budget) keeps its MTP drafts:
+// each row is sampled with that sampler and a draft is kept only when it matches, as llama-server checks drafts.
+// The model's recommended sampling (GGUF general.sampling.*) is the default, as in llama-server.
 // Layout: -ts, --cascade-gpu-layers (cascade/tools/cascade-plan.py writes it from measured cards) or --cascade-ts;
 // with none, llama.cpp's own split.
 // Settings by environment: CASCADE_SPLIT=15,28 (stage bounds, default: by device), CASCADE_TS (tensor split when -ts is
@@ -1368,7 +1370,9 @@ struct engine {
     }
 
     // smpl: the request needs llama.cpp's own sampler (grammar, penalties, ...): the last stage returns full logits rows
-    // for it and there are no drafts. n_probs > 0: each token comes with its logprobs, no drafts either.
+    // for it. MTP drafts still run: each row is sampled with smpl (grammar included) and a draft is kept only when it
+    // is the sampled token, so smpl only ever accepts tokens that are output. Prompt-lookup drafts stay off for it.
+    // n_probs > 0: each token comes with its logprobs, no drafts.
     bool generate(const std::vector<llama_token> & prompt, picker & pick, int n_max,
             const tok_fn & on_tok, gen_stats & gs, common_sampler * smpl = nullptr, int n_probs = 0, bool post_probs = false,
             const std::vector<media_in> * md = nullptr) {
@@ -1378,7 +1382,7 @@ struct engine {
         } tg_guard{*this};
         set_topk(smpl ? 0 : out_k);
         const int k_out = cur_k;
-        const int n_draft_req = smpl || n_probs > 0 ? 0 : n_draft;
+        const int n_draft_req = n_probs > 0 ? 0 : n_draft;
         seq_cache & sq = sc[0];
 
         const auto t0 = clk::now();
@@ -1621,7 +1625,9 @@ struct engine {
             auto t1 = clk::now();
             std::vector<llama_token> d;
             std::vector<std::vector<std::pair<int, double>>> qd; // draft distributions (speculative sampling)
-            const bool ssamp = spec_sample && pick.temp > 0.0f;
+            // with llama.cpp's sampler the drafts are greedy and checked by sampling each row (speculative sampling
+            // needs the picker's distribution, which a grammar or penalties change)
+            const bool ssamp = spec_sample && pick.temp > 0.0f && !smpl;
             const int k_step = choose_k(gs.n_steps);
             if (k_step > 0) {
                 std::vector<const float *> hp;
@@ -3088,7 +3094,7 @@ int main(int argc, char ** argv) {
                     common_sampler_accept(smpl.get(), t, false);
                 }
             }
-            LOG_INF("cascade-serve: request needs llama.cpp's sampler (%s): full logits, no drafts\n", why.c_str());
+            LOG_INF("cascade-serve: request needs llama.cpp's sampler (%s): full logits, drafts checked by it\n", why.c_str());
         }
         // media take more cells than positions: generation stops before the context is full
         const int n_room = (int) eng->n_ctx - (int) (prompt->size() + extra) - 1;
